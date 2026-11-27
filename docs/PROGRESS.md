@@ -1,0 +1,49 @@
+# Poh-company — Project Progress
+
+สมุดบันทึกความคืบหน้าและ Milestones ของโปรเจกต์ **Poh-company (Multi-Company AI Platform)**
+
+---
+
+## Milestones Overview (M1–M5)
+
+| Milestone | เป้าหมายหลัก | สถานะ |
+| :---: | --- | :---: |
+| **M1** | Monorepo Foundation, AI Guardrails & Supabase Cloud Database (7 Tables + RLS + Storage + Seed) | 🟢 Completed |
+| **M2** | Worker Engine, Sandboxed Tools, LLM Router (Rate Limit + Ollama Fallback) & Crash Recovery | ⬜ Pending |
+| **M3** | Web Dashboard Shell, Google Auth (Owner-only), Company/Agent CRUD & React Flow Workflow Editor | ⬜ Pending |
+| **M4** | PixiJS Pixel Office (Placeholder Sprites), Supabase Realtime Broadcast & Thin E2E Flow | ⬜ Pending |
+| **M5** | Pixel Art Polish, Playwright Visual Reviewer (WebP + Retention), Git/PR Release & Hardening | ⬜ Pending |
+
+---
+
+## Detailed Phase Checklist
+
+### Phase 1: Monorepo Foundation, Guardrails & Supabase Database (M1)
+- [x] **Step 1.1:** ตั้งค่า `pnpm` Workspace Monorepo (`package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.gitignore`) และสร้าง `@poh-company/shared` (`types/` 4 ไฟล์ + `constants/` 2 ไฟล์) ผ่าน Build Gate
+- [x] **Step 1.2 (+ รวม Step 1.3 Database & Cloud Push):**
+  - [x] เชื่อมต่อ Supabase Cloud (สร้างโปรเจกต์ `poh-company` Ref: `wlirydfylvlfgataexui` ใน `ap-southeast-1` + รัน `supabase init`)
+  - [x] สร้างเอกสารกติกา AI และสมุดความคืบหน้า (`docs/ARCHITECTURE_RULES.md`, `.github/AGENTS.md`, `docs/PROGRESS.md`)
+  - [x] สร้าง SQL Migrations (`01_initial_schema.sql` ครบ 7 ตาราง + Indexes + Triggers + Realtime, `02_rls_and_storage.sql` Owner-only RLS + Bucket `project-screenshots`) และ `supabase/seed.sql` (บริษัท `software-house` + พนักงาน 9 ตำแหน่ง + `company_agents`)
+  - [x] Push Migrations และรัน Seed ขึ้น Supabase Cloud พร้อมตรวจสอบตาราง, RLS, Storage Bucket และ Security Advisors
+
+### Phase 2: Worker Core, Tools & LLM Routing (M2)
+- [ ] **Step 2.1:** สร้างโครงสร้าง `apps/worker` + Worker Heartbeat + Crash Recovery (`running` → `paused`)
+- [ ] **Step 2.2:** พัฒนา Sandboxed Tools (`file-sandbox.tool.ts`, `terminal-whitelist.tool.ts`, `process-manager.tool.ts`) พร้อม Auto-Port `4100–4199` และ Auto-Kill
+- [ ] **Step 2.3:** พัฒนา LLM Router + Rate Limiter + Ollama Fallback (`apps/worker/src/llm/`)
+- [ ] **Step 2.4:** พัฒนา Orchestrator Engine (`engine/orchestrator.ts`) + Anti-Loop Guardrails (`3–5` รอบ + Auto-Pause) + Realtime Control (`pause`/`resume`)
+
+### Phase 3: Web App, Auth & Workflow Studio (M3)
+- [ ] **Step 3.1:** สร้างโครงสร้าง `apps/web` (Split-Screen Dark Mode) + Supabase Google Auth (Owner-only)
+- [ ] **Step 3.2:** หน้าจัดการบริษัท (Company Switcher/CRUD) และคลังพนักงาน 9 ตำแหน่ง (Agent Pool)
+- [ ] **Step 3.3:** Workflow Graph Editor ด้วย `@xyflow/react` บันทึกลง `companies.workflow_graph`
+- [ ] **Step 3.4:** Project Queue, Chat Feed (`project_messages`) และปุ่มสั่งงาน / Pause / Resume
+
+### Phase 4: PixiJS Office Simulation & Thin E2E (M4)
+- [ ] **Step 4.1:** PixiJS Isometric Office Canvas + Placeholder Sprites + พิกัดโต๊ะจาก `company_agents.desk_position`
+- [ ] **Step 4.2:** เชื่อม Supabase Realtime Broadcast (`agent:idle`, `agent:working`, `agent:alert`, `agent:handoff`, `task:done`)
+- [ ] **Step 4.3:** ทดสอบ Thin End-to-End Flow ตั้งแต่สั่งสร้างงานจาก Web → Worker รัน → แอนิเมชันเดินส่งงาน → จบงาน
+
+### Phase 5: Visual Reviewer, Release Automation & Polish (M5)
+- [ ] **Step 5.1:** พัฒนา `playwright-qa.tool.ts` และ `storage-cleaner.tool.ts` (WebP `1440`/`390`, เพดาน 4–6 ภาพ, ลบอัตโนมัติ 7 วัน + Fallback `dom_check_queue`)
+- [ ] **Step 5.2:** พัฒนา `git-manager.tool.ts` และ `github-pr.tool.ts` (Branch Isolation, Auto-Commit, PR Creation)
+- [ ] **Step 5.3:** อัปเกรด Pixel Art Sprites จริง + ตรวจสอบ Security, Performance และ Cross-platform Hardening

@@ -18,6 +18,9 @@ pnpm-debug.log*
 # Worker generated project workspaces
 workspaces/
 
+# Supabase CLI temporary files
+supabase/.temp/
+
 # OS files
 .DS_Store
 Thumbs.db
