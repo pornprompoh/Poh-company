@@ -18,13 +18,14 @@
 
 ## Detailed Phase Checklist
 
-### Phase 1: Monorepo Foundation, Guardrails & Supabase Database (M1)
+### Phase 1: Monorepo Foundation, Guardrails, Supabase Database & Worker Skeleton (M1)
 - [x] **Step 1.1:** ตั้งค่า `pnpm` Workspace Monorepo (`package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.gitignore`) และสร้าง `@poh-company/shared` (`types/` 4 ไฟล์ + `constants/` 2 ไฟล์) ผ่าน Build Gate
 - [x] **Step 1.2 (+ รวม Step 1.3 Database & Cloud Push):**
   - [x] เชื่อมต่อ Supabase Cloud (สร้างโปรเจกต์ `poh-company` Ref: `wlirydfylvlfgataexui` ใน `ap-southeast-1` + รัน `supabase init`)
   - [x] สร้างเอกสารกติกา AI และสมุดความคืบหน้า (`docs/ARCHITECTURE_RULES.md`, `.github/AGENTS.md`, `docs/PROGRESS.md`)
-  - [x] สร้าง SQL Migrations (`01_initial_schema.sql` ครบ 7 ตาราง + Indexes + Triggers + Realtime, `02_rls_and_storage.sql` Owner-only RLS + Bucket `project-screenshots`) และ `supabase/seed.sql` (บริษัท `software-house` + พนักงาน 9 ตำแหน่ง + `company_agents`)
-  - [x] Push Migrations และรัน Seed ขึ้น Supabase Cloud พร้อมตรวจสอบตาราง, RLS, Storage Bucket และ Security Advisors
+  - [x] สร้าง SQL Migrations (`01_initial_schema.sql` ครบ 7 ตาราง + Indexes + Triggers + Realtime, `02_rls_and_storage.sql` Owner-only RLS + Bucket `project-screenshots`, `03_harden_is_owner.sql`) และ `supabase/seed.sql` (บริษัท `software-house` + พนักงาน 9 ตำแหน่ง + `company_agents`)
+  - [x] Push Migrations และรัน Seed ขึ้น Supabase Cloud พร้อมตรวจสอบตาราง, RLS, Storage Bucket และ Security Advisors (0 warnings)
+- [x] **Step 1.4:** วางโครงสร้าง Headless Worker (`apps/worker`) แบบ Cross-platform (`@poh-company/worker`, `env-loader.ts`, `workspace-path.ts`, `supabase-admin.ts`, `ollama-detector.ts`, `heartbeat.service.ts`, `index.ts`, `.env.example`, `Dockerfile`) พร้อม Heartbeat อัปเดต `public.workers` และ Graceful Shutdown ผ่าน Build Gate ทั้ง Monorepo
 
 ### Phase 2: Worker Core, Tools & LLM Routing (M2)
 - [ ] **Step 2.1:** สร้างโครงสร้าง `apps/worker` + Worker Heartbeat + Crash Recovery (`running` → `paused`)
