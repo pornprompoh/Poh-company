@@ -11,9 +11,12 @@
 ```text
 poh-company/
 ├── .github/
-│   └── AGENTS.md                     # กติกาควบคุม AI Agents (ใช้ไฟล์นี้เพียงไฟล์เดียว)
+│   ├── AGENTS.md                     # กติกาควบคุม AI Agents (ใช้ไฟล์นี้เพียงไฟล์เดียว)
+│   └── workflows/
+│       └── ci.yml                    # GitHub Actions CI (Automated Build Gate)
 ├── docs/
 │   ├── ARCHITECTURE_RULES.md         # กติกาสถาปัตยกรรมกลาง 7 หมวด
+│   ├── LOCAL_DEV_COMMANDS.md         # รวมคำสั่งรัน Local & Ollama Local
 │   └── PROGRESS.md                   # สมุดความคืบหน้า 5 Milestones & 5 Phases
 ├── supabase/
 │   ├── config.jsonc                  # Supabase CLI v3 project configuration (config.toml สำหรับ CLI v2)
@@ -145,7 +148,9 @@ poh-company/
 ## หมวด 7: UI/UX, Build Gate & Database Migration Policy
 
 1. **UI/UX Direction:** ใช้ Split-Screen Dark Mode สไตล์มินิมอล (ฝั่งซ้ายแสดง Pixel Office Simulation / Workflow Canvas, ฝั่งขวาแสดง Project Chat Feed & Inspector), ซ่อน Scrollbar, ตัดปุ่มและกรอบตกแต่งที่ไม่จำเป็นออก
-2. **Build Gate:** ก่อนจบทุก Task ต้องรันและผ่าน 0 errors ทั้ง:
+2. **Build Gate & Automated CI:** ก่อนจบทุก Task ต้องรันและผ่าน 0 errors ทั้ง:
+   - `pnpm --filter @poh-company/shared build`
    - `pnpm -r typecheck`
    - `pnpm -r build`
+   - และ GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) จะรัน Build Gate อัตโนมัติทุกครั้งที่มี `push` หรือ `pull_request` เข้า `main` และ `dev` (ใช้ Node.js 22 + `pnpm` cache + `--frozen-lockfile`)
 3. **Database Migration Policy:** ทุกคำสั่ง SQL ที่เปลี่ยนแปลงโครงสร้างฐานข้อมูล (Tables, Constraints, Indexes, Triggers, Functions, RLS Policies, Storage Buckets) และข้อมูลตั้งต้น **ต้องถูกบันทึกเก็บเป็นไฟล์ไว้ใน `supabase/migrations/` และ `supabase/seed.sql` เสมอ** ห้ามแก้ไขโครงสร้างลอยๆ บน Supabase Cloud โดยไม่เก็บไฟล์ไว้ใน Repository

@@ -109,7 +109,7 @@ pnpm --filter @poh-company/worker build
 pnpm --filter @poh-company/web build
 
 # ล้างโฟลเดอร์ dist/ ทั้งหมด
-pnpm -r clean
+pnpm -r run clean
 ```
 
 ---
