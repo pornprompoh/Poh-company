@@ -64,6 +64,50 @@ function validateUrl(key: string, rawUrl: string): string {
   }
 }
 
+function isLocalOrPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === 'host.docker.internal' ||
+    host === 'ollama' ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  const match172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+  if (match172 && match172[1] !== undefined) {
+    const secondOctet = Number.parseInt(match172[1], 10);
+    if (secondOctet >= 16 && secondOctet <= 31) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function validateOllamaLocalUrl(rawUrl: string): string {
+  const normalized = validateUrl('OLLAMA_BASE_URL', rawUrl);
+  const parsed = new URL(normalized);
+
+  if (!isLocalOrPrivateHost(parsed.hostname)) {
+    throw new Error(
+      `Blocked non-local OLLAMA_BASE_URL ("${normalized}"). ` +
+        `Zero-cost guardrail only allows local/private Ollama hosts (e.g. http://127.0.0.1:11434) to prevent accidental cloud billing.`,
+    );
+  }
+
+  return normalized;
+}
+
 function parseHeartbeatInterval(rawValue: string | undefined): number {
   if (rawValue === undefined) {
     return DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -121,8 +165,7 @@ export function loadEnv(): WorkerEnvConfig {
     ? path.resolve(rawWorkspaceRoot)
     : resolveDefaultWorkspaceRoot(repoRootDir);
 
-  const ollamaBaseUrl = validateUrl(
-    'OLLAMA_BASE_URL',
+  const ollamaBaseUrl = validateOllamaLocalUrl(
     readTrimmedEnv('OLLAMA_BASE_URL') ?? DEFAULT_OLLAMA_BASE_URL,
   );
   const heartbeatIntervalMs = parseHeartbeatInterval(readTrimmedEnv('HEARTBEAT_INTERVAL_MS'));

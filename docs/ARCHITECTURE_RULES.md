@@ -136,7 +136,9 @@ poh-company/
 1. **Hybrid Context:** เก็บเอกสารสเปก (`.md`), โค้ด และบันทึกรายละเอียด (`.log`) ไว้ใน Local Workspace แล้วส่งเฉพาะสรุปสั้น (`summary_text`) ขึ้น `project_messages` บน Supabase เพื่อประหยัดพื้นที่ฐานข้อมูลและลดขนาด Prompt Token
 2. **Realtime Broadcast for Animations:** สถานะแอนิเมชันตัวละคร (`agent:idle`, `agent:working`, `agent:alert`, `agent:handoff`, `task:done`) ให้ส่งผ่าน Supabase Realtime Broadcast เท่านั้น ห้ามเขียนลงตารางฐานข้อมูล
 3. **Screenshot & Storage Policy:** แคปภาพเป็นรูปแบบ `webp` เฉพาะ Viewport `1440` และ `390`, คุมเพดาน `4–6` ภาพ/โปรเจกต์ (`SCREENSHOT_POLICY`), ตั้งวันหมดอายุลบอัตโนมัติใน `7` วัน (`expires_at`) และหากโควตา Vision เต็มให้ Fallback ไปตรวจสอบ DOM/Console (`dom_check_queue`)
-4. **Rate Limiter & Ollama Fallback:** ทุก LLM Call ต้องผ่าน Rate Limiter หากติด HTTP 429 หรือโควตาฟรีเต็ม ให้สลับไปยัง `fallback_model` (เช่นโมเดล Local บน Ollama) โดยอัตโนมัติ
+4. **Rate Limiter & Ollama Local-Only Fallback (Zero-Cost Guardrail):**
+   - ทุก LLM Call ต้องผ่าน Rate Limiter หากติด HTTP 429 หรือโควตาฟรีเต็ม ให้สลับไปยัง `fallback_model` (โมเดล Local บน Ollama) โดยอัตโนมัติ
+   - **Zero-Cost Ollama Enforcement:** `OLLAMA_BASE_URL` ต้องชี้ไปยังเครื่อง Local หรือ Private LAN เท่านั้น (บล็อก `ollama.com` / Public URL) และต้องกรองโมเดลแบบ Cloud (`:cloud`, `-cloud` หรือมี `remote_host`/`remote_model`) ออกเสมอ เพื่อป้องกันค่าใช้จ่ายโดยไม่ตั้งใจ
 
 ---
 
