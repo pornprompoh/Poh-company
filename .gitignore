@@ -21,6 +21,9 @@ workspaces/
 # Supabase CLI temporary files
 supabase/.temp/
 
+# Vercel local link metadata
+.vercel
+
 # OS files
 .DS_Store
 Thumbs.db

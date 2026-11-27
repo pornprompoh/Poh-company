@@ -8,7 +8,7 @@
 
 | Milestone | เป้าหมายหลัก | สถานะ |
 | :---: | --- | :---: |
-| **M1** | Monorepo Foundation, AI Guardrails & Supabase Cloud Database (7 Tables + RLS + Storage + Seed) | 🟢 Completed |
+| **M1** | **Skeleton & Heartbeat Ready** — Monorepo, Guardrails, Supabase Cloud DB (7 Tables + RLS + Seed), Headless Worker Heartbeat & Web Dashboard (Google Auth Owner-only) | 🟢 Code & Build Complete (รอยืนยันทดสอบจริงบน Localhost/Vercel + Google Login) |
 | **M2** | Worker Engine, Sandboxed Tools, LLM Router (Rate Limit + Ollama Fallback) & Crash Recovery | ⬜ Pending |
 | **M3** | Web Dashboard Shell, Google Auth (Owner-only), Company/Agent CRUD & React Flow Workflow Editor | ⬜ Pending |
 | **M4** | PixiJS Pixel Office (Placeholder Sprites), Supabase Realtime Broadcast & Thin E2E Flow | ⬜ Pending |
@@ -26,6 +26,8 @@
   - [x] สร้าง SQL Migrations (`01_initial_schema.sql` ครบ 7 ตาราง + Indexes + Triggers + Realtime, `02_rls_and_storage.sql` Owner-only RLS + Bucket `project-screenshots`, `03_harden_is_owner.sql`) และ `supabase/seed.sql` (บริษัท `software-house` + พนักงาน 9 ตำแหน่ง + `company_agents`)
   - [x] Push Migrations และรัน Seed ขึ้น Supabase Cloud พร้อมตรวจสอบตาราง, RLS, Storage Bucket และ Security Advisors (0 warnings)
 - [x] **Step 1.4:** วางโครงสร้าง Headless Worker (`apps/worker`) แบบ Cross-platform (`@poh-company/worker`, `env-loader.ts`, `workspace-path.ts`, `supabase-admin.ts`, `ollama-detector.ts`, `heartbeat.service.ts`, `index.ts`, `.env.example`, `Dockerfile`) พร้อม Heartbeat อัปเดต `public.workers` และ Graceful Shutdown ผ่าน Build Gate ทั้ง Monorepo
+- [x] **Step 1.5 (Web Dashboard):** วางโครงสร้าง Web Dashboard (`apps/web`: React + TypeScript + Vite + Tailwind CSS + `shadcn/ui` Dark Mode มินิมอล), `supabase-client.ts`, Google Auth (Owner-only ตรวจผ่าน `public.is_owner()`), Realtime Worker Heartbeat (`use-workers-realtime.ts` + Stale 45s Safeguard + `worker-status-card.tsx`), หน้า `Dashboard.tsx`, `CompanyRoom.tsx`, `Settings.tsx` และ `vercel.json` ผ่าน Build Gate ทั้ง 3 แพ็กเกจ
+- [x] **Step 1.6 (Vercel Production Deployment — ปิด Milestone M1):** เชื่อมต่อและ Deploy `apps/web` บน Vercel สำเร็จ (`https://poh-company.vercel.app`) พร้อม Monorepo Project Settings (`Root Directory: apps/web`, `Build Command`, `Output Directory: dist`) และ Environment Variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`) ครบทั้ง `production` และ `preview` *(รอเพิ่ม Redirect URL ใน Supabase Auth และทดสอบล็อกอิน Google + Live Heartbeat จริงเพื่อปิด M1 สมบูรณ์)*
 
 ### Phase 2: Worker Core, Tools & LLM Routing (M2)
 - [ ] **Step 2.1:** สร้างโครงสร้าง `apps/worker` + Worker Heartbeat + Crash Recovery (`running` → `paused`)
