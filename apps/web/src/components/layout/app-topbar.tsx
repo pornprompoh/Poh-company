@@ -1,6 +1,7 @@
 import { LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
+import { BrandLogo } from '@/components/layout/brand-logo';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/features/auth/use-auth';
 import { SoundToggleButton } from '@/features/sound-fx';
@@ -26,14 +27,12 @@ export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps)
         <div className="flex min-w-0 items-center gap-4">
           <NavLink
             to="/"
-            className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight text-zinc-50"
+            className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight text-zinc-50 transition-opacity hover:opacity-90"
           >
-            <span
-              className={cn(
-                'h-2 w-2 rounded-full',
-                hasOnlineWorker ? 'bg-emerald-400' : 'bg-zinc-600',
-              )}
-              title={
+            <BrandLogo
+              size="sm"
+              status={hasOnlineWorker ? 'online' : 'offline'}
+              statusTitle={
                 hasOnlineWorker
                   ? `${onlineWorkers} worker online`
                   : 'No online worker detected'

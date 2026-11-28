@@ -4,6 +4,12 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
+import {
+  buildTargetedDiagnosticHint,
+  listWorkspaceTreeSummary,
+  normalizeErrorFingerprint,
+  summarizeCommandFailure,
+} from './self-heal-helper.js';
 import { assertAgentToolAllowed, isRecord } from './tool-guard.js';
 
 interface ParsedPackageScripts {
@@ -146,8 +152,11 @@ export class QaEngineerAgent implements AgentStepHandler {
 
     const gates: GateOutcome[] = [];
     const rawLogs: string[] = [];
+    const failureExcerpts: string[] = [];
     let buildFailed = false;
-    let testOrServerFailed = false;
+    let testFailed = false;
+    let devServerFailed = false;
+    let rootReturned404 = false;
 
     // ------------------------------------------------------------------------
     // Gate 1: Build Verification (terminal_whitelist)
@@ -162,6 +171,8 @@ export class QaEngineerAgent implements AgentStepHandler {
           gates.push({ name: 'Build', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
         } else {
           buildFailed = true;
+          const fullExcerpt = summarizeCommandFailure(res, 1_200);
+          failureExcerpts.push(`### Build Failure (exit ${String(res.exitCode)})\n\`\`\`\n${fullExcerpt}\n\`\`\``);
           const snippet = (res.stderr || res.stdout || 'Build failed').trim().slice(0, 300);
           gates.push({
             name: 'Build',
@@ -173,6 +184,7 @@ export class QaEngineerAgent implements AgentStepHandler {
         buildFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
         rawLogs.push(`[GATE 1: BUILD ERROR] ${reason}`);
+        failureExcerpts.push(`### Build Error\n\`\`\`\n${reason}\n\`\`\``);
         gates.push({ name: 'Build', status: 'fail', detail: reason.slice(0, 300) });
       }
     } else {
@@ -191,7 +203,9 @@ export class QaEngineerAgent implements AgentStepHandler {
         if (res.exitCode === 0 && !res.timedOut) {
           gates.push({ name: 'Test', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
         } else {
-          testOrServerFailed = true;
+          testFailed = true;
+          const fullExcerpt = summarizeCommandFailure(res, 1_200);
+          failureExcerpts.push(`### Test Failure (exit ${String(res.exitCode)})\n\`\`\`\n${fullExcerpt}\n\`\`\``);
           const snippet = (res.stderr || res.stdout || 'Tests failed').trim().slice(0, 300);
           gates.push({
             name: 'Test',
@@ -200,9 +214,10 @@ export class QaEngineerAgent implements AgentStepHandler {
           });
         }
       } catch (error: unknown) {
-        testOrServerFailed = true;
+        testFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
         rawLogs.push(`[GATE 2: TEST ERROR] ${reason}`);
+        failureExcerpts.push(`### Test Error\n\`\`\`\n${reason}\n\`\`\``);
         gates.push({ name: 'Test', status: 'fail', detail: reason.slice(0, 300) });
       }
     } else {
@@ -233,6 +248,9 @@ export class QaEngineerAgent implements AgentStepHandler {
         });
         let probeDetail = `GET / -> HTTP ${rootRes.status} on port ${proc.port}`;
         let probeOk = rootRes.status < 400;
+        if (rootRes.status === 404) {
+          rootReturned404 = true;
+        }
 
         if (healthPath !== '/') {
           const healthRes = await fetch(`${proc.url}${healthPath}`, {
@@ -248,13 +266,15 @@ export class QaEngineerAgent implements AgentStepHandler {
         if (probeOk) {
           gates.push({ name: 'Dev Server', status: 'pass', detail: probeDetail });
         } else {
-          testOrServerFailed = true;
+          devServerFailed = true;
+          failureExcerpts.push(`### Dev Server Probe Failure\n${probeDetail}`);
           gates.push({ name: 'Dev Server', status: 'fail', detail: probeDetail });
         }
       } catch (error: unknown) {
-        testOrServerFailed = true;
+        devServerFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
         rawLogs.push(`[GATE 3: DEV SERVER ERROR] ${reason}`);
+        failureExcerpts.push(`### Dev Server Startup Error\n\`\`\`\n${reason}\n\`\`\``);
         gates.push({ name: 'Dev Server', status: 'fail', detail: reason });
       } finally {
         // Guaranteed Auto-Kill and port cleanup regardless of pass/fail/error/pause
@@ -269,7 +289,14 @@ export class QaEngineerAgent implements AgentStepHandler {
       });
     }
 
+    const testOrServerFailed = testFailed || devServerFailed;
     const overallPassed = !buildFailed && !testOrServerFailed;
+    const workspaceTree = !overallPassed ? await listWorkspaceTreeSummary(context.sandbox) : null;
+    const combinedFailureText = failureExcerpts.join('\n\n');
+    const diagnosticHints =
+      !overallPassed && workspaceTree !== null
+        ? buildTargetedDiagnosticHint(combinedFailureText, workspaceTree.allFiles)
+        : '';
 
     await context.hybridContext.writeRawLog(context.sandbox, {
       projectId: context.project.id,
@@ -288,6 +315,22 @@ export class QaEngineerAgent implements AgentStepHandler {
       '',
       '## Verification Gates',
       ...gates.map((gate) => `- **${gate.name}** [${gate.status.toUpperCase()}]: ${gate.detail}`),
+      ...(!overallPassed && diagnosticHints.length > 0
+        ? ['', '## Root-Cause Diagnosis & Fix Hints', diagnosticHints]
+        : []),
+      ...(!overallPassed && workspaceTree !== null
+        ? [
+            '',
+            '## Workspace Files Found',
+            workspaceTree.htmlFiles.length > 0
+              ? `- HTML Entry Files: ${workspaceTree.htmlFiles.map((f) => `\`${f}\``).join(', ')}`
+              : '- HTML Entry Files: *(none found in workspace)*',
+            workspaceTree.treeText,
+          ]
+        : []),
+      ...(!overallPassed && failureExcerpts.length > 0
+        ? ['', '## Detailed Failure Output', combinedFailureText]
+        : []),
       '',
       '*(Full stdout/stderr logs are stored locally in `worker-run.log`)*',
       '',
@@ -312,14 +355,23 @@ export class QaEngineerAgent implements AgentStepHandler {
     }
 
     const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+    const missingFrontendHtmlOnly =
+      rootReturned404 &&
+      !testFailed &&
+      !buildFailed &&
+      workspaceTree !== null &&
+      workspaceTree.htmlFiles.length === 0;
+
     const retryTargetNodeId =
-      testOrServerFailed && availableNodeIds.has('backend_dev')
-        ? 'backend_dev'
-        : buildFailed && availableNodeIds.has('frontend_dev')
-          ? 'frontend_dev'
-          : availableNodeIds.has('ceo_manager')
-            ? 'ceo_manager'
-            : undefined;
+      missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
+        ? 'frontend_dev'
+        : testOrServerFailed && availableNodeIds.has('backend_dev')
+          ? 'backend_dev'
+          : buildFailed && availableNodeIds.has('frontend_dev')
+            ? 'frontend_dev'
+            : availableNodeIds.has('ceo_manager')
+              ? 'ceo_manager'
+              : undefined;
 
     const failedSummary = gates
       .filter((g) => g.status === 'fail')
@@ -329,6 +381,7 @@ export class QaEngineerAgent implements AgentStepHandler {
     return {
       decision: 'retry',
       ...(retryTargetNodeId !== undefined ? { retryTargetNodeId } : {}),
+      errorFingerprint: normalizeErrorFingerprint(failedSummary),
       summary: `QA failed: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
       stepStatus: 'retry',
     };

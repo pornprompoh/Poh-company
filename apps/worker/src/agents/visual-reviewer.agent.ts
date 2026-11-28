@@ -9,6 +9,11 @@ import {
   type ViewportCaptureResult,
 } from '../tools/playwright-qa.tool.js';
 import {
+  ROLE_MASTERY_PROFILES,
+  composeSpecialistSystemPrompt,
+} from './role-mastery.js';
+import { normalizeErrorFingerprint } from './self-heal-helper.js';
+import {
   assertAgentToolAllowed,
   isRecord,
   parseStructuredLlmJson,
@@ -257,17 +262,21 @@ export class VisualReviewerAgent implements AgentStepHandler {
       'Rule: Fail ("passed": false) ONLY for real visual/usability defects (overlapping layout, horizontal overflow on 390px, unreadable contrast, broken components, or runtime errors); avoid nitpicking minor subjective spacing.',
     ].join('\n');
 
+    const mastery = ROLE_MASTERY_PROFILES.visual_reviewer;
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
       messages: [
-        { role: 'system', content: agent.system_prompt },
+        {
+          role: 'system',
+          content: composeSpecialistSystemPrompt('visual_reviewer', agent.system_prompt),
+        },
         { role: 'user', content: userPrompt },
       ],
       imagesBase64Webp,
       jsonMode: true,
-      temperature: 0.2,
-      maxTokens: 1_200,
+      temperature: mastery.temperature,
+      maxTokens: mastery.maxTokens,
     });
 
     await context.hybridContext.writeRawLog(context.sandbox, {
@@ -373,6 +382,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
     return {
       decision: 'retry',
       ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
+      errorFingerprint: normalizeErrorFingerprint(reportIssuesLines.join('; ') || summary),
       summary,
       stepStatus: 'retry',
     };

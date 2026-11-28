@@ -8,6 +8,7 @@ import {
   type WorkflowGraph,
   type WorkflowNode,
 } from '@poh-company/shared';
+import { normalizeErrorFingerprint } from '../agents/self-heal-helper.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -91,6 +92,7 @@ export interface AgentStepResult {
   readonly nextNodeId?: string;
   readonly retryTargetNodeId?: string;
   readonly retryIncrement?: number;
+  readonly errorFingerprint?: string;
   readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
   readonly markdownOutputs?: Readonly<Record<string, string>>;
@@ -944,7 +946,17 @@ export class Orchestrator {
     }
 
     let stepIndex = 1;
-    const maxStepsGuard = Math.max(company.workflow_graph.nodes.length * (this.maxRetries + 2), 20);
+    const maxStepsGuard = Math.max(
+      company.workflow_graph.nodes.length * (LOOP_GUARDRAILS.maxRetriesCeiling + 2),
+      24,
+    );
+    const retryGateNodeIds = new Set(
+      company.workflow_graph.edges
+        .filter((edge) => isRetryEdge(edge))
+        .map((edge) => edge.source),
+    );
+    let lastRetrySignature: string | null = null;
+    let consecutiveSameErrorCount = 0;
 
     while (currentNode !== null && stepIndex <= maxStepsGuard) {
       if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
@@ -1107,15 +1119,47 @@ export class Orchestrator {
         break;
       }
 
+      if (
+        outcome.decision === 'next' &&
+        retryGateNodeIds.has(currentNode.id) &&
+        project.retry_count > 0
+      ) {
+        // Gate passed cleanly after previous retries — reset retry counter for downstream stages
+        project = { ...project, retry_count: 0 };
+        lastRetrySignature = null;
+        consecutiveSameErrorCount = 0;
+        await this.updateProjectStatus(project.id, { retry_count: 0 });
+      }
+
       if (outcome.decision === 'retry') {
         const increment = outcome.retryIncrement ?? 1;
         const nextRetryCount = project.retry_count + increment;
         project = { ...project, retry_count: nextRetryCount };
         await this.updateProjectStatus(project.id, { retry_count: nextRetryCount });
 
-        if (nextRetryCount >= this.maxRetries) {
+        const currentFingerprint =
+          outcome.errorFingerprint ?? normalizeErrorFingerprint(outcome.summary);
+        const signature = `${currentNode.id}::${currentFingerprint}`;
+        if (lastRetrySignature === signature) {
+          consecutiveSameErrorCount += 1;
+        } else {
+          lastRetrySignature = signature;
+          consecutiveSameErrorCount = 1;
+        }
+
+        // Strict Loop Protection with Progress Awareness:
+        // - If the SAME error repeats, enforce the tight ceiling (this.maxRetries, default 3).
+        // - If each retry surfaces a genuinely DIFFERENT error (agent fixed the previous bug!),
+        //   allow up to LOOP_GUARDRAILS.maxRetriesCeiling (5) before pausing so multi-issue
+        //   projects finish end-to-end without looping forever.
+        const isStuckSameError = consecutiveSameErrorCount >= this.maxRetries;
+        const effectiveCeiling =
+          consecutiveSameErrorCount >= 2 ? this.maxRetries : LOOP_GUARDRAILS.maxRetriesCeiling;
+
+        if (isStuckSameError || nextRetryCount >= effectiveCeiling) {
+          const ceilingLabel = isStuckSameError ? this.maxRetries : effectiveCeiling;
           const alertMessage =
-            `Loop ceiling reached (${nextRetryCount}/${this.maxRetries} retries) at "${roleKey}". ` +
+            `Loop ceiling reached (${nextRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
             `Auto-paused for Owner review. Last note: ${outcome.summary}`;
 
           await this.hybridContext.writeRawLog(sandbox, {

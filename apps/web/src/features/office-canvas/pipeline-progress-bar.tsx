@@ -36,6 +36,7 @@ export interface PipelineProgressBarProps {
   readonly activeProject: Project | null;
   readonly recentMessages: readonly ProjectMessage[];
   readonly agentVisualStates: Readonly<Record<string, AgentVisualState>>;
+  readonly placement?: 'top' | 'second-row';
   readonly onFocusAgent: (agentId: string) => void;
 }
 
@@ -55,6 +56,7 @@ export function PipelineProgressBar({
   activeProject,
   recentMessages,
   agentVisualStates,
+  placement = 'top',
   onFocusAgent,
 }: PipelineProgressBarProps) {
   if (orderedAgents.length === 0 || activeProject === null) {
@@ -134,7 +136,10 @@ export function PipelineProgressBar({
   return (
     <div
       aria-label="Project pipeline progress"
-      className="absolute left-1/2 top-3 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-zinc-800/85 bg-zinc-950/82 px-3 py-1.5 shadow-lg backdrop-blur"
+      className={cn(
+        'absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-zinc-800/85 bg-zinc-950/82 px-3 py-1.5 shadow-lg backdrop-blur',
+        placement === 'second-row' ? 'top-12' : 'top-3',
+      )}
     >
       <div className="flex items-center">
         {orderedAgents.map((agent, idx) => {

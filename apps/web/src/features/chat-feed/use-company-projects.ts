@@ -1,9 +1,10 @@
-import type {
-  Project,
-  ProjectGithubRepoMode,
-  ProjectStatus,
-  WorkerControlCommand,
-  WorkerControlEvent,
+import {
+  LOOP_GUARDRAILS,
+  type Project,
+  type ProjectGithubRepoMode,
+  type ProjectStatus,
+  type WorkerControlCommand,
+  type WorkerControlEvent,
 } from '@poh-company/shared';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
@@ -455,10 +456,14 @@ export function useCompanyProjects(
   const resumeProject = useCallback(
     async (project: Project): Promise<boolean> => {
       setError(null);
+      const shouldResetRetries = project.retry_count >= LOOP_GUARDRAILS.defaultMaxRetries;
+      const updatePayload = shouldResetRetries
+        ? { status: 'queued' as const, retry_count: 0 }
+        : { status: 'queued' as const };
       const supabase = getSupabaseClient();
       const { error: updateError } = await supabase
         .from('projects')
-        .update({ status: 'queued' })
+        .update(updatePayload)
         .eq('id', project.id);
 
       if (updateError) {
@@ -469,7 +474,14 @@ export function useCompanyProjects(
       setEntries((prev) =>
         prev.map((item) =>
           item.project.id === project.id
-            ? { ...item, project: { ...item.project, status: 'queued' } }
+            ? {
+                ...item,
+                project: {
+                  ...item.project,
+                  status: 'queued',
+                  ...(shouldResetRetries ? { retry_count: 0 } : {}),
+                },
+              }
             : item,
         ),
       );

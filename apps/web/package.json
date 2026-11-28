@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "assets:pixel": "node scripts/generate-pixel-assets.mjs",
     "assets:audio": "node scripts/generate-pixel-audio.mjs",
+    "assets:brand": "node scripts/generate-brand-assets.mjs",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   },
   "dependencies": {

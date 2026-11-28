@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { BrandLogo } from '@/components/layout/brand-logo';
 import { Button } from '@/components/ui/button';
 
 export interface LoginScreenProps {
@@ -42,9 +43,12 @@ export function LoginScreen({ onSignIn, error }: LoginScreenProps) {
   return (
     <main className="flex min-h-screen items-center justify-center bg-background px-4">
       <div className="flex w-full max-w-xs flex-col items-center gap-6 rounded-xl border border-border/80 bg-card p-8">
-        <div className="flex flex-col items-center gap-2 text-center">
-          <div className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">Poh-company</h1>
+        <div className="flex flex-col items-center gap-2.5 text-center">
+          <BrandLogo size="lg" status="online" statusTitle="Poh-company HQ" />
+          <div className="space-y-0.5">
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">Poh-company</h1>
+            <p className="font-mono text-[11px] text-zinc-500">AI Software House Command Center</p>
+          </div>
         </div>
 
         <Button

@@ -48,7 +48,8 @@ import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
 import { cn } from '@/lib/utils';
 
-const PIPELINE_BAR_MIN_STAGE_WIDTH_PX = 760;
+const PIPELINE_BAR_MIN_STAGE_WIDTH_PX = 520;
+const PIPELINE_BAR_TOP_ROW_MIN_WIDTH_PX = 1220;
 
 export interface OfficeCanvasStateSnapshot {
   readonly activeThemeId: OfficeThemeId;
@@ -509,6 +510,8 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       activeProject !== null &&
       orderedAgents.length > 0 &&
       !overlayOpen;
+    const pipelineBarPlacement =
+      stageWidthPx >= PIPELINE_BAR_TOP_ROW_MIN_WIDTH_PX ? 'top' : 'second-row';
 
     return (
       <div
@@ -543,13 +546,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           )}
         </div>
 
-        {/* Slim Top-Center Pipeline Progress Bar (auto-hidden when stage width < 760px) */}
+        {/* Slim Pipeline Progress Bar (top row on >=1220px, cleanly on row 2 on 520-1219px to prevent HUD overlap) */}
         {showPipelineBar && (
           <PipelineProgressBar
             orderedAgents={orderedAgents}
             activeProject={activeProject}
             recentMessages={recentMessages}
             agentVisualStates={agentVisualStates}
+            placement={pipelineBarPlacement}
             onFocusAgent={handleFocusAgentById}
           />
         )}

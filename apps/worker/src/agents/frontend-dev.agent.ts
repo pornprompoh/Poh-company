@@ -5,10 +5,23 @@ import type {
 } from '../engine/orchestrator.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
 import {
+  ROLE_MASTERY_PROFILES,
+  composeSpecialistSystemPrompt,
+} from './role-mastery.js';
+import {
+  MAX_INTERNAL_SELF_HEAL_ATTEMPTS,
+  buildTargetedDiagnosticHint,
+  listWorkspaceTreeSummary,
+  normalizeErrorFingerprint,
+  summarizeCommandFailure,
+} from './self-heal-helper.js';
+import {
   assertAgentToolAllowed,
   isRecord,
   parseStructuredCodePatch,
 } from './tool-guard.js';
+
+type ParsedCodePatch = NonNullable<ReturnType<typeof parseStructuredCodePatch>>;
 
 const FRONTEND_CONTEXT_MARKDOWN = [
   'BRIEF.md',
@@ -66,6 +79,51 @@ async function hasPackageBuildScript(context: AgentStepContext): Promise<boolean
   }
 }
 
+async function readFilesForFrontendRepair(
+  context: AgentStepContext,
+  candidatePaths: readonly string[],
+): Promise<string> {
+  const uniquePaths = Array.from(new Set(candidatePaths)).slice(0, MAX_EXISTING_FILES);
+  const blocks: string[] = [];
+  for (const filePath of uniquePaths) {
+    if (await context.sandbox.exists(filePath)) {
+      const content = await context.sandbox.readFile(filePath);
+      const clipped =
+        content.length > MAX_EXISTING_FILE_CHARS
+          ? `${content.slice(0, MAX_EXISTING_FILE_CHARS)}\n/* ...truncated */`
+          : content;
+      blocks.push(`### CURRENT FILE: ${filePath}\n\`\`\`\n${clipped}\n\`\`\``);
+    }
+  }
+  return blocks.join('\n\n');
+}
+
+async function runFrontendBuildSafely(
+  context: AgentStepContext,
+  patch: ParsedCodePatch | null,
+): Promise<{ readonly result: TerminalCommandResult | null; readonly errorMessage: string | null }> {
+  const shouldRunBuild =
+    patch?.buildCommand !== undefined || (await hasPackageBuildScript(context));
+  if (!shouldRunBuild) {
+    return { result: null, errorMessage: null };
+  }
+
+  assertAgentToolAllowed(context.agent, 'run_build', context.roleKey);
+  try {
+    const result =
+      patch?.buildCommand !== undefined
+        ? await context.terminalWhitelist.runCommand({
+            command: patch.buildCommand.command,
+            args: patch.buildCommand.args,
+          })
+        : await context.terminalWhitelist.runBuild();
+    return { result, errorMessage: null };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { result: null, errorMessage: message };
+  }
+}
+
 export class FrontendDevAgent implements AgentStepHandler {
   public async execute(context: AgentStepContext): Promise<AgentStepResult> {
     assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
@@ -75,6 +133,7 @@ export class FrontendDevAgent implements AgentStepHandler {
       context.sandbox,
       FRONTEND_CONTEXT_MARKDOWN,
     );
+    const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
     const existingFiles = await readExistingFrontendFiles(context);
 
     const isFixOrRevision =
@@ -94,6 +153,9 @@ export class FrontendDevAgent implements AgentStepHandler {
       `Project: ${context.project.title}`,
       `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
       '',
+      'Workspace File Tree:',
+      workspaceTree.treeText,
+      '',
       'Context Documents:',
       mdBlock || '(no markdown docs yet)',
       existingBlock.length > 0 ? `\nExisting Workspace Files:\n${existingBlock}` : '',
@@ -108,19 +170,24 @@ export class FrontendDevAgent implements AgentStepHandler {
       'Rules:',
       '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px (zero horizontal overflow on 390px, include loading/empty/error states). Keep 1 file = 1 responsibility. No any.',
       '2. STRICT API CONTRACT RULE: Match the exact Route Path, HTTP Method, and JSON field names specified in ARCHITECTURE.md and BACKEND_HANDOFF.md. Always call relative API URLs ("/api/...") when served from the same server.',
-      '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Prefer clean semantic HTML/CSS/vanilla JS in public/ and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
+      '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Place the entry HTML at `public/index.html` (with clean semantic HTML/CSS/vanilla JS in `public/`) and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
     ].join('\n');
 
+    const mastery = ROLE_MASTERY_PROFILES.frontend_dev;
+    const specialistSystemPrompt = composeSpecialistSystemPrompt(
+      'frontend_dev',
+      agent.system_prompt,
+    );
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
       messages: [
-        { role: 'system', content: agent.system_prompt },
+        { role: 'system', content: specialistSystemPrompt },
         { role: 'user', content: userPrompt },
       ],
       jsonMode: true,
-      temperature: 0.2,
-      maxTokens: 3_500,
+      temperature: mastery.temperature,
+      maxTokens: mastery.maxTokens,
     });
 
     await context.hybridContext.writeRawLog(context.sandbox, {
@@ -142,46 +209,179 @@ export class FrontendDevAgent implements AgentStepHandler {
       rawOutput: completion.content,
     });
 
-    const patch = parseStructuredCodePatch(completion.content);
-    const writtenFiles: string[] = [];
+    let activePatch = parseStructuredCodePatch(completion.content);
+    const writtenFilesSet = new Set<string>();
 
-    if (patch !== null && patch.files.length > 0) {
-      assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
-      for (const file of patch.files) {
-        const result = await context.sandbox.writeFile(file.path, file.content);
-        writtenFiles.push(result.path);
+    const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<void> => {
+      if (patchToApply === null || patchToApply.files.length === 0) {
+        return;
       }
-    }
+      assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
+      for (const file of patchToApply.files) {
+        const result = await context.sandbox.writeFile(file.path, file.content);
+        writtenFilesSet.add(result.path);
+      }
+    };
 
-    let buildResult: TerminalCommandResult | null = null;
-    const shouldRunBuild =
-      patch?.buildCommand !== undefined || (await hasPackageBuildScript(context));
+    await applyPatchFiles(activePatch);
 
-    if (shouldRunBuild) {
-      assertAgentToolAllowed(context.agent, 'run_build', context.roleKey);
-      buildResult =
-        patch?.buildCommand !== undefined
-          ? await context.terminalWhitelist.runCommand({
-              command: patch.buildCommand.command,
-              args: patch.buildCommand.args,
-            })
-          : await context.terminalWhitelist.runBuild();
-
+    let buildRun = await runFrontendBuildSafely(context, activePatch);
+    if (buildRun.result !== null || buildRun.errorMessage !== null) {
       await context.hybridContext.writeRawLog(context.sandbox, {
         projectId: context.project.id,
         nodeId: context.node.id,
         roleKey: context.roleKey,
         event: 'frontend_dev_build_check',
-        rawOutput: `exitCode=${String(buildResult.exitCode)}\nSTDOUT:\n${buildResult.stdout}\nSTDERR:\n${buildResult.stderr}`,
+        rawOutput:
+          buildRun.result !== null
+            ? `exitCode=${String(buildRun.result.exitCode)}\nSTDOUT:\n${buildRun.result.stdout}\nSTDERR:\n${buildRun.result.stderr}`
+            : `ERROR:\n${buildRun.errorMessage ?? 'unknown error'}`,
       });
     }
 
+    // ------------------------------------------------------------------------
+    // Internal Self-Healing Build Loop (fixes build/script errors inside this
+    // turn without burning Orchestrator QA retry budget!)
+    // Includes a Repeat-Error Circuit Breaker so identical errors stop early.
+    // ------------------------------------------------------------------------
+    let selfHealAttempts = 0;
+    let selfHealed = false;
+    let lastErrorFingerprint: string | null = null;
+    let stoppedByRepeatBreaker = false;
+
+    const isBuildFailing = (): boolean =>
+      buildRun.errorMessage !== null ||
+      (buildRun.result !== null && (buildRun.result.exitCode !== 0 || buildRun.result.timedOut));
+
+    while (
+      isBuildFailing() &&
+      selfHealAttempts < MAX_INTERNAL_SELF_HEAL_ATTEMPTS &&
+      !context.abortSignal.aborted
+    ) {
+      const failureDetail =
+        buildRun.errorMessage !== null
+          ? `Build runner error: ${buildRun.errorMessage}`
+          : summarizeCommandFailure(buildRun.result!);
+
+      const currentFingerprint = normalizeErrorFingerprint(failureDetail);
+      if (lastErrorFingerprint !== null && currentFingerprint === lastErrorFingerprint) {
+        stoppedByRepeatBreaker = true;
+        await context.hybridContext.writeRawLog(context.sandbox, {
+          projectId: context.project.id,
+          nodeId: context.node.id,
+          roleKey: context.roleKey,
+          event: 'frontend_dev_self_heal_stopped_repeat',
+          note: `Identical build error repeated (${currentFingerprint.slice(0, 120)}); stopping internal repair loop.`,
+        });
+        break;
+      }
+      lastErrorFingerprint = currentFingerprint;
+      selfHealAttempts += 1;
+
+      const latestTree = await listWorkspaceTreeSummary(context.sandbox);
+      const diagnosticHints = buildTargetedDiagnosticHint(failureDetail, latestTree.allFiles);
+      const currentFilesBlock = await readFilesForFrontendRepair(context, [
+        ...writtenFilesSet,
+        'package.json',
+      ]);
+
+      const repairPrompt = [
+        `Project: ${context.project.title}`,
+        `SELF-HEALING REPAIR PASS (${selfHealAttempts}/${MAX_INTERNAL_SELF_HEAL_ATTEMPTS})`,
+        'Your frontend build verification FAILED. Fix the root cause cleanly right now so the build command exits with code 0.',
+        '',
+        '### Exact Failure Output',
+        failureDetail,
+        '',
+        '### Targeted Root-Cause Diagnosis',
+        diagnosticHints,
+        '',
+        '### Current Workspace File Tree',
+        latestTree.treeText,
+        '',
+        currentFilesBlock.length > 0 ? `### Current Files\n${currentFilesBlock}` : '',
+        '',
+        'Respond with ONLY a valid JSON object matching:',
+        '{',
+        '  "summary": "<concise 1-2 sentence summary of what you fixed>",',
+        '  "files": [{ "path": "relative/path", "content": "<full updated file contents>" }],',
+        '  "buildCommand": { "command": "node", "args": ["scripts/build.mjs"] },',
+        '  "notes": "<short updated notes for QA>"',
+        '}',
+      ].join('\n');
+
+      const repairCompletion = await context.modelRouter.complete({
+        primaryModel: agent.primary_model,
+        fallbackModel: agent.fallback_model,
+        messages: [
+          { role: 'system', content: specialistSystemPrompt },
+          { role: 'user', content: repairPrompt },
+        ],
+        jsonMode: true,
+        temperature: 0.12,
+        maxTokens: mastery.maxTokens,
+      });
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: `frontend_dev_self_heal_attempt_${selfHealAttempts}`,
+        model: {
+          provider: repairCompletion.provider,
+          requestedModel: repairCompletion.requestedModel,
+          actualModel: repairCompletion.actualModel,
+          usedFallback: repairCompletion.usedFallback,
+          ...(repairCompletion.fallbackReason !== undefined
+            ? { fallbackReason: repairCompletion.fallbackReason }
+            : {}),
+          durationMs: repairCompletion.durationMs,
+        },
+        rawPrompt: repairPrompt,
+        rawOutput: repairCompletion.content,
+      });
+
+      const repairPatch = parseStructuredCodePatch(repairCompletion.content);
+      if (repairPatch === null || repairPatch.files.length === 0) {
+        break;
+      }
+
+      activePatch = {
+        ...activePatch,
+        ...repairPatch,
+        buildCommand: repairPatch.buildCommand ?? activePatch?.buildCommand,
+      };
+      await applyPatchFiles(repairPatch);
+
+      buildRun = await runFrontendBuildSafely(context, activePatch);
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: `frontend_dev_self_heal_verify_${selfHealAttempts}`,
+        rawOutput:
+          buildRun.result !== null
+            ? `exitCode=${String(buildRun.result.exitCode)}\nSTDOUT:\n${buildRun.result.stdout}\nSTDERR:\n${buildRun.result.stderr}`
+            : `ERROR:\n${buildRun.errorMessage ?? 'unknown error'}`,
+      });
+
+      if (!isBuildFailing()) {
+        selfHealed = true;
+      }
+    }
+
+    const writtenFiles = Array.from(writtenFilesSet);
+    const buildResult = buildRun.result;
+    const buildFailedFinal = isBuildFailing();
+
     const buildStatusLine =
-      buildResult === null
-        ? 'Not run (no build script detected)'
-        : buildResult.exitCode === 0
-          ? `PASS (exit 0 in ${buildResult.durationMs}ms)`
-          : `FAIL (exit ${String(buildResult.exitCode)})`;
+      buildRun.errorMessage !== null
+        ? `FAIL (${buildRun.errorMessage.slice(0, 120)})`
+        : buildResult === null
+          ? 'Not run (no build script detected)'
+          : buildResult.exitCode === 0 && !buildResult.timedOut
+            ? `PASS (exit 0 in ${buildResult.durationMs}ms${selfHealed ? `, self-healed in ${selfHealAttempts} pass(es)` : ''})`
+            : `FAIL (exit ${String(buildResult.exitCode)})`;
 
     const handoffMarkdown = [
       '# Frontend Dev Handoff',
@@ -189,12 +389,17 @@ export class FrontendDevAgent implements AgentStepHandler {
       `- Project: ${context.project.title}`,
       `- Mode: ${isFixOrRevision ? 'Fix / Revision' : 'Initial Build'}`,
       `- Build Verification: ${buildStatusLine}`,
+      ...(selfHealAttempts > 0
+        ? [
+            `- Internal Self-Heal Passes: ${selfHealAttempts} (${selfHealed ? 'Resolved' : stoppedByRepeatBreaker ? 'Stopped by Repeat-Error Breaker' : 'Still Failing'})`,
+          ]
+        : []),
       '',
       '## Files Written',
       writtenFiles.length > 0
         ? writtenFiles.map((file) => `- \`${file}\``).join('\n')
         : '- (no files changed)',
-      patch?.notes !== undefined ? `\n## Notes\n${patch.notes}\n` : '',
+      activePatch?.notes !== undefined ? `\n## Notes\n${activePatch.notes}\n` : '',
     ].join('\n');
 
     await context.hybridContext.writeContextMarkdown(
@@ -205,12 +410,15 @@ export class FrontendDevAgent implements AgentStepHandler {
 
     const defaultSummary =
       `Frontend Dev updated ${writtenFiles.length} file(s); build: ${buildStatusLine}.`;
-    const summary = patch?.summary ?? defaultSummary;
+    const baseSummary = activePatch?.summary ?? defaultSummary;
+    const summary = selfHealed
+      ? `${baseSummary} (Self-healed build failure in ${selfHealAttempts} internal pass(es)).`
+      : baseSummary;
 
     return {
       decision: 'next',
       summary,
-      stepStatus: buildResult !== null && buildResult.exitCode !== 0 ? 'warning' : 'completed',
+      stepStatus: buildFailedFinal ? 'warning' : 'completed',
     };
   }
 }
