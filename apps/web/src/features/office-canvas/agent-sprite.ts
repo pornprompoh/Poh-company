@@ -107,11 +107,14 @@ export class AgentSprite {
   private lastMessage: string | null = null;
   private elapsedSec = Math.random() * 6;
   private celebrateTimerSec = 0;
+  private celebrateDelaySec = 0;
   private facingDir: 1 | -1 = 1;
   private isHovered = false;
   private isSelected = false;
   private manualControlActive = false;
   private manualMoving = false;
+  private breakWalkActive = false;
+  private breakWalkMoving = false;
   private pendingVisualState: { readonly state: AgentVisualState; readonly message?: string } | null =
     null;
 
@@ -212,8 +215,83 @@ export class AgentSprite {
     return { ...this.homePosition };
   }
 
+  public getAccentColorNumber(): number {
+    return this.accentColor;
+  }
+
+  public getHeadAnchorWorldPos(): { readonly x: number; readonly y: number } {
+    return {
+      x: this.container.position.x,
+      y: this.container.position.y + this.bodyLayer.y,
+    };
+  }
+
   public isUnderManualControl(): boolean {
     return this.manualControlActive;
+  }
+
+  public isOnIdleBreak(): boolean {
+    return this.breakWalkActive;
+  }
+
+  public isIdleBreakEligible(): boolean {
+    return (
+      this.state === 'idle' &&
+      !this.manualControlActive &&
+      !this.breakWalkActive &&
+      this.celebrateTimerSec <= 0 &&
+      this.celebrateDelaySec <= 0
+    );
+  }
+
+  public setBreakWalkActive(active: boolean): void {
+    if (this.breakWalkActive === active) {
+      return;
+    }
+    this.breakWalkActive = active;
+    this.breakWalkMoving = false;
+    this.syncCharacterPoseTexture();
+    this.redrawStatusVisuals();
+  }
+
+  public setBreakWalkPosition(
+    gridX: number,
+    gridY: number,
+    facingDir: 1 | -1,
+    isMoving: boolean,
+  ): void {
+    this.currentGridPos = { x: gridX, y: gridY };
+    if (this.facingDir !== facingDir) {
+      this.facingDir = facingDir;
+      this.applyFacingScale();
+    }
+    if (this.breakWalkMoving !== isMoving) {
+      this.breakWalkMoving = isMoving;
+      this.syncCharacterPoseTexture();
+    }
+    this.syncScreenPosition(18);
+  }
+
+  public finishBreakReturnToDesk(): void {
+    this.breakWalkActive = false;
+    this.breakWalkMoving = false;
+    this.facingDir = 1;
+    this.applyFacingScale();
+    this.currentGridPos = { ...this.homePosition };
+    this.bodyLayer.x = 0;
+    this.bodyLayer.y = 0;
+    this.statusBubbleLayer.y = 0;
+
+    const pending = this.pendingVisualState;
+    this.pendingVisualState = null;
+
+    if (pending !== null) {
+      this.setState(pending.state, pending.message);
+    } else {
+      this.syncScreenPosition(14);
+      this.syncCharacterPoseTexture();
+      this.redrawStatusVisuals();
+    }
   }
 
   public setManualControlActive(active: boolean): void {
@@ -224,7 +302,9 @@ export class AgentSprite {
     this.manualMoving = false;
 
     if (active) {
-      // Cancel any in-progress AI walk animation cleanly while keeping current position
+      // Cancel any in-progress AI walk or idle break cleanly while keeping current position
+      this.breakWalkActive = false;
+      this.breakWalkMoving = false;
       this.handoffPhase = 'none';
       this.forwardWaypoints = [];
       this.returnWaypoints = [];
@@ -389,8 +469,15 @@ export class AgentSprite {
   }
 
   public triggerCelebrate(): void {
+    this.triggerCelebrateJump(0);
+  }
+
+  public triggerCelebrateJump(delaySec = 0): void {
+    this.celebrateDelaySec = Math.max(0, delaySec);
     this.celebrateTimerSec = CELEBRATE_DURATION_SEC;
-    this.setState('idle', 'Task completed');
+    if (!this.manualControlActive && !this.breakWalkActive) {
+      this.setState('idle', 'Task completed');
+    }
   }
 
   public tick(deltaSec: number): void {
@@ -408,6 +495,32 @@ export class AgentSprite {
         this.bodyLayer.y = idleBob;
         this.statusBubbleLayer.y = idleBob;
       }
+      this.redrawStatusVisuals();
+      return;
+    }
+
+    if (this.breakWalkActive) {
+      if (this.breakWalkMoving) {
+        const walkBounce = -Math.abs(Math.sin(this.elapsedSec * 12)) * 3.2;
+        this.bodyLayer.x = 0;
+        this.bodyLayer.y = walkBounce;
+        this.statusBubbleLayer.y = walkBounce;
+      } else {
+        const chillBob = Math.sin(this.elapsedSec * 2.2) * 1.0;
+        this.bodyLayer.x = 0;
+        this.bodyLayer.y = chillBob;
+        this.statusBubbleLayer.y = chillBob;
+      }
+      this.redrawStatusVisuals();
+      return;
+    }
+
+    if (this.celebrateDelaySec > 0) {
+      this.celebrateDelaySec = Math.max(0, this.celebrateDelaySec - deltaSec);
+      const idleBob = Math.sin(this.elapsedSec * 2.4) * 1.0;
+      this.bodyLayer.x = 0;
+      this.bodyLayer.y = idleBob;
+      this.statusBubbleLayer.y = idleBob;
       this.redrawStatusVisuals();
       return;
     }
@@ -630,6 +743,10 @@ export class AgentSprite {
     let nextTexture: Texture | null = this.characterTextures.idle;
     if (this.manualControlActive) {
       nextTexture = this.manualMoving
+        ? (this.characterTextures.walk ?? this.characterTextures.idle)
+        : this.characterTextures.idle;
+    } else if (this.breakWalkActive) {
+      nextTexture = this.breakWalkMoving
         ? (this.characterTextures.walk ?? this.characterTextures.idle)
         : this.characterTextures.idle;
     } else if (this.state === 'working') {
@@ -861,7 +978,8 @@ export class AgentSprite {
 
   private syncScreenPosition(depthOffset: number): void {
     const iso = gridToIso(this.currentGridPos.x, this.currentGridPos.y);
-    const isAtDesk = !this.manualControlActive && this.state !== 'walk_handoff';
+    const isAtDesk =
+      !this.manualControlActive && !this.breakWalkActive && this.state !== 'walk_handoff';
     const posX = iso.x + (isAtDesk ? 12 : 0);
     const posY = iso.y + (isAtDesk ? 10 : 6);
     const zIndex = computeIsoDepth(this.currentGridPos.x, this.currentGridPos.y, depthOffset);

@@ -181,6 +181,108 @@ function normalizeAndEncode(buf, targetPeak = 0.7) {
   return encodePcm16MonoWav(buf);
 }
 
+// Shared Footstep & Interaction SFX Builders (Soft, Non-Intrusive)
+function buildFootstepWoodWav(baseHz = 220, seed = 501) {
+  const b = createBuffer(0.06);
+  // Warm hollow wooden knock (low-mid thump + faint brush transient)
+  addTone(b, {
+    startSec: 0.0,
+    durationSec: 0.048,
+    freqStart: baseHz * 1.35,
+    freqEnd: baseHz * 0.72,
+    wave: 'sine',
+    gain: 0.42,
+    harmonic2: 0.14,
+    attackSec: 0.003,
+    releaseSec: 0.04,
+  });
+  addFilteredNoise(b, {
+    startSec: 0.0,
+    durationSec: 0.03,
+    cutoffStartHz: 780,
+    cutoffEndHz: 320,
+    gain: 0.16,
+    attackSec: 0.002,
+    releaseSec: 0.024,
+    seed,
+  });
+  applyLowPass(b, 1400);
+  return normalizeAndEncode(b, 0.42);
+}
+
+function buildFootstepTileWav(cutoffHz = 1150, seed = 502) {
+  const b = createBuffer(0.05);
+  // Crisp soft studio tile step (short filtered click + light shoe tap)
+  addFilteredNoise(b, {
+    startSec: 0.0,
+    durationSec: 0.036,
+    cutoffStartHz: cutoffHz,
+    cutoffEndHz: cutoffHz * 0.55,
+    gain: 0.34,
+    attackSec: 0.002,
+    releaseSec: 0.028,
+    seed,
+  });
+  addTone(b, {
+    startSec: 0.0,
+    durationSec: 0.028,
+    freqStart: 520,
+    freqEnd: 290,
+    wave: 'triangle',
+    gain: 0.18,
+    attackSec: 0.002,
+    releaseSec: 0.022,
+  });
+  applyLowPass(b, 2200);
+  return normalizeAndEncode(b, 0.38);
+}
+
+function buildInteractBuffWav(notes, wave = 'triangle') {
+  const b = createBuffer(0.22);
+  notes.forEach((freq, idx) => {
+    addTone(b, {
+      startSec: idx * 0.052,
+      durationSec: 0.11,
+      freqStart: freq,
+      wave,
+      gain: 0.28 + idx * 0.03,
+      harmonic2: 0.18,
+      attackSec: 0.006,
+      releaseSec: 0.075,
+    });
+  });
+  applyLowPass(b, 3200);
+  return normalizeAndEncode(b, 0.58);
+}
+
+function buildInteractGreetWav(f1 = 587.33, f2 = 880.0, wave = 'sine') {
+  const b = createBuffer(0.17);
+  addTone(b, {
+    startSec: 0.0,
+    durationSec: 0.068,
+    freqStart: f1,
+    freqEnd: f1 * 1.08,
+    wave,
+    gain: 0.34,
+    harmonic2: 0.14,
+    attackSec: 0.005,
+    releaseSec: 0.045,
+  });
+  addTone(b, {
+    startSec: 0.058,
+    durationSec: 0.1,
+    freqStart: f2,
+    freqEnd: f2 * 1.04,
+    wave,
+    gain: 0.36,
+    harmonic2: 0.18,
+    attackSec: 0.005,
+    releaseSec: 0.07,
+  });
+  applyLowPass(b, 3400);
+  return normalizeAndEncode(b, 0.56);
+}
+
 // ============================================================================
 // THEME 1: SOFTWARE-HOUSE (Clean 16-bit/32-bit Tech Studio)
 // ============================================================================
@@ -278,6 +380,10 @@ function buildSoftwareHouseAudio() {
       addTone(b, { startSec: 0.08, durationSec: 0.26, freqStart: 659.25, freqEnd: 1318.5, wave: 'triangle', gain: 0.26, releaseSec: 0.2 });
       return normalizeAndEncode(b, 0.65);
     },
+    'environment/footstep-wood.wav': () => buildFootstepWoodWav(220, 501),
+    'environment/footstep-tile.wav': () => buildFootstepTileWav(1120, 502),
+    'environment/interact-buff.wav': () => buildInteractBuffWav([523.25, 659.25, 987.77], 'triangle'),
+    'environment/interact-greet.wav': () => buildInteractGreetWav(587.33, 880.0, 'sine'),
   };
 }
 
@@ -387,6 +493,10 @@ function buildCyberpunkAudio() {
       applyLowPass(b, 3400);
       return normalizeAndEncode(b, 0.66);
     },
+    'environment/footstep-wood.wav': () => buildFootstepWoodWav(240, 511),
+    'environment/footstep-tile.wav': () => buildFootstepTileWav(1320, 512),
+    'environment/interact-buff.wav': () => buildInteractBuffWav([440.0, 659.25, 1174.66], 'saw'),
+    'environment/interact-greet.wav': () => buildInteractGreetWav(659.25, 987.77, 'triangle'),
   };
 }
 
@@ -488,6 +598,10 @@ function buildCozyLoftAudio() {
       addTone(b, { startSec: 0.15, durationSec: 0.22, freqStart: 659.25, wave: 'sine', gain: 0.26, releaseSec: 0.18 });
       return normalizeAndEncode(b, 0.65);
     },
+    'environment/footstep-wood.wav': () => buildFootstepWoodWav(195, 521),
+    'environment/footstep-tile.wav': () => buildFootstepTileWav(980, 522),
+    'environment/interact-buff.wav': () => buildInteractBuffWav([392.0, 523.25, 783.99], 'sine'),
+    'environment/interact-greet.wav': () => buildInteractGreetWav(523.25, 698.46, 'sine'),
   };
 }
 
@@ -1035,6 +1149,10 @@ const SHARED_CUES_MANIFEST = {
   'door:open': 'environment/door-open.wav',
   'door:close': 'environment/door-close.wav',
   'theme:switch': 'environment/theme-switch.wav',
+  'footstep:wood': 'environment/footstep-wood.wav',
+  'footstep:tile': 'environment/footstep-tile.wav',
+  'interact:buff': 'environment/interact-buff.wav',
+  'interact:greet': 'environment/interact-greet.wav',
 };
 
 const AUDIO_THEMES = [
@@ -1086,7 +1204,11 @@ apps/web/public/assets/audio/
 │       └── environment/
 │           ├── door-open.wav
 │           ├── door-close.wav
-│           └── theme-switch.wav
+│           ├── theme-switch.wav
+│           ├── footstep-wood.wav
+│           ├── footstep-tile.wav
+│           ├── interact-buff.wav
+│           └── interact-greet.wav
 └── ui/
     ├── button-click.wav
     └── toggle-sound.wav
@@ -1123,6 +1245,10 @@ apps/web/public/assets/audio/
 | \`door:open\` | \`environment/door-open.wav\` | ประตูห้องกระจก CEO เลื่อนเปิดอัตโนมัติ |
 | \`door:close\` | \`environment/door-close.wav\` | ประตูห้องกระจก CEO เลื่อนปิดอัตโนมัติ |
 | \`theme:switch\` | \`environment/theme-switch.wav\` | กดสลับธีมฐานบนฉาก PixiJS |
+| \`footstep:wood\` | \`environment/footstep-wood.wav\` | เสียงฝีเท้าพื้นไม้ (ห้อง CEO หรือธีม Cozy Loft) |
+| \`footstep:tile\` | \`environment/footstep-tile.wav\` | เสียงฝีเท้าพื้นกระเบื้อง/พื้นเรียบโถงออฟฟิศ |
+| \`interact:buff\` | \`environment/interact-buff.wav\` | กด \`[E]\` ดื่มกาแฟ/น้ำ รับบัฟเดินไวชั่วคราว |
+| \`interact:greet\` | \`environment/interact-greet.wav\` | กด \`[E]\` หรือเดินชนทักทายเพื่อนร่วมงาน |
 | \`ui:click\` | \`ui/button-click.wav\` | เสียงคลิก UI สั้นๆ |
 | \`ui:toggle\` | \`ui/toggle-sound.wav\` | เสียงสลับปุ่มเปิด/ปิดเสียง |
 

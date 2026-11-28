@@ -9,11 +9,32 @@ export {
   type ControlSessionSnapshot,
   type ControllableAgentTarget,
 } from '@/features/office-canvas/agent-player-controller';
+export { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
 export {
   ControlModeHud,
   type ControlModeHudProps,
 } from '@/features/office-canvas/control-mode-hud';
+export {
+  DayNightLighting,
+  LIGHTING_MODE_STORAGE_KEY,
+  getStoredLightingMode,
+  isValidLightingMode,
+  resolveLightingPeriod,
+  setStoredLightingMode,
+  type LightingMode,
+  type ResolvedLightingPeriod,
+} from '@/features/office-canvas/day-night-lighting';
 export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+export {
+  IdleBreakScheduler,
+  type IdleBreakAgentTarget,
+  type IdleBreakPhase,
+  type IdleBreakSchedulerOptions,
+} from '@/features/office-canvas/idle-break-scheduler';
+export {
+  LightingModeSwitcher,
+  type LightingModeSwitcherProps,
+} from '@/features/office-canvas/lighting-mode-switcher';
 export { OfficeCanvas, type OfficeCanvasProps } from '@/features/office-canvas/office-canvas';
 export {
   ZONED_OFFICE_FLOORPLAN,
@@ -42,6 +63,11 @@ export {
   type FindWalkablePathOptions,
   type GridCell,
 } from '@/features/office-canvas/office-walkability';
+export {
+  SpeechBubbleLayer,
+  formatBubbleText,
+  type SpeechBubbleOptions,
+} from '@/features/office-canvas/speech-bubble-layer';
 export { ThemeSwitcher, type ThemeSwitcherProps } from '@/features/office-canvas/theme-switcher';
 export {
   useCompanyAgents,

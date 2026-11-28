@@ -12,6 +12,12 @@ import { clientEventBus } from '@/core/event-bus';
 import { AgentInspectorPanel } from '@/features/office-canvas/agent-inspector-panel';
 import type { ControlSessionSnapshot } from '@/features/office-canvas/agent-player-controller';
 import { ControlModeHud } from '@/features/office-canvas/control-mode-hud';
+import {
+  getStoredLightingMode,
+  setStoredLightingMode,
+  type LightingMode,
+} from '@/features/office-canvas/day-night-lighting';
+import { LightingModeSwitcher } from '@/features/office-canvas/lighting-mode-switcher';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
 import {
   getStoredCompanyThemeId,
@@ -75,7 +81,11 @@ export function OfficeCanvas({
   const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(
     () => getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId,
   );
+  const [lightingMode, setLightingMode] = useState<LightingMode>(() => getStoredLightingMode());
   const [isThemeSwitching, setIsThemeSwitching] = useState(false);
+
+  const seenMessageIdsRef = useRef<Set<string>>(new Set());
+  const lastMessagesProjectIdRef = useRef<string | null>(null);
 
   const { entities, loading, error, refetch } = useCompanyAgents(companyId);
   const [selectedAgent, setSelectedAgent] = useState<SelectedAgentInfo | null>(null);
@@ -100,10 +110,12 @@ export function OfficeCanvas({
     }
 
     const initialThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
+    const initialLightingMode = getStoredLightingMode();
     const scene = new OfficeScene({
       hostElement,
       eventBus: clientEventBus,
       themeId: initialThemeId,
+      lightingMode: initialLightingMode,
       onAgentSelect: (info) => {
         const nextId = info?.agent.id ?? null;
         if (nextId !== null && nextId !== prevSelectedIdRef.current) {
@@ -156,6 +168,33 @@ export function OfficeCanvas({
       setIsThemeSwitching(false);
     });
   };
+
+  const handleChangeLightingMode = useCallback((nextMode: LightingMode): void => {
+    setLightingMode(nextMode);
+    setStoredLightingMode(nextMode);
+    onSelectSoundRef.current?.();
+    sceneRef.current?.setLightingMode(nextMode);
+  }, []);
+
+  // Trigger Live Pixel Speech Bubble only for newly arriving Realtime feed messages (skip historical loads)
+  useEffect(() => {
+    const activeProjectId = recentMessages[0]?.project_id ?? null;
+    if (activeProjectId !== lastMessagesProjectIdRef.current) {
+      lastMessagesProjectIdRef.current = activeProjectId;
+      seenMessageIdsRef.current = new Set(recentMessages.map((msg) => msg.id));
+      return;
+    }
+
+    for (const msg of recentMessages) {
+      if (seenMessageIdsRef.current.has(msg.id)) {
+        continue;
+      }
+      seenMessageIdsRef.current.add(msg.id);
+      if (msg.sender_agent_id !== null && msg.summary_text.trim().length > 0) {
+        sceneRef.current?.showAgentSpeech(msg.sender_agent_id, msg.summary_text);
+      }
+    }
+  }, [recentMessages]);
 
   // Push latest company agents + desk positions into PixiJS scene
   useEffect(() => {
@@ -302,12 +341,16 @@ export function OfficeCanvas({
         )}
       </div>
 
-      {/* Minimal Top-Right Base Theme Switcher HUD */}
-      <ThemeSwitcher
-        activeThemeId={activeThemeId}
-        isSwitching={isThemeSwitching}
-        onSelectTheme={handleSelectTheme}
-      />
+      {/* Minimal Top-Right Lighting & Base Theme Controls HUD */}
+      <div className="absolute right-3 top-3 z-10 flex items-center gap-2">
+        <LightingModeSwitcher mode={lightingMode} onChangeMode={handleChangeLightingMode} />
+        <ThemeSwitcher
+          embedded
+          activeThemeId={activeThemeId}
+          isSwitching={isThemeSwitching}
+          onSelectTheme={handleSelectTheme}
+        />
+      </div>
 
       {/* Loading / Error / Empty Overlay */}
       {loading && (

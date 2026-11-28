@@ -83,6 +83,17 @@ const FALLBACK_SYNTH_NOTES: Readonly<Record<SoundCueKey, readonly FallbackSynthN
     { freqHz: 523.25, delaySec: 0, durationSec: 0.08, type: 'sine', gain: 0.07 },
     { freqHz: 783.99, delaySec: 0.07, durationSec: 0.12, type: 'triangle', gain: 0.07 },
   ],
+  'footstep:wood': [{ freqHz: 220, delaySec: 0, durationSec: 0.035, type: 'sine', gain: 0.025 }],
+  'footstep:tile': [{ freqHz: 480, delaySec: 0, durationSec: 0.028, type: 'triangle', gain: 0.02 }],
+  'interact:buff': [
+    { freqHz: 523.25, delaySec: 0, durationSec: 0.06, type: 'triangle', gain: 0.06 },
+    { freqHz: 659.25, delaySec: 0.05, durationSec: 0.06, type: 'triangle', gain: 0.06 },
+    { freqHz: 987.77, delaySec: 0.1, durationSec: 0.09, type: 'triangle', gain: 0.07 },
+  ],
+  'interact:greet': [
+    { freqHz: 587.33, delaySec: 0, durationSec: 0.05, type: 'sine', gain: 0.06 },
+    { freqHz: 880, delaySec: 0.05, durationSec: 0.07, type: 'sine', gain: 0.06 },
+  ],
   'ui:click': [{ freqHz: 880, delaySec: 0, durationSec: 0.035, type: 'sine', gain: 0.05 }],
   'ui:toggle': [
     { freqHz: 587.33, delaySec: 0, durationSec: 0.045, type: 'sine', gain: 0.06 },
@@ -198,7 +209,16 @@ export class MultiThemeAudioEngine implements SoundFxEngine {
       try {
         const source = ctx.createBufferSource();
         source.buffer = buffer;
-        source.connect(this.masterGain);
+        const cueGainScale =
+          cue === 'footstep:wood' || cue === 'footstep:tile' ? 0.28 : 1;
+        if (cueGainScale < 1) {
+          const subGain = ctx.createGain();
+          subGain.gain.value = cueGainScale;
+          source.connect(subGain);
+          subGain.connect(this.masterGain);
+        } else {
+          source.connect(this.masterGain);
+        }
         source.start(0);
         return true;
       } catch {

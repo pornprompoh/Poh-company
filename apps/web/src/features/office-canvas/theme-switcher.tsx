@@ -10,12 +10,14 @@ import { cn } from '@/lib/utils';
 export interface ThemeSwitcherProps {
   readonly activeThemeId: OfficeThemeId;
   readonly isSwitching?: boolean;
+  readonly embedded?: boolean;
   readonly onSelectTheme: (themeId: OfficeThemeId) => void;
 }
 
 export function ThemeSwitcher({
   activeThemeId,
   isSwitching = false,
+  embedded = false,
   onSelectTheme,
 }: ThemeSwitcherProps) {
   const [open, setOpen] = useState(false);
@@ -56,7 +58,7 @@ export function ThemeSwitcher({
   };
 
   return (
-    <div ref={rootRef} className="absolute right-3 top-3 z-10">
+    <div ref={rootRef} className={cn(embedded ? 'relative' : 'absolute right-3 top-3 z-10')}>
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
@@ -94,7 +96,7 @@ export function ThemeSwitcher({
       {open && (
         <div
           role="menu"
-          className="mt-2 w-60 rounded-xl border border-zinc-800/95 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur"
+          className="absolute right-0 top-full mt-2 w-60 rounded-xl border border-zinc-800/95 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur"
         >
           <div className="px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
             Base Theme

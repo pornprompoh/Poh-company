@@ -19,6 +19,10 @@ export type SoundCueKey =
   | 'door:open'
   | 'door:close'
   | 'theme:switch'
+  | 'footstep:wood'
+  | 'footstep:tile'
+  | 'interact:buff'
+  | 'interact:greet'
   | 'ui:click'
   | 'ui:toggle';
 
@@ -45,6 +49,10 @@ export const SOUND_CUE_CATALOG: readonly SoundCueCatalogItem[] = [
   { key: 'door:open', label: 'Door Open', category: 'Environment', cooldownMs: 220 },
   { key: 'door:close', label: 'Door Close', category: 'Environment', cooldownMs: 220 },
   { key: 'theme:switch', label: 'Theme Switch', category: 'Environment', cooldownMs: 220 },
+  { key: 'footstep:wood', label: 'Step (Wood)', category: 'Environment', cooldownMs: 180 },
+  { key: 'footstep:tile', label: 'Step (Tile)', category: 'Environment', cooldownMs: 180 },
+  { key: 'interact:buff', label: 'Interact Buff', category: 'Environment', cooldownMs: 240 },
+  { key: 'interact:greet', label: 'Coworker Greet', category: 'Environment', cooldownMs: 220 },
   { key: 'ui:click', label: 'Button Click', category: 'UI', cooldownMs: 80, isGlobalUi: true },
   { key: 'ui:toggle', label: 'Toggle Sound', category: 'UI', cooldownMs: 100, isGlobalUi: true },
 ] as const;
@@ -64,6 +72,10 @@ const THEME_RELATIVE_CUE_PATHS: Readonly<
   'door:open': 'environment/door-open.wav',
   'door:close': 'environment/door-close.wav',
   'theme:switch': 'environment/theme-switch.wav',
+  'footstep:wood': 'environment/footstep-wood.wav',
+  'footstep:tile': 'environment/footstep-tile.wav',
+  'interact:buff': 'environment/interact-buff.wav',
+  'interact:greet': 'environment/interact-greet.wav',
 };
 
 const GLOBAL_UI_CUE_PATHS: Readonly<Record<'ui:click' | 'ui:toggle', string>> = {
