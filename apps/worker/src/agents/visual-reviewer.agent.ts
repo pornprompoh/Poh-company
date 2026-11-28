@@ -31,13 +31,23 @@ export interface VisualReviewerAgentOptions {
   readonly readyTimeoutMs?: number;
 }
 
+const UNSAFE_DIRECT_NODE_PATTERN = /["'`;|&<>(){}$*?]/;
+const INLINE_NODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
 function parseSimpleNodeScript(scriptBody: string): ParsedStartCommand | null {
-  const match = /^node\s+(.+)$/i.exec(scriptBody.trim());
+  const trimmed = scriptBody.trim();
+  if (UNSAFE_DIRECT_NODE_PATTERN.test(trimmed)) {
+    return null;
+  }
+  const match = /^node\s+(.+)$/i.exec(trimmed);
   if (match === null || match[1] === undefined) {
     return null;
   }
   const tokens = match[1].trim().split(/\s+/).filter((t) => t.length > 0);
-  return tokens.length > 0 ? { command: 'node', args: tokens } : null;
+  if (tokens.length === 0 || tokens.some((token) => INLINE_NODE_FLAGS.has(token.toLowerCase()))) {
+    return null;
+  }
+  return { command: 'node', args: tokens };
 }
 
 async function resolvePreviewStartCommand(

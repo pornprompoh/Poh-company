@@ -540,4 +540,57 @@ describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
     assert.ok(rawLog.includes('qa_verification_fail'));
     assert.ok(rawLog.includes('Assertion failed'));
   });
+
+  it('QaEngineerAgent delegates inline "node -e" scripts safely via pnpm instead of splitting semicolons', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'qa-inline-node-script',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({
+        name: 'qa-inline-node-script',
+        scripts: {
+          build: 'node -e "const fs = require(\'node:fs\'); fs.mkdirSync(\'dist\', { recursive: true });"',
+        },
+      }),
+    );
+
+    const project: Project = {
+      id: 'proj-qa-inline',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'qa-inline-node-script',
+      title: 'QA Inline Script',
+      prompt: 'Run inline node build script safely',
+      status: 'running',
+      current_node_id: 'qa_engineer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[3]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 5,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter('{}'),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    };
+
+    const result = await new QaEngineerAgent().execute(ctx);
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'visual_reviewer');
+  });
 });

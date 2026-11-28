@@ -25,14 +25,20 @@ interface ParsedCommand {
   readonly args: readonly string[];
 }
 
+const UNSAFE_DIRECT_NODE_PATTERN = /["'`;|&<>(){}$*?]/;
+const INLINE_NODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
 function parseSimpleNodeScript(scriptBody: string): ParsedCommand | null {
   const trimmed = scriptBody.trim();
+  if (UNSAFE_DIRECT_NODE_PATTERN.test(trimmed)) {
+    return null;
+  }
   const match = /^node\s+(.+)$/i.exec(trimmed);
   if (match === null || match[1] === undefined) {
     return null;
   }
   const tokens = match[1].trim().split(/\s+/).filter((t) => t.length > 0);
-  if (tokens.length === 0) {
+  if (tokens.length === 0 || tokens.some((token) => INLINE_NODE_FLAGS.has(token.toLowerCase()))) {
     return null;
   }
   return { command: 'node', args: tokens };
@@ -147,20 +153,27 @@ export class QaEngineerAgent implements AgentStepHandler {
     // Gate 1: Build Verification (terminal_whitelist)
     // ------------------------------------------------------------------------
     if (scripts.build !== undefined) {
-      const res = await runScriptViaWhitelist(context, 'build', scripts.build);
-      rawLogs.push(
-        `[GATE 1: BUILD] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
-      );
-      if (res.exitCode === 0 && !res.timedOut) {
-        gates.push({ name: 'Build', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
-      } else {
+      try {
+        const res = await runScriptViaWhitelist(context, 'build', scripts.build);
+        rawLogs.push(
+          `[GATE 1: BUILD] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+        );
+        if (res.exitCode === 0 && !res.timedOut) {
+          gates.push({ name: 'Build', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
+        } else {
+          buildFailed = true;
+          const snippet = (res.stderr || res.stdout || 'Build failed').trim().slice(0, 300);
+          gates.push({
+            name: 'Build',
+            status: 'fail',
+            detail: `exit ${String(res.exitCode)}: ${snippet}`,
+          });
+        }
+      } catch (error: unknown) {
         buildFailed = true;
-        const snippet = (res.stderr || res.stdout || 'Build failed').trim().slice(0, 300);
-        gates.push({
-          name: 'Build',
-          status: 'fail',
-          detail: `exit ${String(res.exitCode)}: ${snippet}`,
-        });
+        const reason = error instanceof Error ? error.message : String(error);
+        rawLogs.push(`[GATE 1: BUILD ERROR] ${reason}`);
+        gates.push({ name: 'Build', status: 'fail', detail: reason.slice(0, 300) });
       }
     } else {
       gates.push({ name: 'Build', status: 'skipped', detail: 'No scripts.build in package.json' });
@@ -170,20 +183,27 @@ export class QaEngineerAgent implements AgentStepHandler {
     // Gate 2: Unit / API Test Verification (terminal_whitelist)
     // ------------------------------------------------------------------------
     if (scripts.test !== undefined) {
-      const res = await runScriptViaWhitelist(context, 'test', scripts.test);
-      rawLogs.push(
-        `[GATE 2: TEST] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
-      );
-      if (res.exitCode === 0 && !res.timedOut) {
-        gates.push({ name: 'Test', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
-      } else {
+      try {
+        const res = await runScriptViaWhitelist(context, 'test', scripts.test);
+        rawLogs.push(
+          `[GATE 2: TEST] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+        );
+        if (res.exitCode === 0 && !res.timedOut) {
+          gates.push({ name: 'Test', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
+        } else {
+          testOrServerFailed = true;
+          const snippet = (res.stderr || res.stdout || 'Tests failed').trim().slice(0, 300);
+          gates.push({
+            name: 'Test',
+            status: 'fail',
+            detail: `exit ${String(res.exitCode)}: ${snippet}`,
+          });
+        }
+      } catch (error: unknown) {
         testOrServerFailed = true;
-        const snippet = (res.stderr || res.stdout || 'Tests failed').trim().slice(0, 300);
-        gates.push({
-          name: 'Test',
-          status: 'fail',
-          detail: `exit ${String(res.exitCode)}: ${snippet}`,
-        });
+        const reason = error instanceof Error ? error.message : String(error);
+        rawLogs.push(`[GATE 2: TEST ERROR] ${reason}`);
+        gates.push({ name: 'Test', status: 'fail', detail: reason.slice(0, 300) });
       }
     } else {
       gates.push({ name: 'Test', status: 'skipped', detail: 'No scripts.test in package.json' });
