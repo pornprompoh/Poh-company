@@ -1,3 +1,6 @@
+import { readFile, stat } from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
 import type { ProjectScreenshot } from '@poh-company/shared';
 import type {
   AgentStepContext,
@@ -12,7 +15,10 @@ import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
-import { normalizeErrorFingerprint } from './self-heal-helper.js';
+import {
+  listWorkspaceTreeSummary,
+  normalizeErrorFingerprint,
+} from './self-heal-helper.js';
 import {
   assertAgentToolAllowed,
   isRecord,
@@ -134,6 +140,89 @@ function summarizeDiagnosticsForPrompt(captures: readonly ViewportCaptureResult[
     .join('\n\n');
 }
 
+const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+};
+
+function pickPreferredStaticEntry(htmlFiles: readonly string[]): string | null {
+  if (htmlFiles.length === 0) {
+    return null;
+  }
+  const preferredOrder = [
+    'public/index.html',
+    'dist/index.html',
+    'frontend/index.html',
+    'index.html',
+  ];
+  for (const candidate of preferredOrder) {
+    const match = htmlFiles.find((file) => file.replace(/\\/g, '/').toLowerCase() === candidate);
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return htmlFiles[0] ?? null;
+}
+
+async function startEphemeralStaticServer(
+  projectRoot: string,
+  entryHtmlRelPath: string,
+): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
+  const normalizedRel = entryHtmlRelPath.replace(/\\/g, '/');
+  const entryAbs = path.resolve(projectRoot, normalizedRel);
+  const serveRoot = path.dirname(entryAbs);
+  const defaultFileName = path.basename(entryAbs);
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const relPath =
+          reqUrl.pathname === '/' ? defaultFileName : reqUrl.pathname.replace(/^\/+/, '');
+        const candidate = path.resolve(serveRoot, relPath);
+        const insideServeRoot =
+          candidate === serveRoot || candidate.startsWith(`${serveRoot}${path.sep}`);
+        const targetFile = insideServeRoot ? candidate : entryAbs;
+
+        const info = await stat(targetFile).catch(() => null);
+        const fileToRead = info !== null && info.isFile() ? targetFile : entryAbs;
+        const ext = path.extname(fileToRead).toLowerCase();
+        const body = await readFile(fileToRead);
+        res.writeHead(200, { 'Content-Type': STATIC_MIME_TYPES[ext] ?? 'application/octet-stream' });
+        res.end(body);
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+      }
+    })();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
 export class VisualReviewerAgent implements AgentStepHandler {
   private readonly readyTimeoutMs: number;
 
@@ -166,14 +255,18 @@ export class VisualReviewerAgent implements AgentStepHandler {
     const hasDevOpsNode = context.company.workflow_graph.nodes.some(
       (node) => node.id === 'devops_release',
     );
+    const staticEntryHtml =
+      startCommand === null
+        ? pickPreferredStaticEntry((await listWorkspaceTreeSummary(context.sandbox)).htmlFiles)
+        : null;
 
-    if (startCommand === null) {
+    if (startCommand === null && staticEntryHtml === null) {
       const skippedReport = [
         '# Visual Review Report',
         '',
         `- Project: ${context.project.title}`,
         '- Status: **SKIPPED (No previewable UI / Dev Server)**',
-        '- Note: Project has no start/dev/preview script in `package.json`; skipped Playwright screenshot capture safely.',
+        '- Note: Project has no start/dev/preview script in `package.json` and no `.html` entry file; skipped Playwright screenshot capture safely.',
         '',
       ].join('\n');
 
@@ -192,26 +285,38 @@ export class VisualReviewerAgent implements AgentStepHandler {
     }
 
     // ------------------------------------------------------------------------
-    // 1. Launch temporary Dev Server (4100-4199) + Capture Headless Screenshots
-    //    Guaranteed Auto-Kill in finally block
+    // 1. Launch temporary Dev Server (4100-4199) or ephemeral static HTML server
+    //    + Capture Headless Screenshots with Guaranteed Auto-Kill in finally block
     // ------------------------------------------------------------------------
     let captures: ViewportCaptureResult[] = [];
-    try {
-      const proc = await context.processManager.start({
-        projectId: context.project.id,
-        sandbox: context.sandbox,
-        command: startCommand.command,
-        args: startCommand.args,
-        readyCheckPath: '/',
-        readyTimeoutMs: this.readyTimeoutMs,
-        maxLifetimeMs: 60_000,
-      });
+    if (startCommand !== null) {
+      try {
+        const proc = await context.processManager.start({
+          projectId: context.project.id,
+          sandbox: context.sandbox,
+          command: startCommand.command,
+          args: startCommand.args,
+          readyCheckPath: '/',
+          readyTimeoutMs: this.readyTimeoutMs,
+          maxLifetimeMs: 60_000,
+        });
 
-      await context.updateProjectPort(proc.port);
-      captures = await playwrightQaTool.captureViewports(proc.url);
-    } finally {
-      await context.processManager.stop(context.project.id);
-      await context.updateProjectPort(null);
+        await context.updateProjectPort(proc.port);
+        captures = await playwrightQaTool.captureViewports(proc.url);
+      } finally {
+        await context.processManager.stop(context.project.id);
+        await context.updateProjectPort(null);
+      }
+    } else if (staticEntryHtml !== null) {
+      const staticServer = await startEphemeralStaticServer(
+        context.sandbox.projectRoot,
+        staticEntryHtml,
+      );
+      try {
+        captures = await playwrightQaTool.captureViewports(staticServer.url);
+      } finally {
+        await staticServer.close();
+      }
     }
 
     // ------------------------------------------------------------------------

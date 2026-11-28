@@ -290,8 +290,36 @@ export class QaEngineerAgent implements AgentStepHandler {
     }
 
     const testOrServerFailed = testFailed || devServerFailed;
-    const overallPassed = !buildFailed && !testOrServerFailed;
-    const workspaceTree = !overallPassed ? await listWorkspaceTreeSummary(context.sandbox) : null;
+    const allGatesSkipped = gates.every((gate) => gate.status === 'skipped');
+    let workspaceIntegrityFailed = false;
+    let workspaceTree =
+      buildFailed || testOrServerFailed || allGatesSkipped
+        ? await listWorkspaceTreeSummary(context.sandbox)
+        : null;
+
+    if (allGatesSkipped && workspaceTree !== null) {
+      const hasPackageJson = workspaceTree.allFiles.some(
+        (filePath) => filePath.toLowerCase() === 'package.json',
+      );
+      const hasHtmlEntry = workspaceTree.htmlFiles.length > 0;
+      if (!hasPackageJson && !hasHtmlEntry) {
+        workspaceIntegrityFailed = true;
+        const emptyDetail =
+          'All QA gates were skipped and no package.json or HTML entry file exists in workspace (refusing to pass an empty/unbuilt project).';
+        gates.push({
+          name: 'Workspace Integrity',
+          status: 'fail',
+          detail: emptyDetail,
+        });
+        failureExcerpts.push(`### Workspace Integrity Failure\n${emptyDetail}`);
+        rawLogs.push(`[GATE 0: WORKSPACE INTEGRITY] FAIL — ${emptyDetail}`);
+      }
+    }
+
+    const overallPassed = !buildFailed && !testOrServerFailed && !workspaceIntegrityFailed;
+    if (!overallPassed && workspaceTree === null) {
+      workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
+    }
     const combinedFailureText = failureExcerpts.join('\n\n');
     const diagnosticHints =
       !overallPassed && workspaceTree !== null
@@ -361,9 +389,17 @@ export class QaEngineerAgent implements AgentStepHandler {
       !buildFailed &&
       workspaceTree !== null &&
       workspaceTree.htmlFiles.length === 0;
+    const missingSpec = !(await context.sandbox.exists('SPEC.md'));
 
-    const retryTargetNodeId =
-      missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
+    const retryTargetNodeId = workspaceIntegrityFailed
+      ? missingSpec && availableNodeIds.has('ceo_manager')
+        ? 'ceo_manager'
+        : availableNodeIds.has('frontend_dev')
+          ? 'frontend_dev'
+          : availableNodeIds.has('ceo_manager')
+            ? 'ceo_manager'
+            : undefined
+      : missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
         ? 'frontend_dev'
         : testOrServerFailed && availableNodeIds.has('backend_dev')
           ? 'backend_dev'

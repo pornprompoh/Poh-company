@@ -907,12 +907,45 @@ export class Orchestrator {
     const agentByRole = new Map<string, Agent>(agents.map((agent) => [agent.role_key, agent]));
     const agentById = new Map<string, Agent>(agents.map((agent) => [agent.id, agent]));
 
-    const sandbox = new FileSandboxTool({
+    let effectiveLayout: WorkspaceLayout = this.workspaceLayout;
+    const primarySandbox = new FileSandboxTool({
       workspaceRoot: this.workspaceRoot,
       companySlug: company.slug,
       projectSlug: initialProject.slug,
       layout: this.workspaceLayout,
     });
+    const primaryHasProjectArtifacts =
+      (await primarySandbox.exists('package.json')) || (await primarySandbox.exists('SPEC.md'));
+
+    if (!primaryHasProjectArtifacts) {
+      const alternateLayout: WorkspaceLayout =
+        this.workspaceLayout === 'nested' ? 'flat' : 'nested';
+      const alternateSandbox = new FileSandboxTool({
+        workspaceRoot: this.workspaceRoot,
+        companySlug: company.slug,
+        projectSlug: initialProject.slug,
+        layout: alternateLayout,
+      });
+      const alternateHasProjectArtifacts =
+        (await alternateSandbox.exists('package.json')) ||
+        (await alternateSandbox.exists('SPEC.md'));
+      if (alternateHasProjectArtifacts) {
+        effectiveLayout = alternateLayout;
+        console.info(
+          `[orchestrator] Reusing existing "${initialProject.slug}" workspace in "${alternateLayout}" layout (${alternateSandbox.projectRoot}) to avoid split-brain resume.`,
+        );
+      }
+    }
+
+    const sandbox =
+      effectiveLayout === this.workspaceLayout
+        ? primarySandbox
+        : new FileSandboxTool({
+            workspaceRoot: this.workspaceRoot,
+            companySlug: company.slug,
+            projectSlug: initialProject.slug,
+            layout: effectiveLayout,
+          });
     await sandbox.ensureProjectDir();
     const terminalWhitelist = new TerminalWhitelistTool(sandbox);
 

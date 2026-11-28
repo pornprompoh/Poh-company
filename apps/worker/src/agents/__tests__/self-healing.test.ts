@@ -638,4 +638,49 @@ describe('Self-Healing Dev/QA Execution & Progress-Aware Loop Protection', () =>
     assert.equal(projectState.status, 'done');
     assert.equal(projectState.retry_count, 0);
   });
+
+  it('QaEngineerAgent refuses to pass an empty workspace where all 3 gates are skipped and no code exists', async () => {
+    const emptySandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'qa-empty-workspace',
+    });
+    await emptySandbox.ensureProjectDir();
+    await emptySandbox.writeMarkdown('BRIEF.md', '# Empty Ghost Folder\n');
+
+    const res = await new QaEngineerAgent({ readyTimeoutMs: 1_500 }).execute({
+      project: {
+        id: 'proj-qa-empty',
+        company_id: TEST_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'qa-empty-workspace',
+        title: 'Empty Ghost Workspace',
+        prompt: 'Verify empty workspace protection',
+        status: 'running',
+        current_node_id: 'qa_engineer',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: TEST_COMPANY,
+      node: TEST_COMPANY.workflow_graph.nodes[2]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 3,
+      sandbox: emptySandbox,
+      terminalWhitelist: new TerminalWhitelistTool(emptySandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createSequenceRouter(['{}'], []),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(res.decision, 'retry');
+    assert.equal(res.retryTargetNodeId, 'frontend_dev');
+    const report = await emptySandbox.readFile('QA_REPORT.md');
+    assert.ok(report.includes('**FAIL**'));
+    assert.ok(report.includes('Workspace Integrity'));
+  });
 });
