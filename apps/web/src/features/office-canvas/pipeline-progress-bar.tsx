@@ -36,7 +36,8 @@ export interface PipelineProgressBarProps {
   readonly activeProject: Project | null;
   readonly recentMessages: readonly ProjectMessage[];
   readonly agentVisualStates: Readonly<Record<string, AgentVisualState>>;
-  readonly placement?: 'top' | 'second-row';
+  readonly inline?: boolean;
+  readonly compact?: boolean;
   readonly onFocusAgent: (agentId: string) => void;
 }
 
@@ -56,7 +57,8 @@ export function PipelineProgressBar({
   activeProject,
   recentMessages,
   agentVisualStates,
-  placement = 'top',
+  inline = false,
+  compact = false,
   onFocusAgent,
 }: PipelineProgressBarProps) {
   if (orderedAgents.length === 0 || activeProject === null) {
@@ -133,12 +135,23 @@ export function PipelineProgressBar({
     summaryText = `${highestCompletedIndex + 1}/${total} · ${latestAgent?.name ?? activeProject.status}`;
   }
 
+  const compactCountText = projectDone
+    ? `${total}/${total}`
+    : alertIndex >= 0
+      ? `${alertIndex + 1}/${total}`
+      : activeIndex >= 0
+        ? `${activeIndex + 1}/${total}`
+        : highestCompletedIndex >= 0
+          ? `${highestCompletedIndex + 1}/${total}`
+          : `0/${total}`;
+
   return (
     <div
       aria-label="Project pipeline progress"
       className={cn(
-        'absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-zinc-800/85 bg-zinc-950/82 px-3 py-1.5 shadow-lg backdrop-blur',
-        placement === 'second-row' ? 'top-12' : 'top-3',
+        'flex h-7 items-center rounded-full border border-zinc-800/85 bg-zinc-950/85 shadow-lg backdrop-blur',
+        compact ? 'gap-2 px-2.5' : 'gap-2.5 px-3',
+        !inline && 'absolute left-1/2 top-3 z-10 -translate-x-1/2',
       )}
     >
       <div className="flex items-center">
@@ -150,7 +163,8 @@ export function PipelineProgressBar({
                 <span
                   aria-hidden="true"
                   className={cn(
-                    'h-px w-2 transition-colors',
+                    'h-px transition-colors',
+                    compact ? 'w-1' : 'w-1.5',
                     status === 'done' || status === 'active'
                       ? 'bg-emerald-500/45'
                       : 'bg-zinc-800',
@@ -162,9 +176,18 @@ export function PipelineProgressBar({
                 onClick={() => onFocusAgent(agent.id)}
                 title={`${idx + 1}. ${agent.name} (${status}) — Click to focus`}
                 aria-label={`Focus ${agent.name} (step ${idx + 1} of ${total}, ${status})`}
-                className="flex h-4 w-4 items-center justify-center rounded-full transition-transform hover:scale-125 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400 cursor-pointer"
+                className={cn(
+                  'flex items-center justify-center rounded-full transition-transform hover:scale-125 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400 cursor-pointer',
+                  compact ? 'h-3.5 w-3.5' : 'h-4 w-4',
+                )}
               >
-                <span className={cn('h-2 w-2 rounded-full transition-colors', DOT_STYLES[status])} />
+                <span
+                  className={cn(
+                    'rounded-full transition-colors',
+                    compact ? 'h-1.5 w-1.5' : 'h-2 w-2',
+                    DOT_STYLES[status],
+                  )}
+                />
               </button>
             </div>
           );
@@ -173,8 +196,14 @@ export function PipelineProgressBar({
 
       <span aria-hidden="true" className="h-3 w-px bg-zinc-800" />
 
-      <span className="max-w-[140px] truncate font-mono text-[10px] font-medium text-zinc-300">
-        {summaryText}
+      <span
+        className={cn(
+          'truncate font-mono text-[10px] font-medium text-zinc-300',
+          compact ? 'max-w-[40px]' : 'max-w-[130px]',
+        )}
+        title={summaryText}
+      >
+        {compact ? compactCountText : summaryText}
       </span>
     </div>
   );

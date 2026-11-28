@@ -4,6 +4,7 @@ import { cn } from '@/lib/utils';
 
 export interface LightingModeSwitcherProps {
   readonly mode: LightingMode;
+  readonly compact?: boolean;
   readonly onChangeMode: (mode: LightingMode) => void;
 }
 
@@ -32,12 +33,16 @@ function renderLightingIcon(mode: LightingMode, isActive: boolean) {
  * Minimal dark-mode segmented pill for switching office lighting (`Auto / Day / Night`).
  * Designed to pair seamlessly alongside `ThemeSwitcher` in the top-right HUD cluster.
  */
-export function LightingModeSwitcher({ mode, onChangeMode }: LightingModeSwitcherProps) {
+export function LightingModeSwitcher({
+  mode,
+  compact = false,
+  onChangeMode,
+}: LightingModeSwitcherProps) {
   return (
     <div
       role="radiogroup"
       aria-label="Office lighting mode"
-      className="flex items-center rounded-full border border-zinc-700/80 bg-zinc-900/85 p-0.5 shadow-lg backdrop-blur"
+      className="flex h-7 items-center rounded-full border border-zinc-700/80 bg-zinc-900/85 p-0.5 shadow-lg backdrop-blur"
     >
       {LIGHTING_OPTIONS.map((option) => {
         const isActive = option.id === mode;
@@ -47,6 +52,7 @@ export function LightingModeSwitcher({ mode, onChangeMode }: LightingModeSwitche
             type="button"
             role="radio"
             aria-checked={isActive}
+            aria-label={option.label}
             title={option.title}
             onClick={() => {
               if (!isActive) {
@@ -54,14 +60,15 @@ export function LightingModeSwitcher({ mode, onChangeMode }: LightingModeSwitche
               }
             }}
             className={cn(
-              'flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+              'flex h-full items-center gap-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer',
+              compact ? 'px-1.5' : 'px-2',
               isActive
                 ? 'bg-zinc-800 text-zinc-50'
                 : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             {renderLightingIcon(option.id, isActive)}
-            <span className={cn(isActive ? 'inline' : 'hidden sm:inline')}>{option.label}</span>
+            {!compact && <span>{option.label}</span>}
           </button>
         );
       })}

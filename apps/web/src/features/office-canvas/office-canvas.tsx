@@ -48,8 +48,12 @@ import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
 import { cn } from '@/lib/utils';
 
-const PIPELINE_BAR_MIN_STAGE_WIDTH_PX = 520;
-const PIPELINE_BAR_TOP_ROW_MIN_WIDTH_PX = 1220;
+const PIPELINE_BAR_MIN_STAGE_WIDTH_PX = 480;
+const PIPELINE_BAR_FULL_MIN_WIDTH_PX = 760;
+const CONTROLS_FULL_MIN_WIDTH_PX = 860;
+const THEME_FULL_LABEL_MIN_WIDTH_PX = 960;
+const THEME_SHORT_LABEL_MIN_WIDTH_PX = 640;
+const STATUS_LABEL_MIN_WIDTH_PX = 600;
 
 export interface OfficeCanvasStateSnapshot {
   readonly activeThemeId: OfficeThemeId;
@@ -510,8 +514,15 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       activeProject !== null &&
       orderedAgents.length > 0 &&
       !overlayOpen;
-    const pipelineBarPlacement =
-      stageWidthPx >= PIPELINE_BAR_TOP_ROW_MIN_WIDTH_PX ? 'top' : 'second-row';
+    const isPipelineCompact = stageWidthPx < PIPELINE_BAR_FULL_MIN_WIDTH_PX;
+    const isControlsCompact = stageWidthPx < CONTROLS_FULL_MIN_WIDTH_PX;
+    const isStatusCompact = stageWidthPx < STATUS_LABEL_MIN_WIDTH_PX;
+    const themeDensity: 'full' | 'short' | 'icon' =
+      stageWidthPx >= THEME_FULL_LABEL_MIN_WIDTH_PX
+        ? 'full'
+        : stageWidthPx >= THEME_SHORT_LABEL_MIN_WIDTH_PX
+          ? 'short'
+          : 'icon';
 
     return (
       <div
@@ -521,56 +532,73 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         {/* PixiJS WebGL / Canvas Mount Host */}
         <div ref={hostRef} className="h-full w-full overflow-hidden" />
 
-        {/* Minimal Top-Left Live Realtime Status Pill */}
-        <div className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-full border border-zinc-800/90 bg-zinc-900/80 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
-            <Radio
-              className={cn(
-                'h-3 w-3',
-                realtimeStatus === 'connected'
-                  ? 'text-emerald-400'
-                  : realtimeStatus === 'connecting'
-                    ? 'text-amber-400 animate-pulse'
-                    : 'text-zinc-500',
-              )}
-            />
-            <span className="font-mono">{realtimeStatus}</span>
-            <span className="text-zinc-600">·</span>
-            <span className="font-mono text-zinc-400">{entities.length}</span>
+        {/* Unified Single-Row Container-Responsive Top Stage HUD (zero overlap at every stage width) */}
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex items-center justify-between gap-2">
+          {/* Left: Live Realtime Status Pill */}
+          <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+            <div
+              className="flex h-7 items-center gap-1.5 rounded-full border border-zinc-800/90 bg-zinc-900/85 px-2.5 text-[11px] text-zinc-300 shadow-lg backdrop-blur"
+              title={`Realtime: ${realtimeStatus} · ${entities.length} agent(s)`}
+            >
+              <Radio
+                className={cn(
+                  'h-3 w-3 shrink-0',
+                  realtimeStatus === 'connected'
+                    ? 'text-emerald-400'
+                    : realtimeStatus === 'connecting'
+                      ? 'text-amber-400 animate-pulse'
+                      : 'text-zinc-500',
+                )}
+              />
+              {!isStatusCompact && <span className="font-mono">{realtimeStatus}</span>}
+              {!isStatusCompact && <span className="text-zinc-600">·</span>}
+              <span className="font-mono text-zinc-400">{entities.length}</span>
+            </div>
+
+            {lastEvent !== null && !showPipelineBar && stageWidthPx >= 420 && (
+              <div className="hidden h-7 max-w-[160px] items-center gap-1.5 truncate rounded-full border border-zinc-800/90 bg-zinc-900/85 px-2.5 font-mono text-[11px] text-zinc-300 shadow-lg backdrop-blur sm:flex">
+                <span className="truncate text-emerald-400">{lastEvent.event}</span>
+              </div>
+            )}
           </div>
 
-          {lastEvent !== null && !showPipelineBar && (
-            <div className="hidden max-w-xs items-center gap-1.5 truncate rounded-full border border-zinc-800/90 bg-zinc-900/80 px-2.5 py-1 font-mono text-[11px] text-zinc-300 backdrop-blur sm:flex">
-              <span className="text-emerald-400">{lastEvent.event}</span>
+          {/* Center: Slim Pipeline Progress Bar smoothly centered in remaining horizontal space */}
+          {showPipelineBar && (
+            <div className="pointer-events-none flex min-w-0 flex-1 justify-center">
+              <div className="pointer-events-auto max-w-full">
+                <PipelineProgressBar
+                  orderedAgents={orderedAgents}
+                  activeProject={activeProject}
+                  recentMessages={recentMessages}
+                  agentVisualStates={agentVisualStates}
+                  inline
+                  compact={isPipelineCompact}
+                  onFocusAgent={handleFocusAgentById}
+                />
+              </div>
             </div>
           )}
-        </div>
 
-        {/* Slim Pipeline Progress Bar (top row on >=1220px, cleanly on row 2 on 520-1219px to prevent HUD overlap) */}
-        {showPipelineBar && (
-          <PipelineProgressBar
-            orderedAgents={orderedAgents}
-            activeProject={activeProject}
-            recentMessages={recentMessages}
-            agentVisualStates={agentVisualStates}
-            placement={pipelineBarPlacement}
-            onFocusAgent={handleFocusAgentById}
-          />
-        )}
-
-        {/* Minimal Top-Right Auto-Director, Lighting & Base Theme Controls HUD */}
-        <div className="absolute right-3 top-3 z-10 flex items-center gap-1.5">
-          <AutoDirectorButton
-            enabled={autoDirectorEnabled}
-            onToggle={handleToggleAutoDirector}
-          />
-          <LightingModeSwitcher mode={lightingMode} onChangeMode={handleChangeLightingMode} />
-          <ThemeSwitcher
-            embedded
-            activeThemeId={activeThemeId}
-            isSwitching={isThemeSwitching}
-            onSelectTheme={handleSelectTheme}
-          />
+          {/* Right: Auto-Director, Lighting & Base Theme Controls HUD */}
+          <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+            <AutoDirectorButton
+              enabled={autoDirectorEnabled}
+              compact={isControlsCompact}
+              onToggle={handleToggleAutoDirector}
+            />
+            <LightingModeSwitcher
+              mode={lightingMode}
+              compact={isControlsCompact}
+              onChangeMode={handleChangeLightingMode}
+            />
+            <ThemeSwitcher
+              embedded
+              density={themeDensity}
+              activeThemeId={activeThemeId}
+              isSwitching={isThemeSwitching}
+              onSelectTheme={handleSelectTheme}
+            />
+          </div>
         </div>
 
         {/* Loading / Error / Empty Overlay */}

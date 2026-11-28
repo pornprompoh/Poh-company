@@ -11,6 +11,7 @@ export interface ThemeSwitcherProps {
   readonly activeThemeId: OfficeThemeId;
   readonly isSwitching?: boolean;
   readonly embedded?: boolean;
+  readonly density?: 'full' | 'short' | 'icon';
   readonly onSelectTheme: (themeId: OfficeThemeId) => void;
 }
 
@@ -18,6 +19,7 @@ export function ThemeSwitcher({
   activeThemeId,
   isSwitching = false,
   embedded = false,
+  density = 'full',
   onSelectTheme,
 }: ThemeSwitcherProps) {
   const [open, setOpen] = useState(false);
@@ -64,29 +66,33 @@ export function ThemeSwitcher({
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="Switch office base theme"
+        aria-label={`Switch office base theme (${activeTheme.name})`}
+        title={`Base Theme: ${activeTheme.name}`}
         className={cn(
-          'flex items-center gap-2 rounded-full border bg-zinc-900/85 px-3 py-1.5 text-[11px] font-medium text-zinc-200 shadow-lg backdrop-blur transition-colors cursor-pointer',
+          'flex h-7 items-center rounded-full border bg-zinc-900/85 text-[11px] font-medium text-zinc-200 shadow-lg backdrop-blur transition-colors cursor-pointer',
+          density === 'icon' ? 'gap-1.5 px-2' : 'gap-1.5 px-2.5',
           open
             ? 'border-zinc-500 bg-zinc-900 text-zinc-50'
             : 'border-zinc-700/80 hover:border-zinc-500 hover:text-zinc-50',
         )}
       >
-        <Palette className="h-3.5 w-3.5 text-zinc-400" />
+        <Palette className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
         <span
           className="h-2 w-2 shrink-0 rounded-[2px] ring-1 ring-white/20"
           style={{ backgroundColor: activeTheme.previewSwatches[2] }}
         />
-        <span className="max-w-[140px] truncate">
-          <span className="text-zinc-400">Base: </span>
-          <span>{activeTheme.name}</span>
-        </span>
+        {density !== 'icon' && (
+          <span className="max-w-[132px] truncate">
+            {density === 'full' && <span className="text-zinc-400">Base: </span>}
+            <span>{activeTheme.name}</span>
+          </span>
+        )}
         {isSwitching ? (
-          <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-zinc-400" />
         ) : (
           <ChevronDown
             className={cn(
-              'h-3 w-3 text-zinc-400 transition-transform',
+              'h-3 w-3 shrink-0 text-zinc-400 transition-transform',
               open ? 'rotate-180' : 'rotate-0',
             )}
           />
