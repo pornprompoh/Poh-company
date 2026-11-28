@@ -5,6 +5,7 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import type { GitCommitLogEntry } from '../tools/git-manager.tool.js';
+import { buildSafeRepoName } from '../tools/github-pr.tool.js';
 import {
   assertAgentToolAllowed,
   parseStructuredLlmJson,
@@ -64,6 +65,9 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
 
   public constructor(options: DevOpsReleaseAgentOptions = {}) {
     this.githubConfig = options.githubConfig ?? {
+      repoMode: 'single_repo',
+      repoPrefix: 'poh-ai-',
+      newRepoPrivate: true,
       baseBranch: 'main',
       authorName: 'Poh-company AI',
       authorEmail: 'ai-worker@poh-company.local',
@@ -188,30 +192,55 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       });
     }
 
-    // 3. Push & Open/Update GitHub PR if target repo + token are configured
-    const { token, targetOwner, targetRepo, baseBranch } = this.githubConfig;
-    const canPublishRemote =
-      githubPrTool.isConfigured() &&
-      targetOwner !== undefined &&
-      targetOwner.length > 0 &&
-      targetRepo !== undefined &&
-      targetRepo.length > 0;
+    // 3. Publish via Hybrid Mode (auto_create | single_repo) or fall back to Local-only Dry Run
+    const {
+      token,
+      repoMode,
+      repoPrefix,
+      newRepoPrivate,
+      targetOwner,
+      targetRepo,
+      baseBranch,
+    } = this.githubConfig;
 
-    if (canPublishRemote) {
+    const hasGithubAuth = githubPrTool.isConfigured();
+
+    if (hasGithubAuth && repoMode === 'auto_create') {
+      const repoName = buildSafeRepoName(context.project.slug, repoPrefix);
+      const repoResult = await githubPrTool.ensureRepositoryExists({
+        ...(targetOwner !== undefined ? { owner: targetOwner } : {}),
+        repoName,
+        isPrivate: newRepoPrivate,
+        description: context.project.title,
+      });
+
       if (token !== undefined && token.length > 0) {
-        const remoteUrl = `https://github.com/${targetOwner}/${targetRepo}.git`;
+        if (
+          repoResult.created &&
+          (await gitManagerTool.hasLocalBranch(context.sandbox.projectRoot, baseBranch))
+        ) {
+          await gitManagerTool.pushBranch({
+            projectRoot: context.sandbox.projectRoot,
+            branchName: baseBranch,
+            baseBranch,
+            remoteUrl: repoResult.cloneUrl,
+            token,
+            allowProtectedBranch: true,
+          });
+        }
+
         await gitManagerTool.pushBranch({
           projectRoot: context.sandbox.projectRoot,
           branchName,
           baseBranch,
-          remoteUrl,
+          remoteUrl: repoResult.cloneUrl,
           token,
         });
       }
 
       const prResult = await githubPrTool.openOrUpdatePullRequest({
-        owner: targetOwner,
-        repo: targetRepo,
+        owner: repoResult.owner,
+        repo: repoResult.repo,
         headBranch: branchName,
         baseBranch,
         title: prTitle,
@@ -223,11 +252,14 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         prUrl: prResult.prUrl,
       });
 
+      const visibility = repoResult.isPrivate ? 'private' : 'public';
       const releaseReport = [
         '# Release Report',
         '',
         `- Project: ${context.project.title}`,
-        `- Mode: **Published to GitHub**`,
+        `- Mode: **auto_create** (${repoResult.created ? 'new repository created' : 'existing repository reused'})`,
+        `- Visibility: \`${visibility}\``,
+        `- Repository: ${repoResult.htmlUrl}`,
         `- Branch: \`${prResult.branchName}\``,
         `- Base Branch: \`${baseBranch}\``,
         `- Pull Request (#${prResult.prNumber}, ${prResult.action}): ${prResult.prUrl}`,
@@ -249,7 +281,84 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         nodeId: context.node.id,
         roleKey: context.roleKey,
         event: 'devops_release_pr_published',
-        note: `branch=${prResult.branchName} pr=#${prResult.prNumber} action=${prResult.action} url=${prResult.prUrl}`,
+        note: `mode=auto_create repo=${repoResult.owner}/${repoResult.repo} created=${String(repoResult.created)} visibility=${visibility} branch=${prResult.branchName} pr=#${prResult.prNumber} action=${prResult.action} url=${prResult.prUrl}`,
+      });
+
+      const summary =
+        llmSummary ??
+        `DevOps ${prResult.action} PR #${prResult.prNumber} in ${visibility} repo "${repoResult.owner}/${repoResult.repo}" on branch "${prResult.branchName}": ${prResult.prUrl}`;
+
+      return {
+        decision: 'done',
+        projectStatusUpdate: 'done',
+        summary,
+        stepStatus: 'completed',
+      };
+    }
+
+    const canPublishSingleRepo =
+      hasGithubAuth &&
+      repoMode === 'single_repo' &&
+      targetRepo !== undefined &&
+      targetRepo.length > 0;
+
+    if (canPublishSingleRepo) {
+      const resolvedOwner = await githubPrTool.resolveOwner(targetOwner);
+      const remoteUrl = `https://github.com/${resolvedOwner}/${targetRepo}.git`;
+      const repoHtmlUrl = `https://github.com/${resolvedOwner}/${targetRepo}`;
+
+      if (token !== undefined && token.length > 0) {
+        await gitManagerTool.pushBranch({
+          projectRoot: context.sandbox.projectRoot,
+          branchName,
+          baseBranch,
+          remoteUrl,
+          token,
+        });
+      }
+
+      const prResult = await githubPrTool.openOrUpdatePullRequest({
+        owner: resolvedOwner,
+        repo: targetRepo,
+        headBranch: branchName,
+        baseBranch,
+        title: prTitle,
+        body: prBody,
+      });
+
+      await context.updateProjectRelease?.({
+        branchName: prResult.branchName,
+        prUrl: prResult.prUrl,
+      });
+
+      const releaseReport = [
+        '# Release Report',
+        '',
+        `- Project: ${context.project.title}`,
+        `- Mode: **single_repo**`,
+        `- Repository: ${repoHtmlUrl}`,
+        `- Branch: \`${prResult.branchName}\``,
+        `- Base Branch: \`${baseBranch}\``,
+        `- Pull Request (#${prResult.prNumber}, ${prResult.action}): ${prResult.prUrl}`,
+        `- Commits in Branch: ${commitLog.length}`,
+        '',
+        '## PR Description',
+        prBody,
+        '',
+      ].join('\n');
+
+      await context.hybridContext.writeContextMarkdown(
+        context.sandbox,
+        'RELEASE_REPORT.md',
+        releaseReport,
+      );
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'devops_release_pr_published',
+        note: `mode=single_repo repo=${resolvedOwner}/${targetRepo} branch=${prResult.branchName} pr=#${prResult.prNumber} action=${prResult.action} url=${prResult.prUrl}`,
       });
 
       const summary =
@@ -264,12 +373,16 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       };
     }
 
-    // 4. Local-only / Dry-run mode when GITHUB_TOKEN or target repo is not configured
+    // 4. Local-only / Dry-run mode when GITHUB_TOKEN or single_repo target is not configured
+    const missingHint =
+      !hasGithubAuth
+        ? 'GITHUB_TOKEN is not configured'
+        : 'GITHUB_TARGET_REPO is required when GITHUB_REPO_MODE=single_repo';
     const localReport = [
       '# Release Report (Local Git Only)',
       '',
       `- Project: ${context.project.title}`,
-      `- Mode: **Local-only Dry Run** (GitHub push/PR skipped because GITHUB_TOKEN / GITHUB_TARGET_OWNER / GITHUB_TARGET_REPO are not all configured)`,
+      `- Mode: **Local-only Dry Run** (GitHub push/PR skipped because ${missingHint})`,
       `- Local Branch: \`${branchName}\``,
       `- Commits in Branch: ${commitLog.length}`,
       '',
@@ -292,13 +405,13 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       nodeId: context.node.id,
       roleKey: context.roleKey,
       event: 'devops_release_local_only',
-      note: `branch=${branchName} commits=${commitLog.length} (remote push skipped: GitHub config incomplete)`,
+      note: `branch=${branchName} commits=${commitLog.length} (remote push skipped: ${missingHint})`,
     });
 
     return {
       decision: 'done',
       projectStatusUpdate: 'done',
-      summary: `DevOps finalized local branch "${branchName}" (${commitLog.length} commit(s)). Skipped remote PR push (configure GITHUB_TOKEN, GITHUB_TARGET_OWNER, GITHUB_TARGET_REPO to auto-open PRs).`,
+      summary: `DevOps finalized local branch "${branchName}" (${commitLog.length} commit(s)). Skipped remote PR push (${missingHint}).`,
       stepStatus: 'completed',
     };
   }

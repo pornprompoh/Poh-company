@@ -129,7 +129,7 @@ poh-company/
 4. **Terminal Whitelist:** อนุญาตเฉพาะคำสั่งใน `ALLOWED_TERMINAL_COMMANDS` และปฏิเสธทันทีหากพบ `BLOCKED_SHELL_PATTERNS` (`&&`, `||`, `;`, `|`, `rm -rf`, `sudo`, `curl`, `wget` ฯลฯ) โดยห้ามรันผ่าน `shell: true`
 5. **Auto-Port & Auto-Kill:** กำหนดพอร์ตทดสอบเฉพาะช่วง `4100–4199` (`WORKER_PORT_RANGE`) และต้องปิด Child Process (Auto-Kill) ทุกครั้งหลังจบการทดสอบ, เมื่อ Pause หรือเมื่อเกิด Error
 6. **Anti-Loop Guardrails:** จำกัดรอบวนแก้ QA/Visual ที่ `3–5` รอบ (`LOOP_GUARDRAILS`: default `3`, ceiling `5`) หากเกินเพดานให้ Auto-Pause (`status = 'paused'`) และแจ้ง alert หา Owner ทันที
-7. **Git Branch Isolation & Auto-Commit:** ทุกโปรเจกต์ต้องทำงานบน Feature Branch แยก (`branch_name`) พร้อม Auto-Commit เป็นระยะ ห้าม push ตรงเข้า `main`
+7. **Git Branch Isolation, Auto-Commit & Hybrid GitHub Release:** ทุกโปรเจกต์ต้องมี `.git` แยกอิสระในโฟลเดอร์งานพร้อม Initial Anchor Commit (`.gitignore`) บน `baseBranch` (`main`) ก่อนแตก Feature/Fix Branch (`branch_name`) และ Auto-Commit รายสเต็ป ห้าม push โค้ดงานตรงเข้า `main` โดยรองรับ Hybrid Mode ผ่าน `GITHUB_REPO_MODE`: `auto_create` (สร้าง Private Repo ใหม่อัตโนมัติด้วย `auto_init: false` และ Prefix `GITHUB_REPO_PREFIX`) และ `single_repo` (แชร์ `GITHUB_TARGET_REPO`) รวมถึง Local-only fallback เมื่อไม่มี `GITHUB_TOKEN`
 8. **Crash Recovery:** ทุกครั้งที่ Worker เริ่มทำงาน ต้องตรวจหาโปรเจกต์ของ `worker_id` ตนเองที่ค้างอยู่ในสถานะ `running` แล้วเปลี่ยนเป็น `paused` พร้อมบันทึกข้อความแจ้งสาเหตุ
 
 ---

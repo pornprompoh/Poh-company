@@ -55,6 +55,7 @@ export interface PushBranchOptions {
   readonly baseBranch?: string;
   readonly remoteUrl: string;
   readonly token: string;
+  readonly allowProtectedBranch?: boolean;
 }
 
 function sanitizeBranchSegment(value: string): string {
@@ -169,9 +170,28 @@ export class GitManagerTool {
       // Local repo config ONLY — never mutates global user git config
       await git.addConfig('user.name', this.authorName, false, 'local');
       await git.addConfig('user.email', this.authorEmail, false, 'local');
+
+      // Create a clean Initial Anchor Commit on baseBranch (staging ONLY .gitignore, never project code)
+      // so feat/<slug> always shares a common ancestor with baseBranch in auto_create mode.
+      await git.add('.gitignore');
+      await git.commit('chore: initialize repository');
     }
 
     return git;
+  }
+
+  public async hasLocalBranch(projectRoot: string, branchName: string): Promise<boolean> {
+    const resolvedRoot = path.resolve(projectRoot);
+    if (!(await hasDirectGitDirectory(resolvedRoot))) {
+      return false;
+    }
+    const git = simpleGit({ baseDir: resolvedRoot, maxConcurrentProcesses: 1 });
+    try {
+      const branches = await git.branchLocal();
+      return branches.all.includes(branchName);
+    } catch {
+      return false;
+    }
   }
 
   public async ensureWorkingBranch(options: WorkingBranchOptions): Promise<string> {
@@ -291,8 +311,13 @@ export class GitManagerTool {
   }
 
   public async pushBranch(options: PushBranchOptions): Promise<void> {
-    const branchName = assertValidFeatureBranchName(options.branchName);
     const targetBaseBranch = (options.baseBranch ?? this.baseBranch).trim() || 'main';
+    const isPushingBaseAnchor =
+      options.allowProtectedBranch === true && options.branchName.trim() === targetBaseBranch;
+    const branchName = isPushingBaseAnchor
+      ? targetBaseBranch
+      : assertValidFeatureBranchName(options.branchName);
+
     const git = await this.ensureIsolatedRepo(options.projectRoot);
 
     // Store ONLY the clean token-free remote URL in .git/config
@@ -312,6 +337,19 @@ export class GitManagerTool {
             `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${options.token}`, 'utf8').toString('base64')}`,
           ]
         : [];
+
+    // When pushing the initial baseBranch anchor to a brand-new empty repo, push directly without force or merge
+    if (isPushingBaseAnchor) {
+      try {
+        await git.raw([...authArgs, 'push', '-u', 'origin', branchName]);
+        return;
+      } catch (error: unknown) {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Git push failed for base branch "${branchName}": ${maskSecretInText(rawMessage, options.token)}`,
+        );
+      }
+    }
 
     // Ensure the feature branch shares commit history with remote baseBranch (prevents GitHub HTTP 422 "no history in common")
     const baseRef = `refs/remotes/origin/${targetBaseBranch}`;

@@ -15,11 +15,19 @@ const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 60_000;
 const MIN_LLM_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_GITHUB_BASE_BRANCH = 'main';
+const DEFAULT_GITHUB_REPO_MODE: GitHubRepoMode = 'single_repo';
+const DEFAULT_GITHUB_REPO_PREFIX = 'poh-ai-';
+const DEFAULT_GITHUB_NEW_REPO_PRIVATE = true;
 const DEFAULT_GIT_AUTHOR_NAME = 'Poh-company AI';
 const DEFAULT_GIT_AUTHOR_EMAIL = 'ai-worker@poh-company.local';
 
+export type GitHubRepoMode = 'auto_create' | 'single_repo';
+
 export interface GitHubReleaseConfig {
   readonly token?: string;
+  readonly repoMode: GitHubRepoMode;
+  readonly repoPrefix: string;
+  readonly newRepoPrivate: boolean;
   readonly targetOwner?: string;
   readonly targetRepo?: string;
   readonly baseBranch: string;
@@ -173,6 +181,39 @@ function parsePositiveIntWithMin(
   return parsed;
 }
 
+function parseGitHubRepoMode(rawValue: string | undefined): GitHubRepoMode {
+  if (rawValue === undefined) {
+    return DEFAULT_GITHUB_REPO_MODE;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'auto_create' || normalized === 'single_repo') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable GITHUB_REPO_MODE="${rawValue}". Expected "auto_create" or "single_repo".`,
+  );
+}
+
+function parseBooleanEnv(
+  key: string,
+  rawValue: string | undefined,
+  defaultValue: boolean,
+): boolean {
+  if (rawValue === undefined) {
+    return defaultValue;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new Error(
+    `Invalid environment variable ${key}="${rawValue}". Expected "true", "false", "1", or "0".`,
+  );
+}
+
 function parseWorkspaceLayout(rawValue: string | undefined): WorkspaceLayout {
   if (rawValue === undefined) {
     return DEFAULT_WORKSPACE_LAYOUT;
@@ -253,10 +294,22 @@ export function loadEnv(): WorkerEnvConfig {
   const groqApiKey = readTrimmedEnv('GROQ_API_KEY');
 
   const githubToken = readTrimmedEnv('GITHUB_TOKEN');
+  const githubRepoMode = parseGitHubRepoMode(readTrimmedEnv('GITHUB_REPO_MODE'));
+  const rawGithubRepoPrefix = process.env.GITHUB_REPO_PREFIX;
+  const githubRepoPrefix =
+    rawGithubRepoPrefix !== undefined ? rawGithubRepoPrefix.trim() : DEFAULT_GITHUB_REPO_PREFIX;
+  const githubNewRepoPrivate = parseBooleanEnv(
+    'GITHUB_NEW_REPO_PRIVATE',
+    readTrimmedEnv('GITHUB_NEW_REPO_PRIVATE'),
+    DEFAULT_GITHUB_NEW_REPO_PRIVATE,
+  );
   const githubTargetOwner = readTrimmedEnv('GITHUB_TARGET_OWNER');
   const githubTargetRepo = readTrimmedEnv('GITHUB_TARGET_REPO');
   const github: GitHubReleaseConfig = {
     ...(githubToken !== undefined ? { token: githubToken } : {}),
+    repoMode: githubRepoMode,
+    repoPrefix: githubRepoPrefix,
+    newRepoPrivate: githubNewRepoPrivate,
     ...(githubTargetOwner !== undefined ? { targetOwner: githubTargetOwner } : {}),
     ...(githubTargetRepo !== undefined ? { targetRepo: githubTargetRepo } : {}),
     baseBranch: readTrimmedEnv('GITHUB_BASE_BRANCH') ?? DEFAULT_GITHUB_BASE_BRANCH,
