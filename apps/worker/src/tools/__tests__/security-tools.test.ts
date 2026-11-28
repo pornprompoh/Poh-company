@@ -253,5 +253,31 @@ describe('Phase 2 Step 2.1 — Worker Security & Process Tools', () => {
         }
       }
     });
+
+    it('includes stderr diagnostic snippet when a managed server crashes prematurely', async () => {
+      await sandbox.writeFile(
+        'crash-server.mjs',
+        "console.error('ERR_MODULE_NOT_FOUND: Cannot find package express'); process.exit(1);\n",
+      );
+
+      await assert.rejects(
+        () =>
+          processManager.start({
+            projectId: 'proj-crash-stderr',
+            sandbox,
+            command: 'node',
+            args: ['crash-server.mjs'],
+            readyCheckPath: '/',
+            readyTimeoutMs: 3_000,
+          }),
+        (error: unknown) => {
+          const msg = error instanceof Error ? error.message : String(error);
+          assert.ok(msg.includes('exited prematurely with code 1'));
+          assert.ok(msg.includes('ERR_MODULE_NOT_FOUND'));
+          return true;
+        },
+      );
+      assert.equal(processManager.listActiveProcesses().length, 0);
+    });
   });
 });

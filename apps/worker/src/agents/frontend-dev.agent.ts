@@ -105,7 +105,9 @@ export class FrontendDevAgent implements AgentStepHandler {
       '  "buildCommand": { "command": "pnpm", "args": ["run", "build"] },',
       '  "notes": "<short implementation notes for QA>"',
       '}',
-      'Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px. Keep 1 file = 1 responsibility. No any.',
+      'Rules:',
+      '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px. Keep 1 file = 1 responsibility. No any.',
+      '2. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages or bundlers (no express/vite/webpack/jest unless node_modules exists). Prefer clean semantic HTML/CSS/vanilla JS in public/ and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
     ].join('\n');
 
     const completion = await context.modelRouter.complete({

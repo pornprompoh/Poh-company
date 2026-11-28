@@ -114,13 +114,18 @@ async function waitForServerReady(options: {
   readonly readyCheckPath?: string;
   readonly readyTimeoutMs: number;
   readonly child: ChildProcess;
+  readonly getCapturedOutput: () => string;
 }): Promise<void> {
   const deadline = Date.now() + options.readyTimeoutMs;
 
   while (Date.now() < deadline) {
     if (options.child.exitCode !== null || options.child.killed) {
+      // Allow a brief tick for final stderr flush on exit
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const outputSnippet = options.getCapturedOutput();
+      const detail = outputSnippet.length > 0 ? ` Output: ${outputSnippet}` : '';
       throw new Error(
-        `Managed process exited prematurely with code ${String(options.child.exitCode)} before port ${options.port} became ready.`,
+        `Managed process exited prematurely with code ${String(options.child.exitCode)} before port ${options.port} became ready.${detail}`,
       );
     }
 
@@ -136,8 +141,10 @@ async function waitForServerReady(options: {
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_INTERVAL_MS));
   }
 
+  const outputSnippet = options.getCapturedOutput();
+  const detail = outputSnippet.length > 0 ? ` Output: ${outputSnippet}` : '';
   throw new Error(
-    `Managed process did not become ready on http://${LOCALHOST_IP}:${options.port} within ${options.readyTimeoutMs}ms.`,
+    `Managed process did not become ready on http://${LOCALHOST_IP}:${options.port} within ${options.readyTimeoutMs}ms.${detail}`,
   );
 }
 
@@ -214,9 +221,24 @@ export class ProcessManagerTool {
       }
     });
 
-    // Drain streams to prevent child process from blocking on full stdout/stderr pipe buffers.
-    child.stdout?.resume();
-    child.stderr?.resume();
+    // Capture bounded stdout/stderr tail for crash diagnostics while draining pipe buffers
+    const MAX_DIAGNOSTIC_CHARS = 1_200;
+    let capturedStderr = '';
+    let capturedStdout = '';
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      capturedStderr = (capturedStderr + chunk.toString()).slice(-MAX_DIAGNOSTIC_CHARS);
+    });
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      capturedStdout = (capturedStdout + chunk.toString()).slice(-MAX_DIAGNOSTIC_CHARS);
+    });
+
+    const getCapturedOutput = (): string => {
+      const combined = (capturedStderr.trim() || capturedStdout.trim())
+        .replace(/\s+/g, ' ')
+        .trim();
+      return combined.slice(0, 600);
+    };
 
     try {
       await waitForServerReady({
@@ -224,6 +246,7 @@ export class ProcessManagerTool {
         readyCheckPath: options.readyCheckPath,
         readyTimeoutMs,
         child,
+        getCapturedOutput,
       });
       return info;
     } catch (error: unknown) {
