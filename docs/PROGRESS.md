@@ -10,9 +10,9 @@
 | :---: | --- | :---: |
 | **M1** | **Skeleton & Heartbeat Ready** — Monorepo, Guardrails, Supabase Cloud DB (7 Tables + RLS + Seed), Headless Worker Heartbeat & Web Dashboard (Google Auth Owner-only) | 🟢 Code & Build Complete (รอยืนยันทดสอบจริงบน Localhost/Vercel + Google Login) |
 | **M2** | **Headless Loop & Guardrails Verified** — Sandboxed Tools, LLM Free-Tier Resilience (Rate Limiter + Ollama Fallback), Crash Recovery, Pause/Resume Control & Core Orchestrator | 🟢 Code & Tests Complete (รอยืนยันทดสอบจริงหน้าเว็บ + จำลอง Crash Recovery) |
-| **M3** | Web Dashboard Shell, Google Auth (Owner-only), Company/Agent CRUD & React Flow Workflow Editor | ⬜ Pending |
-| **M4** | PixiJS Pixel Office (Placeholder Sprites), Supabase Realtime Broadcast & Thin E2E Flow | ⬜ Pending |
-| **M5** | Pixel Art Polish, Playwright Visual Reviewer (WebP + Retention), Git/PR Release & Hardening | ⬜ Pending |
+| **M3** | **First Automated PR Shipped** — พนักงานครบ 9 ตำแหน่งจริง, 7 Tools, Local Auto-Commit รายสเต็ป, Playwright Visual QA (1440/390 WebP) และ GitHub PR Automation | 🟢 Code & Benchmark Tests Complete (รอยืนยันทดสอบรันโจทย์จริงกับ GitHub Repo ของผู้ใช้) |
+| **M4** | **Interactive Office UI** — Split-Screen Dark Mode, PixiJS Office (Placeholder Sprites), `@xyflow/react` Workflow Editor, Live Chat & Agent Pool | ⬜ Pending |
+| **M5** | **Pixel Art Polish & Production Hardening** — Pixel Art Sprites จริง, Sound FX, Quota/Security Audit & VPS Readiness | ⬜ Pending |
 
 ---
 
@@ -35,18 +35,17 @@
 - [x] **Step 2.2:** พัฒนา LLM Free-Tier Resilience Layer ใน `apps/worker/src/llm/` (`rate-limiter.ts`, `ollama-client.ts`, `model-router.ts`) รองรับครบทุกคู่ Primary/Fallback ของพนักงาน 9 ตำแหน่งใน `supabase/seed.sql` รวมถึง `dom_check_queue`, Per-provider Queue + Cooldown หลัง 429, OpenAI-compatible Ollama Local-Only Client, Optional LLM Env Config และชุดทดสอบ `llm-resilience.test.ts` (ผ่านรวม 12/12 เคส + Build Gate 0 errors)
 - [x] **Step 2.3 (ปิด Milestone M2 — Headless Loop & Guardrails Verified):** พัฒนา Core Engine ใน `apps/worker/src/engine/` (`crash-recovery.ts`, `pause-controller.ts`, `hybrid-context.ts`, `orchestrator.ts` พร้อม Pluggable Agent Registry + Skeleton Executor + Loop Ceiling 3–5 รอบ), เชื่อม Startup/Graceful Shutdown ใน `apps/worker/src/index.ts`, เพิ่มแผงควบคุมชั่วคราวสำหรับทดสอบ M2 ใน `apps/web/src/pages/CompanyRoom.tsx` และชุดทดสอบ `core-engine.test.ts` (ผ่านรวม 16/16 เคส + Build Gate 0 errors) *(รอผู้ใช้ยืนยันการทดสอบจริงบนหน้าเว็บ + จำลองปิด/เปิด Worker)*
 
-### Phase 3: Web App, Auth & Workflow Studio (M3)
-- [ ] **Step 3.1:** สร้างโครงสร้าง `apps/web` (Split-Screen Dark Mode) + Supabase Google Auth (Owner-only)
-- [ ] **Step 3.2:** หน้าจัดการบริษัท (Company Switcher/CRUD) และคลังพนักงาน 9 ตำแหน่ง (Agent Pool)
-- [ ] **Step 3.3:** Workflow Graph Editor ด้วย `@xyflow/react` บันทึกลง `companies.workflow_graph`
-- [ ] **Step 3.4:** Project Queue, Chat Feed (`project_messages`) และปุ่มสั่งงาน / Pause / Resume
+### Phase 3: ทีมพนักงาน 9 ตำแหน่ง, Playwright QA และ GitHub PR (M3)
+- [x] **Step 3.1:** พัฒนา `tool-guard.ts` และ Agent สายวางแผน/ออกแบบ 4 ตำแหน่งแรกใน `apps/worker/src/agents/` (`ceo-manager.agent.ts`, `pm-ba.agent.ts`, `architect.agent.ts`, `ui-designer.agent.ts`), ลงทะเบียนใน `apps/worker/src/index.ts`, รองรับ Decision + Revision Prompt ใน `orchestrator.ts` และผ่านชุดทดสอบ `planning-agents.test.ts` (รวม 20/20 เคส + Build Gate 0 errors)
+- [x] **Step 3.2:** พัฒนา Agent สายพัฒนาและทดสอบ 3 ตำแหน่งใน `apps/worker/src/agents/` (`frontend-dev.agent.ts`, `backend-dev.agent.ts`, `qa-engineer.agent.ts`), ขยาย `tool-guard.ts` (Structured Code-Patch Parser + Safe File Path Validator) และ `orchestrator.ts` (`terminalWhitelist` + `updateProjectPort`), ลงทะเบียนใน `apps/worker/src/index.ts` (รวม 7/9 ตัวจริง) และผ่านชุดทดสอบ `dev-qa-agents.test.ts` (รวม 26/26 เคส + Build Gate 0 errors)
+- [x] **Step 3.3:** พัฒนา `playwright-qa.tool.ts` (Headless 100%, `1440px`/`390px`, WebP ผ่าน `sharp` < 2MB, DOM/Console Diagnostics + `evaluateDomFallback`), `storage-cleaner.tool.ts` (วนทับ 4–6 ภาพ/โปรเจกต์, ลบอัตโนมัติ 7 วัน, Manual Clear Cache) และ `visual-reviewer.agent.ts` (Gemini Vision + Auto-Fallback `dom_check_queue` + Auto-Kill Dev Server), ลงทะเบียนใน `apps/worker/src/index.ts` (รวม 8/9 ตัวจริง), อัปเดต `Dockerfile` และผ่านชุดทดสอบ `visual-qa.test.ts` (รวม 31/31 เคส + Build Gate 0 errors)
+- [x] **Step 3.4 (ปิด Milestone M3 — First Automated PR Shipped):** พัฒนา `git-manager.tool.ts` (`simple-git` แยก `.git` อิสระใน `workspaces/`, ห้าม Commit ลง `main`, Auto-Commit รายสเต็ป, Rollback, ไม่ทิ้ง `GITHUB_TOKEN` ใน `.git/config`), `github-pr.tool.ts` (`@octokit/rest` รองรับ Create + Update PR), `devops-release.agent.ts` (ตำแหน่งที่ 9), เชื่อม Auto-Commit ใน `orchestrator.ts`, ลงทะเบียนครบทั้ง **9 ตำแหน่งจริง** ใน `apps/worker/src/index.ts` และผ่านชุดทดสอบ `devops-release.test.ts` + Full 9-Agent Benchmark Pipeline (รวม 35/35 เคส + Build Gate 0 errors) *(รอผู้ใช้ทดสอบรันโจทย์ Benchmark จริงกับ GitHub Repo ของตนเอง)*
 
-### Phase 4: PixiJS Office Simulation & Thin E2E (M4)
-- [ ] **Step 4.1:** PixiJS Isometric Office Canvas + Placeholder Sprites + พิกัดโต๊ะจาก `company_agents.desk_position`
-- [ ] **Step 4.2:** เชื่อม Supabase Realtime Broadcast (`agent:idle`, `agent:working`, `agent:alert`, `agent:handoff`, `task:done`)
-- [ ] **Step 4.3:** ทดสอบ Thin End-to-End Flow ตั้งแต่สั่งสร้างงานจาก Web → Worker รัน → แอนิเมชันเดินส่งงาน → จบงาน
+### Phase 4: Interactive Office UI, Workflow Editor & Live Collaboration (M4)
+- [ ] **Step 4.1:** PixiJS Isometric Office Canvas (`office-canvas`) + Placeholder Sprites + พิกัดโต๊ะจาก `company_agents.desk_position` + Event Bus
+- [ ] **Step 4.2:** `@xyflow/react` + Dagre Workflow Editor (`node-editor`) บันทึกลง `companies.workflow_graph` และหน้าจัดการ Agent Pool
+- [ ] **Step 4.3:** Split-Screen Dark Mode Live Chat Feed (`chat-feed`), Screenshot Preview Panel (`preview-panel`) และทดสอบ End-to-End ครบวงจร
 
-### Phase 5: Visual Reviewer, Release Automation & Polish (M5)
-- [ ] **Step 5.1:** พัฒนา `playwright-qa.tool.ts` และ `storage-cleaner.tool.ts` (WebP `1440`/`390`, เพดาน 4–6 ภาพ, ลบอัตโนมัติ 7 วัน + Fallback `dom_check_queue`)
-- [ ] **Step 5.2:** พัฒนา `git-manager.tool.ts` และ `github-pr.tool.ts` (Branch Isolation, Auto-Commit, PR Creation)
-- [ ] **Step 5.3:** อัปเกรด Pixel Art Sprites จริง + ตรวจสอบ Security, Performance และ Cross-platform Hardening
+### Phase 5: Pixel Art Polish, Sound FX & Production Hardening (M5)
+- [ ] **Step 5.1:** อัปเกรด Pixel Art Sprites จริง + Sound FX (`sound-fx`)
+- [ ] **Step 5.2:** ตรวจสอบ Free-Tier Quota, Security Audit, Performance และ VPS 24/7 Hardening

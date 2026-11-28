@@ -1,0 +1,316 @@
+import type {
+  AgentStepContext,
+  AgentStepHandler,
+  AgentStepResult,
+} from '../engine/orchestrator.js';
+import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
+import { assertAgentToolAllowed, isRecord } from './tool-guard.js';
+
+interface ParsedPackageScripts {
+  readonly build?: string;
+  readonly test?: string;
+  readonly start?: string;
+  readonly dev?: string;
+  readonly preview?: string;
+}
+
+interface GateOutcome {
+  readonly name: string;
+  readonly status: 'pass' | 'fail' | 'skipped';
+  readonly detail: string;
+}
+
+interface ParsedCommand {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+function parseSimpleNodeScript(scriptBody: string): ParsedCommand | null {
+  const trimmed = scriptBody.trim();
+  const match = /^node\s+(.+)$/i.exec(trimmed);
+  if (match === null || match[1] === undefined) {
+    return null;
+  }
+  const tokens = match[1].trim().split(/\s+/).filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return null;
+  }
+  return { command: 'node', args: tokens };
+}
+
+async function readPackageScripts(context: AgentStepContext): Promise<ParsedPackageScripts> {
+  if (!(await context.sandbox.exists('package.json'))) {
+    return {};
+  }
+  try {
+    const raw = await context.sandbox.readFile('package.json');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !isRecord(parsed.scripts)) {
+      return {};
+    }
+    const scriptsRecord = parsed.scripts;
+    const readScript = (key: string): string | undefined => {
+      const value = scriptsRecord[key];
+      return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+    };
+    const build = readScript('build');
+    const test = readScript('test');
+    const start = readScript('start');
+    const dev = readScript('dev');
+    const preview = readScript('preview');
+
+    return {
+      ...(build !== undefined ? { build } : {}),
+      ...(test !== undefined && !test.includes('no test specified') ? { test } : {}),
+      ...(start !== undefined ? { start } : {}),
+      ...(dev !== undefined ? { dev } : {}),
+      ...(preview !== undefined ? { preview } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function extractHealthPath(backendHandoff: string | undefined): string {
+  if (backendHandoff === undefined) {
+    return '/';
+  }
+  const match = /Health Path:\s*`([^`]+)`/i.exec(backendHandoff);
+  if (match !== null && match[1] !== undefined && match[1].startsWith('/')) {
+    return match[1];
+  }
+  return '/';
+}
+
+function resolveStartCommand(scripts: ParsedPackageScripts): ParsedCommand | null {
+  const preferredScript = scripts.start ?? scripts.dev ?? scripts.preview;
+  if (preferredScript === undefined) {
+    return null;
+  }
+
+  const directNode = parseSimpleNodeScript(preferredScript);
+  if (directNode !== null) {
+    return directNode;
+  }
+
+  const scriptName =
+    scripts.start !== undefined ? 'start' : scripts.dev !== undefined ? 'dev' : 'preview';
+  return { command: 'pnpm', args: ['run', scriptName] };
+}
+
+async function runScriptViaWhitelist(
+  context: AgentStepContext,
+  scriptName: 'build' | 'test',
+  scriptBody: string,
+): Promise<TerminalCommandResult> {
+  const directNode = parseSimpleNodeScript(scriptBody);
+  if (directNode !== null) {
+    return context.terminalWhitelist.runCommand({
+      command: directNode.command,
+      args: directNode.args,
+    });
+  }
+  return scriptName === 'build'
+    ? context.terminalWhitelist.runBuild()
+    : context.terminalWhitelist.runTest();
+}
+
+export interface QaEngineerAgentOptions {
+  readonly readyTimeoutMs?: number;
+}
+
+export class QaEngineerAgent implements AgentStepHandler {
+  private readonly readyTimeoutMs: number;
+
+  public constructor(options: QaEngineerAgentOptions = {}) {
+    this.readyTimeoutMs = options.readyTimeoutMs ?? 12_000;
+  }
+
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    // Strict least privilege: QA only holds terminal_whitelist and process_manager (NEVER write_file)
+    assertAgentToolAllowed(context.agent, 'terminal_whitelist', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'process_manager', context.roleKey);
+
+    const mdContext = await context.hybridContext.readRelevantMarkdown(context.sandbox, [
+      'FRONTEND_HANDOFF.md',
+      'BACKEND_HANDOFF.md',
+    ]);
+    const scripts = await readPackageScripts(context);
+    const healthPath = extractHealthPath(mdContext['BACKEND_HANDOFF.md']);
+
+    const gates: GateOutcome[] = [];
+    const rawLogs: string[] = [];
+    let buildFailed = false;
+    let testOrServerFailed = false;
+
+    // ------------------------------------------------------------------------
+    // Gate 1: Build Verification (terminal_whitelist)
+    // ------------------------------------------------------------------------
+    if (scripts.build !== undefined) {
+      const res = await runScriptViaWhitelist(context, 'build', scripts.build);
+      rawLogs.push(
+        `[GATE 1: BUILD] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+      );
+      if (res.exitCode === 0 && !res.timedOut) {
+        gates.push({ name: 'Build', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
+      } else {
+        buildFailed = true;
+        const snippet = (res.stderr || res.stdout || 'Build failed').trim().slice(0, 300);
+        gates.push({
+          name: 'Build',
+          status: 'fail',
+          detail: `exit ${String(res.exitCode)}: ${snippet}`,
+        });
+      }
+    } else {
+      gates.push({ name: 'Build', status: 'skipped', detail: 'No scripts.build in package.json' });
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate 2: Unit / API Test Verification (terminal_whitelist)
+    // ------------------------------------------------------------------------
+    if (scripts.test !== undefined) {
+      const res = await runScriptViaWhitelist(context, 'test', scripts.test);
+      rawLogs.push(
+        `[GATE 2: TEST] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+      );
+      if (res.exitCode === 0 && !res.timedOut) {
+        gates.push({ name: 'Test', status: 'pass', detail: `exit 0 (${res.durationMs}ms)` });
+      } else {
+        testOrServerFailed = true;
+        const snippet = (res.stderr || res.stdout || 'Tests failed').trim().slice(0, 300);
+        gates.push({
+          name: 'Test',
+          status: 'fail',
+          detail: `exit ${String(res.exitCode)}: ${snippet}`,
+        });
+      }
+    } else {
+      gates.push({ name: 'Test', status: 'skipped', detail: 'No scripts.test in package.json' });
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate 3: Managed Dev Server & HTTP Probe (process_manager + Auto-Kill)
+    // ------------------------------------------------------------------------
+    const startCommand = resolveStartCommand(scripts);
+    if (startCommand !== null) {
+      try {
+        const proc = await context.processManager.start({
+          projectId: context.project.id,
+          sandbox: context.sandbox,
+          command: startCommand.command,
+          args: startCommand.args,
+          readyCheckPath: healthPath,
+          readyTimeoutMs: this.readyTimeoutMs,
+          maxLifetimeMs: 60_000,
+        });
+
+        await context.updateProjectPort(proc.port);
+
+        const rootRes = await fetch(`${proc.url}/`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(3_000),
+        });
+        let probeDetail = `GET / -> HTTP ${rootRes.status} on port ${proc.port}`;
+        let probeOk = rootRes.status < 400;
+
+        if (healthPath !== '/') {
+          const healthRes = await fetch(`${proc.url}${healthPath}`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(3_000),
+          });
+          probeDetail += `; GET ${healthPath} -> HTTP ${healthRes.status}`;
+          probeOk = probeOk && healthRes.status < 400;
+        }
+
+        rawLogs.push(`[GATE 3: DEV SERVER] url=${proc.url} pid=${proc.pid} ${probeDetail}`);
+
+        if (probeOk) {
+          gates.push({ name: 'Dev Server', status: 'pass', detail: probeDetail });
+        } else {
+          testOrServerFailed = true;
+          gates.push({ name: 'Dev Server', status: 'fail', detail: probeDetail });
+        }
+      } catch (error: unknown) {
+        testOrServerFailed = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        rawLogs.push(`[GATE 3: DEV SERVER ERROR] ${reason}`);
+        gates.push({ name: 'Dev Server', status: 'fail', detail: reason });
+      } finally {
+        // Guaranteed Auto-Kill and port cleanup regardless of pass/fail/error/pause
+        await context.processManager.stop(context.project.id);
+        await context.updateProjectPort(null);
+      }
+    } else {
+      gates.push({
+        name: 'Dev Server',
+        status: 'skipped',
+        detail: 'No start/dev/preview script in package.json',
+      });
+    }
+
+    const overallPassed = !buildFailed && !testOrServerFailed;
+
+    await context.hybridContext.writeRawLog(context.sandbox, {
+      projectId: context.project.id,
+      nodeId: context.node.id,
+      roleKey: context.roleKey,
+      event: overallPassed ? 'qa_verification_pass' : 'qa_verification_fail',
+      rawOutput: rawLogs.join('\n\n'),
+    });
+
+    const qaReportMarkdown = [
+      '# QA Verification Report',
+      '',
+      `- Project: ${context.project.title}`,
+      `- Overall Status: **${overallPassed ? 'PASS' : 'FAIL'}**`,
+      `- Timestamp: ${new Date().toISOString()}`,
+      '',
+      '## Verification Gates',
+      ...gates.map((gate) => `- **${gate.name}** [${gate.status.toUpperCase()}]: ${gate.detail}`),
+      '',
+      '*(Full stdout/stderr logs are stored locally in `worker-run.log`)*',
+      '',
+    ].join('\n');
+
+    await context.hybridContext.writeContextMarkdown(
+      context.sandbox,
+      'QA_REPORT.md',
+      qaReportMarkdown,
+    );
+
+    if (overallPassed) {
+      const hasVisualReviewer = context.company.workflow_graph.nodes.some(
+        (node) => node.id === 'visual_reviewer',
+      );
+      return {
+        decision: 'next',
+        ...(hasVisualReviewer ? { nextNodeId: 'visual_reviewer' } : {}),
+        summary: `QA passed all gates (${gates.map((g) => `${g.name}:${g.status}`).join(', ')}); dev server auto-killed.`,
+        stepStatus: 'completed',
+      };
+    }
+
+    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+    const retryTargetNodeId =
+      testOrServerFailed && availableNodeIds.has('backend_dev')
+        ? 'backend_dev'
+        : buildFailed && availableNodeIds.has('frontend_dev')
+          ? 'frontend_dev'
+          : availableNodeIds.has('ceo_manager')
+            ? 'ceo_manager'
+            : undefined;
+
+    const failedSummary = gates
+      .filter((g) => g.status === 'fail')
+      .map((g) => `${g.name} failed (${g.detail})`)
+      .join('; ');
+
+    return {
+      decision: 'retry',
+      ...(retryTargetNodeId !== undefined ? { retryTargetNodeId } : {}),
+      summary: `QA failed: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
+      stepStatus: 'retry',
+    };
+  }
+}

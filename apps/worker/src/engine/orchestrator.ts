@@ -11,7 +11,12 @@ import {
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import type { ModelRouter } from '../llm/model-router.js';
 import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
+import type { GitManagerTool } from '../tools/git-manager.tool.js';
+import type { GithubPrTool } from '../tools/github-pr.tool.js';
+import type { PlaywrightQaTool } from '../tools/playwright-qa.tool.js';
 import type { ProcessManagerTool } from '../tools/process-manager.tool.js';
+import type { StorageCleanerTool } from '../tools/storage-cleaner.tool.js';
+import { TerminalWhitelistTool } from '../tools/terminal-whitelist.tool.js';
 import type { HybridContextService } from './hybrid-context.js';
 import type { PauseController } from './pause-controller.js';
 
@@ -25,6 +30,21 @@ const CORE_CONTEXT_MARKDOWN_FILES = [
   'HANDOFF.md',
 ] as const;
 
+const AUTO_COMMIT_ROLES = new Set<string>([
+  'pm_ba',
+  'architect',
+  'ui_designer',
+  'frontend_dev',
+  'backend_dev',
+]);
+
+function buildStepCommitMessage(roleKey: string, summary: string): string {
+  const scope = roleKey.replace(/_/g, '-');
+  const prefix = roleKey === 'frontend_dev' || roleKey === 'backend_dev' ? 'feat' : 'chore';
+  const cleanSummary = summary.replace(/\s+/g, ' ').trim().slice(0, 72) || 'complete step';
+  return `${prefix}(${scope}): ${cleanSummary}`;
+}
+
 export type StepOutcomeDecision = 'next' | 'retry' | 'done' | 'pause';
 
 export interface AgentStepContext {
@@ -35,9 +55,19 @@ export interface AgentStepContext {
   readonly roleKey: string;
   readonly stepIndex: number;
   readonly sandbox: FileSandboxTool;
+  readonly terminalWhitelist: TerminalWhitelistTool;
   readonly hybridContext: HybridContextService;
   readonly modelRouter: ModelRouter;
   readonly processManager: ProcessManagerTool;
+  readonly playwrightQaTool?: PlaywrightQaTool;
+  readonly storageCleanerTool?: StorageCleanerTool;
+  readonly gitManagerTool?: GitManagerTool;
+  readonly githubPrTool?: GithubPrTool;
+  readonly updateProjectPort: (port: number | null) => Promise<void>;
+  readonly updateProjectRelease?: (patch: {
+    readonly branchName?: string;
+    readonly prUrl?: string;
+  }) => Promise<void>;
   readonly abortSignal: AbortSignal;
 }
 
@@ -46,6 +76,8 @@ export interface AgentStepResult {
   readonly summary: string;
   readonly nextNodeId?: string;
   readonly retryTargetNodeId?: string;
+  readonly retryIncrement?: number;
+  readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
   readonly markdownOutputs?: Readonly<Record<string, string>>;
 }
@@ -79,6 +111,10 @@ export interface OrchestratorOptions {
   readonly pauseController: PauseController;
   readonly modelRouter: ModelRouter;
   readonly processManager: ProcessManagerTool;
+  readonly playwrightQaTool?: PlaywrightQaTool;
+  readonly storageCleanerTool?: StorageCleanerTool;
+  readonly gitManagerTool?: GitManagerTool;
+  readonly githubPrTool?: GithubPrTool;
   readonly supabase?: SupabaseAdminClient;
   readonly store?: OrchestratorStore;
   readonly pollIntervalMs?: number;
@@ -576,6 +612,10 @@ export class Orchestrator {
   private readonly pauseController: PauseController;
   private readonly modelRouter: ModelRouter;
   private readonly processManager: ProcessManagerTool;
+  private readonly playwrightQaTool?: PlaywrightQaTool;
+  private readonly storageCleanerTool?: StorageCleanerTool;
+  private readonly gitManagerTool?: GitManagerTool;
+  private readonly githubPrTool?: GithubPrTool;
   private readonly store: OrchestratorStore;
   private readonly pollIntervalMs: number;
   private readonly maxRetries: number;
@@ -596,6 +636,10 @@ export class Orchestrator {
     this.pauseController = options.pauseController;
     this.modelRouter = options.modelRouter;
     this.processManager = options.processManager;
+    this.playwrightQaTool = options.playwrightQaTool;
+    this.storageCleanerTool = options.storageCleanerTool;
+    this.gitManagerTool = options.gitManagerTool;
+    this.githubPrTool = options.githubPrTool;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.maxRetries = clampLoopRetries(options.maxRetries);
     this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
@@ -752,6 +796,7 @@ export class Orchestrator {
       projectSlug: initialProject.slug,
     });
     await sandbox.ensureProjectDir();
+    const terminalWhitelist = new TerminalWhitelistTool(sandbox);
 
     if (!(await sandbox.exists('BRIEF.md'))) {
       await this.hybridContext.writeContextMarkdown(
@@ -759,6 +804,16 @@ export class Orchestrator {
         'BRIEF.md',
         `# ${initialProject.title}\n\n${initialProject.prompt}\n`,
       );
+    } else {
+      const existingBrief = await sandbox.readFile('BRIEF.md');
+      const trimmedPrompt = initialProject.prompt.trim();
+      if (trimmedPrompt.length > 0 && !existingBrief.includes(trimmedPrompt)) {
+        const updatedBrief =
+          `${existingBrief.trimEnd()}\n\n` +
+          `## Revision Request (${new Date().toISOString()})\n\n` +
+          `${trimmedPrompt}\n`;
+        await this.hybridContext.writeContextMarkdown(sandbox, 'BRIEF.md', updatedBrief);
+      }
     }
 
     let project: Project = { ...initialProject };
@@ -818,9 +873,32 @@ export class Orchestrator {
         roleKey,
         stepIndex,
         sandbox,
+        terminalWhitelist,
         hybridContext: this.hybridContext,
         modelRouter: this.modelRouter,
         processManager: this.processManager,
+        ...(this.playwrightQaTool !== undefined ? { playwrightQaTool: this.playwrightQaTool } : {}),
+        ...(this.storageCleanerTool !== undefined
+          ? { storageCleanerTool: this.storageCleanerTool }
+          : {}),
+        ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
+        ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
+        updateProjectPort: async (port: number | null) => {
+          project = { ...project, local_port: port };
+          await this.updateProjectStatus(project.id, { local_port: port });
+        },
+        updateProjectRelease: async (patch) => {
+          const nextPatch: ProjectStatusPatch = {
+            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+          };
+          project = {
+            ...project,
+            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+          };
+          await this.updateProjectStatus(project.id, nextPatch);
+        },
         abortSignal,
       });
 
@@ -830,12 +908,38 @@ export class Orchestrator {
         }
       }
 
+      // Local Auto-Commit after file-producing roles so every step is safely rollbackable
+      if (this.gitManagerTool !== undefined && AUTO_COMMIT_ROLES.has(roleKey)) {
+        const commitRes = await this.gitManagerTool.autoCommitStep({
+          projectRoot: sandbox.projectRoot,
+          companySlug: company.slug,
+          projectSlug: project.slug,
+          existingBranchName: project.branch_name,
+          message: buildStepCommitMessage(roleKey, outcome.summary),
+        });
+
+        if (project.branch_name !== commitRes.branchName) {
+          project = { ...project, branch_name: commitRes.branchName };
+          await this.updateProjectStatus(project.id, { branch_name: commitRes.branchName });
+        }
+
+        if (commitRes.committed) {
+          await this.hybridContext.writeRawLog(sandbox, {
+            projectId: project.id,
+            nodeId: currentNode.id,
+            roleKey,
+            event: 'local_auto_commit',
+            note: `branch=${commitRes.branchName} commit=${commitRes.commitHash ?? 'none'} files=${commitRes.filesChanged}`,
+          });
+        }
+      }
+
       if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
         await this.handlePausedExit(project, currentNode.id);
         return;
       }
 
-      if (outcome.decision === 'pause') {
+      if (outcome.decision === 'pause' || outcome.projectStatusUpdate === 'paused') {
         await this.hybridContext.postSummaryMessage({
           projectId: project.id,
           senderAgentId: agent?.id ?? null,
@@ -855,8 +959,27 @@ export class Orchestrator {
         return;
       }
 
+      if (outcome.decision === 'done' || outcome.projectStatusUpdate === 'done') {
+        await this.hybridContext.postSummaryMessage({
+          projectId: project.id,
+          senderAgentId: agent?.id ?? null,
+          receiverAgentId: null,
+          summaryText: outcome.summary,
+          stepStatus: outcome.stepStatus ?? 'completed',
+        });
+        await this.hybridContext.broadcastAgentEvent({
+          company_id: company.id,
+          project_id: project.id,
+          agent_id: agentIdForBroadcast,
+          event: 'agent:idle',
+          timestamp: new Date().toISOString(),
+        });
+        break;
+      }
+
       if (outcome.decision === 'retry') {
-        const nextRetryCount = project.retry_count + 1;
+        const increment = outcome.retryIncrement ?? 1;
+        const nextRetryCount = project.retry_count + increment;
         project = { ...project, retry_count: nextRetryCount };
         await this.updateProjectStatus(project.id, { retry_count: nextRetryCount });
 

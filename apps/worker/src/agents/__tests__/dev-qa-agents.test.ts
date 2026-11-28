@@ -1,0 +1,543 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { WORKER_PORT_RANGE, type Agent, type Company, type Project } from '@poh-company/shared';
+import { DEFAULT_RAW_LOG_FILE, HybridContextService } from '../../engine/hybrid-context.js';
+import type { AgentStepContext } from '../../engine/orchestrator.js';
+import { ModelRouter } from '../../llm/model-router.js';
+import { OllamaClient } from '../../llm/ollama-client.js';
+import { RateLimiter } from '../../llm/rate-limiter.js';
+import { FileSandboxTool } from '../../tools/file-sandbox.tool.js';
+import { ProcessManagerTool } from '../../tools/process-manager.tool.js';
+import { TerminalWhitelistTool } from '../../tools/terminal-whitelist.tool.js';
+import { BackendDevAgent } from '../backend-dev.agent.js';
+import { FrontendDevAgent } from '../frontend-dev.agent.js';
+import { QaEngineerAgent } from '../qa-engineer.agent.js';
+import {
+  AgentPermissionError,
+  assertAgentToolAllowed,
+  assertSafeGeneratedFilePath,
+} from '../tool-guard.js';
+
+function createOpenAiResponse(content: string): Response {
+  return new Response(
+    JSON.stringify({
+      id: 'chatcmpl-dev-qa-test',
+      choices: [{ index: 0, message: { role: 'assistant', content } }],
+      usage: { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60 },
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+function createScriptedRouter(reply: string, onPrompt?: (body: string) => void): ModelRouter {
+  const mockFetch: typeof fetch = async (_input, init) => {
+    if (onPrompt !== undefined && typeof init?.body === 'string') {
+      onPrompt(init.body);
+    }
+    return createOpenAiResponse(reply);
+  };
+
+  return new ModelRouter({
+    rateLimiter: new RateLimiter({
+      providers: {
+        gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+      },
+    }),
+    ollamaClient: new OllamaClient({
+      baseUrl: 'http://127.0.0.1:11434',
+      fetchFn: mockFetch,
+      listLocalModels: async () => ['qwen2.5-coder:7b'],
+    }),
+    geminiApiKey: 'mock-gemini',
+    groqApiKey: 'mock-groq',
+    fetchFn: mockFetch,
+  });
+}
+
+const DEV_QA_COMPANY: Company = {
+  id: 'comp-dev-qa',
+  slug: 'software-house',
+  name: 'Poh Software House',
+  domain_type: 'software_house',
+  workflow_graph: {
+    nodes: [
+      { id: 'ceo_manager', position: { x: 0, y: 0 }, data: { role_key: 'ceo_manager' } },
+      { id: 'frontend_dev', position: { x: 100, y: 0 }, data: { role_key: 'frontend_dev' } },
+      { id: 'backend_dev', position: { x: 100, y: 100 }, data: { role_key: 'backend_dev' } },
+      { id: 'qa_engineer', position: { x: 200, y: 50 }, data: { role_key: 'qa_engineer' } },
+      { id: 'visual_reviewer', position: { x: 300, y: 50 }, data: { role_key: 'visual_reviewer' } },
+    ],
+    edges: [
+      { id: 'e-fe-qa', source: 'frontend_dev', target: 'qa_engineer' },
+      { id: 'e-be-qa', source: 'backend_dev', target: 'qa_engineer' },
+      { id: 'e-qa-vis', source: 'qa_engineer', target: 'visual_reviewer' },
+      { id: 'e-qa-retry-fe', source: 'qa_engineer', target: 'frontend_dev', data: { kind: 'retry' } },
+      { id: 'e-qa-retry-be', source: 'qa_engineer', target: 'backend_dev', data: { kind: 'retry' } },
+    ],
+  },
+};
+
+const FRONTEND_AGENT: Agent = {
+  id: 'agent-fe',
+  role_key: 'frontend_dev',
+  name: 'Frontend Dev',
+  system_prompt: 'Build UI and run build check.',
+  primary_model: 'gemini-flash',
+  fallback_model: 'ollama/coder',
+  allowed_tools: ['read_file', 'write_file', 'run_build'],
+  sprite_config: {},
+};
+
+const BACKEND_AGENT: Agent = {
+  id: 'agent-be',
+  role_key: 'backend_dev',
+  name: 'Backend Dev',
+  system_prompt: 'Build API and run unit tests.',
+  primary_model: 'gemini-flash',
+  fallback_model: 'ollama/coder',
+  allowed_tools: ['read_file', 'write_file', 'run_test'],
+  sprite_config: {},
+};
+
+const QA_AGENT: Agent = {
+  id: 'agent-qa',
+  role_key: 'qa_engineer',
+  name: 'QA / Test Engineer',
+  system_prompt: 'Verify build, test, and dev server.',
+  primary_model: 'groq',
+  fallback_model: 'ollama/coder',
+  allowed_tools: ['process_manager', 'terminal_whitelist'],
+  sprite_config: {},
+};
+
+function createHybridContext(): HybridContextService {
+  return new HybridContextService({
+    store: {
+      async insertProjectMessage() {
+        return;
+      },
+      async broadcastEvent() {
+        return;
+      },
+    },
+  });
+}
+
+describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
+  let tempWorkspaceRoot = '';
+  const processManager = new ProcessManagerTool();
+
+  before(async () => {
+    tempWorkspaceRoot = await mkdtemp(path.join(os.tmpdir(), 'poh-dev-qa-agents-'));
+  });
+
+  after(async () => {
+    await processManager.killAll();
+    if (tempWorkspaceRoot.length > 0) {
+      await rm(tempWorkspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces strict tool permissions and rejects dangerous generated file paths', () => {
+    assert.throws(() => assertAgentToolAllowed(FRONTEND_AGENT, 'run_test'), AgentPermissionError);
+    assert.throws(
+      () => assertAgentToolAllowed(FRONTEND_AGENT, 'process_manager'),
+      AgentPermissionError,
+    );
+    assert.throws(() => assertAgentToolAllowed(BACKEND_AGENT, 'run_build'), AgentPermissionError);
+    assert.throws(() => assertAgentToolAllowed(QA_AGENT, 'write_file'), AgentPermissionError);
+
+    assert.throws(() => assertSafeGeneratedFilePath('.git/config'));
+    assert.throws(() => assertSafeGeneratedFilePath('node_modules/pkg/index.js'));
+    assert.throws(() => assertSafeGeneratedFilePath('.env'));
+    assert.throws(() => assertSafeGeneratedFilePath('.env.local'));
+    assert.equal(assertSafeGeneratedFilePath('src/App.tsx'), 'src/App.tsx');
+    assert.equal(assertSafeGeneratedFilePath('.env.example'), '.env.example');
+  });
+
+  it('FrontendDevAgent writes UI files, runs build via whitelist, and creates FRONTEND_HANDOFF.md', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fe-demo',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('SPEC.md', '# Spec\nBuild dark landing page.');
+    await sandbox.writeMarkdown('DESIGN.md', '# Design\nDesktop 1440px and Mobile 390px.');
+
+    const llmReply = JSON.stringify({
+      summary: 'Created index.html and verified build script.',
+      files: [
+        { path: 'index.html', content: '<!doctype html><html><body><h1>Demo</h1></body></html>\n' },
+        { path: 'scripts/build.mjs', content: "console.log('frontend build ok');\n" },
+      ],
+      buildCommand: { command: 'node', args: ['scripts/build.mjs'] },
+      notes: 'Dark mode landing page ready for QA.',
+    });
+
+    const project: Project = {
+      id: 'proj-fe',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'fe-demo',
+      title: 'Frontend Demo',
+      prompt: 'Build landing page',
+      status: 'running',
+      current_node_id: 'frontend_dev',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(llmReply),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    };
+
+    const agent = new FrontendDevAgent();
+    const result = await agent.execute(ctx);
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.stepStatus, 'completed');
+    assert.equal(await sandbox.exists('index.html'), true);
+    assert.equal(await sandbox.exists('FRONTEND_HANDOFF.md'), true);
+
+    const handoff = await sandbox.readFile('FRONTEND_HANDOFF.md');
+    assert.ok(handoff.includes('PASS'));
+    assert.ok(handoff.includes('index.html'));
+  });
+
+  it('BackendDevAgent writes mock API + test, runs test via whitelist, and creates BACKEND_HANDOFF.md', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'be-demo',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('ARCHITECTURE.md', '# Arch\nExpose GET /api/health.');
+    await sandbox.writeSql('db/migrations/001_init.sql', 'CREATE TABLE items (id TEXT PRIMARY KEY);');
+
+    const llmReply = JSON.stringify({
+      requiresBackend: true,
+      summary: 'Implemented mock API server and unit tests.',
+      files: [
+        {
+          path: 'api.test.mjs',
+          content: [
+            "import assert from 'node:assert/strict';",
+            "import { test } from 'node:test';",
+            "test('health payload', () => { assert.equal(200, 200); });",
+            '',
+          ].join('\n'),
+        },
+      ],
+      testCommand: { command: 'node', args: ['--test', 'api.test.mjs'] },
+      startCommand: { command: 'node', args: ['server.mjs'] },
+      healthPath: '/api/health',
+      notes: 'GET /api/health returns 200 JSON.',
+    });
+
+    const project: Project = {
+      id: 'proj-be',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'be-demo',
+      title: 'Backend Demo',
+      prompt: 'Build mock API',
+      status: 'running',
+      current_node_id: 'backend_dev',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[2]!,
+      agent: BACKEND_AGENT,
+      roleKey: 'backend_dev',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(llmReply),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    };
+
+    const agent = new BackendDevAgent();
+    const result = await agent.execute(ctx);
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.stepStatus, 'completed');
+    assert.equal(await sandbox.exists('api.test.mjs'), true);
+    assert.equal(await sandbox.exists('BACKEND_HANDOFF.md'), true);
+
+    const handoff = await sandbox.readFile('BACKEND_HANDOFF.md');
+    assert.ok(handoff.includes('PASS'));
+    assert.ok(handoff.includes('/api/health'));
+  });
+
+  it('FrontendDevAgent reads existing workspace files + QA_REPORT.md + Revision Request to patch files', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fe-revision',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown(
+      'BRIEF.md',
+      '# Demo\n\nInitial brief.\n\n## Revision Request (2026-11-28)\n\nChange title to V2.\n',
+    );
+    await sandbox.writeMarkdown('QA_REPORT.md', '# QA Report\n- Status: FAIL on title text.\n');
+    await sandbox.writeFile('index.html', '<h1>V1</h1>\n');
+
+    let capturedPromptPayload = '';
+    const llmReply = JSON.stringify({
+      summary: 'Patched index.html to V2 per Revision Request and QA_REPORT.md.',
+      files: [{ path: 'index.html', content: '<h1>V2</h1>\n' }],
+    });
+
+    const project: Project = {
+      id: 'proj-fe-rev',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'fe-revision',
+      title: 'Frontend Revision',
+      prompt: 'Change title to V2.',
+      status: 'running',
+      current_node_id: 'frontend_dev',
+      retry_count: 1,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(llmReply, (body) => {
+        capturedPromptPayload = body;
+      }),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    };
+
+    await new FrontendDevAgent().execute(ctx);
+
+    assert.ok(capturedPromptPayload.includes('EXISTING FILE: index.html'));
+    assert.ok(capturedPromptPayload.includes('<h1>V1</h1>'));
+    assert.ok(capturedPromptPayload.includes('QA_REPORT.md'));
+    assert.ok(capturedPromptPayload.includes('Revision Request'));
+    assert.equal(await sandbox.readFile('index.html'), '<h1>V2</h1>\n');
+  });
+
+  it('QaEngineerAgent passes Build + Test + Dev Server (4100-4199) and auto-kills server after probe', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'qa-pass-demo',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('BACKEND_HANDOFF.md', '- Health Path: `/api/health`\n');
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({
+        name: 'qa-pass-demo',
+        type: 'module',
+        scripts: {
+          build: 'node build.mjs',
+          test: 'node test.mjs',
+          start: 'node server.mjs',
+        },
+      }),
+    );
+    await sandbox.writeFile('build.mjs', "console.log('build ok');\n");
+    await sandbox.writeFile('test.mjs', "console.log('test ok');\n");
+    await sandbox.writeFile(
+      'server.mjs',
+      [
+        "import http from 'node:http';",
+        'const port = Number(process.env.PORT);',
+        'const server = http.createServer((req, res) => {',
+        "  if (req.url === '/api/health') {",
+        "    res.writeHead(200, { 'Content-Type': 'application/json' });",
+        "    res.end(JSON.stringify({ ok: true }));",
+        '    return;',
+        '  }',
+        "  res.writeHead(200, { 'Content-Type': 'text/html' });",
+        "  res.end('<h1>OK</h1>');",
+        '});',
+        "server.listen(port, '127.0.0.1');",
+        '',
+      ].join('\n'),
+    );
+
+    const observedPorts: Array<number | null> = [];
+    const project: Project = {
+      id: 'proj-qa-pass',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'qa-pass-demo',
+      title: 'QA Pass Demo',
+      prompt: 'Verify all gates',
+      status: 'running',
+      current_node_id: 'qa_engineer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[3]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 4,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter('{}'),
+      processManager,
+      updateProjectPort: async (port) => {
+        observedPorts.push(port);
+      },
+      abortSignal: new AbortController().signal,
+    };
+
+    const result = await new QaEngineerAgent({ readyTimeoutMs: 1_500 }).execute(ctx);
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'visual_reviewer');
+    assert.equal(processManager.listActiveProcesses().length, 0);
+
+    // Port was assigned within 4100-4199 during probe and cleared to null in finally
+    assert.equal(observedPorts.length, 2);
+    assert.ok(
+      observedPorts[0] !== null &&
+        observedPorts[0] !== undefined &&
+        observedPorts[0] >= WORKER_PORT_RANGE.min &&
+        observedPorts[0] <= WORKER_PORT_RANGE.max,
+    );
+    assert.equal(observedPorts[1], null);
+
+    const qaReport = await sandbox.readFile('QA_REPORT.md');
+    assert.ok(qaReport.includes('**PASS**'));
+    assert.ok(qaReport.includes('Dev Server'));
+  });
+
+  it('QaEngineerAgent returns retry, writes QA_REPORT.md + worker-run.log, and auto-kills server on HTTP 500 failure', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'qa-fail-demo',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({
+        name: 'qa-fail-demo',
+        type: 'module',
+        scripts: {
+          build: 'node build.mjs',
+          test: 'node test-fail.mjs',
+          start: 'node server-500.mjs',
+        },
+      }),
+    );
+    await sandbox.writeFile('build.mjs', "console.log('build ok');\n");
+    await sandbox.writeFile('test-fail.mjs', "console.error('Assertion failed'); process.exit(1);\n");
+    await sandbox.writeFile(
+      'server-500.mjs',
+      [
+        "import http from 'node:http';",
+        'const port = Number(process.env.PORT);',
+        'const server = http.createServer((_req, res) => {',
+        "  res.writeHead(500, { 'Content-Type': 'text/plain' });",
+        "  res.end('Internal crash');",
+        '});',
+        "server.listen(port, '127.0.0.1');",
+        '',
+      ].join('\n'),
+    );
+
+    const observedPorts: Array<number | null> = [];
+    const project: Project = {
+      id: 'proj-qa-fail',
+      company_id: DEV_QA_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'qa-fail-demo',
+      title: 'QA Fail Demo',
+      prompt: 'Trigger QA fail',
+      status: 'running',
+      current_node_id: 'qa_engineer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ctx: AgentStepContext = {
+      project,
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[3]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 5,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter('{}'),
+      processManager,
+      updateProjectPort: async (port) => {
+        observedPorts.push(port);
+      },
+      abortSignal: new AbortController().signal,
+    };
+
+    const result = await new QaEngineerAgent({ readyTimeoutMs: 1_500 }).execute(ctx);
+
+    assert.equal(result.decision, 'retry');
+    assert.equal(result.retryTargetNodeId, 'backend_dev');
+    assert.equal(processManager.listActiveProcesses().length, 0);
+    assert.equal(observedPorts[observedPorts.length - 1], null);
+
+    const qaReport = await sandbox.readFile('QA_REPORT.md');
+    assert.ok(qaReport.includes('**FAIL**'));
+    assert.ok(qaReport.includes('Test'));
+
+    const rawLog = await sandbox.readFile(DEFAULT_RAW_LOG_FILE);
+    assert.ok(rawLog.includes('qa_verification_fail'));
+    assert.ok(rawLog.includes('Assertion failed'));
+  });
+});

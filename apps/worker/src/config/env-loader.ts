@@ -9,6 +9,18 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 60_000;
 const MIN_LLM_REQUEST_TIMEOUT_MS = 5_000;
+const DEFAULT_GITHUB_BASE_BRANCH = 'main';
+const DEFAULT_GIT_AUTHOR_NAME = 'Poh-company AI';
+const DEFAULT_GIT_AUTHOR_EMAIL = 'ai-worker@poh-company.local';
+
+export interface GitHubReleaseConfig {
+  readonly token?: string;
+  readonly targetOwner?: string;
+  readonly targetRepo?: string;
+  readonly baseBranch: string;
+  readonly authorName: string;
+  readonly authorEmail: string;
+}
 
 export const DEFAULT_LLM_MODELS = {
   geminiFlash: 'gemini-2.5-flash',
@@ -42,6 +54,7 @@ export interface WorkerEnvConfig {
   readonly groqApiKey?: string;
   readonly llmModels: LlmModelOverrides;
   readonly llmRequestTimeoutMs: number;
+  readonly github: GitHubReleaseConfig;
 }
 
 function sanitizeHostname(hostname: string): string {
@@ -216,6 +229,18 @@ export function loadEnv(): WorkerEnvConfig {
   const geminiApiKey = readTrimmedEnv('GEMINI_API_KEY');
   const groqApiKey = readTrimmedEnv('GROQ_API_KEY');
 
+  const githubToken = readTrimmedEnv('GITHUB_TOKEN');
+  const githubTargetOwner = readTrimmedEnv('GITHUB_TARGET_OWNER');
+  const githubTargetRepo = readTrimmedEnv('GITHUB_TARGET_REPO');
+  const github: GitHubReleaseConfig = {
+    ...(githubToken !== undefined ? { token: githubToken } : {}),
+    ...(githubTargetOwner !== undefined ? { targetOwner: githubTargetOwner } : {}),
+    ...(githubTargetRepo !== undefined ? { targetRepo: githubTargetRepo } : {}),
+    baseBranch: readTrimmedEnv('GITHUB_BASE_BRANCH') ?? DEFAULT_GITHUB_BASE_BRANCH,
+    authorName: readTrimmedEnv('GIT_AUTHOR_NAME') ?? DEFAULT_GIT_AUTHOR_NAME,
+    authorEmail: readTrimmedEnv('GIT_AUTHOR_EMAIL') ?? DEFAULT_GIT_AUTHOR_EMAIL,
+  };
+
   const llmModels: LlmModelOverrides = {
     geminiFlash: readTrimmedEnv('GEMINI_FLASH_MODEL') ?? DEFAULT_LLM_MODELS.geminiFlash,
     geminiPro: readTrimmedEnv('GEMINI_PRO_MODEL') ?? DEFAULT_LLM_MODELS.geminiPro,
@@ -239,5 +264,6 @@ export function loadEnv(): WorkerEnvConfig {
     ...(groqApiKey !== undefined ? { groqApiKey } : {}),
     llmModels,
     llmRequestTimeoutMs,
+    github,
   };
 }

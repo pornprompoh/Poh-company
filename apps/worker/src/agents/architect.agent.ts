@@ -1,0 +1,146 @@
+import type {
+  AgentStepContext,
+  AgentStepHandler,
+  AgentStepResult,
+} from '../engine/orchestrator.js';
+import {
+  assertAgentToolAllowed,
+  parseStructuredLlmJson,
+  readNonEmptyString,
+} from './tool-guard.js';
+
+const DEFAULT_SQL_FILE_PATH = 'db/migrations/001_init.sql';
+
+function normalizeSqlTargetPath(rawPath: string | undefined): string {
+  if (rawPath === undefined) {
+    return DEFAULT_SQL_FILE_PATH;
+  }
+  const cleaned = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (cleaned.length === 0 || cleaned.includes('..')) {
+    return DEFAULT_SQL_FILE_PATH;
+  }
+  return cleaned.toLowerCase().endsWith('.sql') ? cleaned : `${cleaned}.sql`;
+}
+
+export class ArchitectAgent implements AgentStepHandler {
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'write_md', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'write_sql', context.roleKey);
+
+    const agent = context.agent!;
+
+    const briefContent = (await context.sandbox.exists('BRIEF.md'))
+      ? await context.sandbox.readFile('BRIEF.md')
+      : `# ${context.project.title}\n\n${context.project.prompt}`;
+    const specContent = (await context.sandbox.exists('SPEC.md'))
+      ? await context.sandbox.readFile('SPEC.md')
+      : '';
+    const tasksContent = (await context.sandbox.exists('TASKS.md'))
+      ? await context.sandbox.readFile('TASKS.md')
+      : '';
+
+    const userPrompt = [
+      `Project: ${context.project.title}`,
+      '',
+      '### BRIEF.md',
+      briefContent,
+      specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
+      tasksContent.length > 0 ? `\n### TASKS.md\n${tasksContent}` : '',
+      '',
+      'Respond with ONLY a valid JSON object matching:',
+      '{',
+      '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility directory structure, tech stack, API contracts, data flow, and database strategy>",',
+      '  "requiresDatabase": true | false,',
+      '  "sqlFilePath": "db/migrations/001_init.sql",',
+      '  "sqlContent": "<valid SQL schema/migration when requiresDatabase is true, otherwise empty string>",',
+      '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
+      '}',
+      'Do not write application source code files.',
+    ].join('\n');
+
+    const completion = await context.modelRouter.complete({
+      primaryModel: agent.primary_model,
+      fallbackModel: agent.fallback_model,
+      messages: [
+        { role: 'system', content: agent.system_prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      jsonMode: true,
+      temperature: 0.2,
+      maxTokens: 2_200,
+    });
+
+    await context.hybridContext.writeRawLog(context.sandbox, {
+      projectId: context.project.id,
+      nodeId: context.node.id,
+      roleKey: context.roleKey,
+      event: 'architect_design_and_sql',
+      model: {
+        provider: completion.provider,
+        requestedModel: completion.requestedModel,
+        actualModel: completion.actualModel,
+        usedFallback: completion.usedFallback,
+        ...(completion.fallbackReason !== undefined
+          ? { fallbackReason: completion.fallbackReason }
+          : {}),
+        durationMs: completion.durationMs,
+      },
+      rawPrompt: userPrompt,
+      rawOutput: completion.content,
+    });
+
+    const parsed = parseStructuredLlmJson(completion.content);
+
+    const requiresDatabase =
+      parsed !== null && typeof parsed.requiresDatabase === 'boolean'
+        ? parsed.requiresDatabase
+        : true;
+
+    const rawSqlContent = parsed !== null ? readNonEmptyString(parsed, 'sqlContent') : undefined;
+    const sqlFilePath = normalizeSqlTargetPath(
+      parsed !== null ? readNonEmptyString(parsed, 'sqlFilePath') : undefined,
+    );
+
+    let writtenSqlPath: string | null = null;
+    if (requiresDatabase && rawSqlContent !== undefined) {
+      const sqlResult = await context.sandbox.writeSql(sqlFilePath, `${rawSqlContent}\n`);
+      writtenSqlPath = sqlResult.path;
+    }
+
+    let architectureMarkdown =
+      (parsed !== null ? readNonEmptyString(parsed, 'architectureMarkdown') : undefined) ??
+      [
+        `# System Architecture — ${context.project.title}`,
+        '',
+        '## Architecture Overview',
+        completion.content.trim() || 'Modular single-responsibility architecture.',
+        '',
+      ].join('\n');
+
+    if (!requiresDatabase && !architectureMarkdown.toLowerCase().includes('database')) {
+      architectureMarkdown = `${architectureMarkdown}\n\n## Database\nStatic/client-only scope: no SQL database migration required.\n`;
+    }
+
+    await context.sandbox.writeMarkdown('ARCHITECTURE.md', architectureMarkdown);
+
+    const defaultSummary =
+      writtenSqlPath !== null
+        ? `System Architect created ARCHITECTURE.md and ${writtenSqlPath} and handed off to UI/UX Designer.`
+        : `System Architect created ARCHITECTURE.md (no DB migration required) and handed off to UI/UX Designer.`;
+
+    const summary =
+      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ?? defaultSummary;
+
+    const hasUiDesignerNode = context.company.workflow_graph.nodes.some(
+      (node) => node.id === 'ui_designer',
+    );
+
+    return {
+      decision: 'next',
+      ...(hasUiDesignerNode ? { nextNodeId: 'ui_designer' } : {}),
+      summary,
+      stepStatus: 'completed',
+    };
+  }
+}

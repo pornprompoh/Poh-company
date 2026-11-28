@@ -1,0 +1,369 @@
+import type { ProjectScreenshot } from '@poh-company/shared';
+import type {
+  AgentStepContext,
+  AgentStepHandler,
+  AgentStepResult,
+} from '../engine/orchestrator.js';
+import {
+  evaluateDomFallback,
+  type ViewportCaptureResult,
+} from '../tools/playwright-qa.tool.js';
+import {
+  assertAgentToolAllowed,
+  isRecord,
+  parseStructuredLlmJson,
+  readNonEmptyString,
+} from './tool-guard.js';
+
+interface ParsedStartCommand {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+interface VisualIssueItem {
+  readonly viewport: '1440' | '390' | 'both';
+  readonly severity: 'high' | 'medium' | 'low';
+  readonly description: string;
+  readonly suggestedFix: string;
+}
+
+export interface VisualReviewerAgentOptions {
+  readonly readyTimeoutMs?: number;
+}
+
+function parseSimpleNodeScript(scriptBody: string): ParsedStartCommand | null {
+  const match = /^node\s+(.+)$/i.exec(scriptBody.trim());
+  if (match === null || match[1] === undefined) {
+    return null;
+  }
+  const tokens = match[1].trim().split(/\s+/).filter((t) => t.length > 0);
+  return tokens.length > 0 ? { command: 'node', args: tokens } : null;
+}
+
+async function resolvePreviewStartCommand(
+  context: AgentStepContext,
+): Promise<ParsedStartCommand | null> {
+  if (!(await context.sandbox.exists('package.json'))) {
+    return null;
+  }
+
+  try {
+    const raw = await context.sandbox.readFile('package.json');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !isRecord(parsed.scripts)) {
+      return null;
+    }
+
+    const scripts = parsed.scripts;
+    const preferredKey =
+      typeof scripts.start === 'string' && scripts.start.trim().length > 0
+        ? 'start'
+        : typeof scripts.dev === 'string' && scripts.dev.trim().length > 0
+          ? 'dev'
+          : typeof scripts.preview === 'string' && scripts.preview.trim().length > 0
+            ? 'preview'
+            : null;
+
+    if (preferredKey === null) {
+      return null;
+    }
+
+    const scriptBody = String(scripts[preferredKey]);
+    const directNode = parseSimpleNodeScript(scriptBody);
+    if (directNode !== null) {
+      return directNode;
+    }
+
+    return { command: 'pnpm', args: ['run', preferredKey] };
+  } catch {
+    return null;
+  }
+}
+
+function parseVisionIssues(raw: unknown): VisualIssueItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const issues: VisualIssueItem[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const description = readNonEmptyString(item, 'description');
+    if (description === undefined) {
+      continue;
+    }
+    const rawVp = readNonEmptyString(item, 'viewport');
+    const viewport: '1440' | '390' | 'both' =
+      rawVp === '1440' || rawVp === '390' || rawVp === 'both' ? rawVp : 'both';
+    const rawSev = readNonEmptyString(item, 'severity');
+    const severity: 'high' | 'medium' | 'low' =
+      rawSev === 'high' || rawSev === 'medium' || rawSev === 'low' ? rawSev : 'medium';
+    const suggestedFix =
+      readNonEmptyString(item, 'suggestedFix') ?? 'Adjust layout/styling to match DESIGN.md.';
+
+    issues.push({ viewport, severity, description, suggestedFix });
+  }
+  return issues;
+}
+
+function summarizeDiagnosticsForPrompt(captures: readonly ViewportCaptureResult[]): string {
+  return captures
+    .map((capture) =>
+      [
+        `Viewport ${capture.viewport}px (${capture.width}x${capture.height}, ${capture.bytes} bytes WebP):`,
+        `- visibleContent=${String(capture.domHealth.hasVisibleContent)}, horizontalOverflow=${String(capture.domHealth.hasHorizontalOverflow)}, brokenImages=${capture.domHealth.brokenImagesCount}`,
+        `- pageErrors=${capture.pageErrors.length}, consoleErrors=${capture.consoleErrors.length}, failedRequests=${capture.failedRequests.length}`,
+      ].join('\n'),
+    )
+    .join('\n\n');
+}
+
+export class VisualReviewerAgent implements AgentStepHandler {
+  private readonly readyTimeoutMs: number;
+
+  public constructor(options: VisualReviewerAgentOptions = {}) {
+    this.readyTimeoutMs = options.readyTimeoutMs ?? 12_000;
+  }
+
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    assertAgentToolAllowed(context.agent, 'playwright_qa', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'upload_webp', context.roleKey);
+
+    if (context.playwrightQaTool === undefined || context.storageCleanerTool === undefined) {
+      throw new Error(
+        'VisualReviewerAgent requires playwrightQaTool and storageCleanerTool in AgentStepContext.',
+      );
+    }
+
+    const playwrightQaTool = context.playwrightQaTool;
+    const storageCleanerTool = context.storageCleanerTool;
+    const agent = context.agent!;
+
+    const mdContext = await context.hybridContext.readRelevantMarkdown(context.sandbox, [
+      'DESIGN.md',
+      'SPEC.md',
+      'FRONTEND_HANDOFF.md',
+      'QA_REPORT.md',
+    ]);
+
+    const startCommand = await resolvePreviewStartCommand(context);
+    const hasDevOpsNode = context.company.workflow_graph.nodes.some(
+      (node) => node.id === 'devops_release',
+    );
+
+    if (startCommand === null) {
+      const skippedReport = [
+        '# Visual Review Report',
+        '',
+        `- Project: ${context.project.title}`,
+        '- Status: **SKIPPED (No previewable UI / Dev Server)**',
+        '- Note: Project has no start/dev/preview script in `package.json`; skipped Playwright screenshot capture safely.',
+        '',
+      ].join('\n');
+
+      await context.hybridContext.writeContextMarkdown(
+        context.sandbox,
+        'VISUAL_REPORT.md',
+        skippedReport,
+      );
+
+      return {
+        decision: 'next',
+        ...(hasDevOpsNode ? { nextNodeId: 'devops_release' } : {}),
+        summary: 'Visual Reviewer skipped screenshot check (no previewable web UI server); handed off to DevOps.',
+        stepStatus: 'completed',
+      };
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Launch temporary Dev Server (4100-4199) + Capture Headless Screenshots
+    //    Guaranteed Auto-Kill in finally block
+    // ------------------------------------------------------------------------
+    let captures: ViewportCaptureResult[] = [];
+    try {
+      const proc = await context.processManager.start({
+        projectId: context.project.id,
+        sandbox: context.sandbox,
+        command: startCommand.command,
+        args: startCommand.args,
+        readyCheckPath: '/',
+        readyTimeoutMs: this.readyTimeoutMs,
+        maxLifetimeMs: 60_000,
+      });
+
+      await context.updateProjectPort(proc.port);
+      captures = await playwrightQaTool.captureViewports(proc.url);
+    } finally {
+      await context.processManager.stop(context.project.id);
+      await context.updateProjectPort(null);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Upload WebP screenshots with 4-6 cap rotation + non-blocking 7-day purge
+    // ------------------------------------------------------------------------
+    const uploadedScreenshots: ProjectScreenshot[] = [];
+    for (const capture of captures) {
+      const uploadResult = await storageCleanerTool.uploadAndRotate({
+        projectId: context.project.id,
+        companySlug: context.company.slug,
+        projectSlug: context.project.slug,
+        viewport: capture.viewport,
+        webpBuffer: capture.webpBuffer,
+      });
+      uploadedScreenshots.push(uploadResult.screenshot);
+    }
+
+    try {
+      await storageCleanerTool.purgeExpiredScreenshots();
+    } catch (cleanupErr: unknown) {
+      const reason = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      console.warn(`[visual-reviewer] Non-fatal expired screenshot cleanup warning: ${reason}`);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Evaluate via Gemini Vision or Auto-Fallback to dom_check_queue
+    // ------------------------------------------------------------------------
+    const diagnosticsText = summarizeDiagnosticsForPrompt(captures);
+    const imagesBase64Webp = captures.map((capture) => capture.webpBuffer.toString('base64'));
+
+    const userPrompt = [
+      `Project: ${context.project.title}`,
+      'Review the attached Desktop (1440px) and Mobile (390px) WebP screenshots against DESIGN.md.',
+      '',
+      '### DESIGN.md',
+      mdContext['DESIGN.md'] ?? '(no DESIGN.md provided)',
+      '',
+      '### Playwright DOM & Console Diagnostics',
+      diagnosticsText,
+      '',
+      'Respond with ONLY a valid JSON object matching:',
+      '{',
+      '  "passed": true | false,',
+      '  "score": 0-100,',
+      '  "issues": [{ "viewport": "1440" | "390" | "both", "severity": "high" | "medium" | "low", "description": "...", "suggestedFix": "..." }],',
+      '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
+      '}',
+    ].join('\n');
+
+    const completion = await context.modelRouter.complete({
+      primaryModel: agent.primary_model,
+      fallbackModel: agent.fallback_model,
+      messages: [
+        { role: 'system', content: agent.system_prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      imagesBase64Webp,
+      jsonMode: true,
+      temperature: 0.2,
+      maxTokens: 1_200,
+    });
+
+    await context.hybridContext.writeRawLog(context.sandbox, {
+      projectId: context.project.id,
+      nodeId: context.node.id,
+      roleKey: context.roleKey,
+      event:
+        completion.mode === 'dom_check_queue'
+          ? 'visual_review_dom_fallback'
+          : 'visual_review_gemini_vision',
+      model: {
+        provider: completion.provider,
+        requestedModel: completion.requestedModel,
+        actualModel: completion.actualModel,
+        usedFallback: completion.usedFallback,
+        ...(completion.fallbackReason !== undefined
+          ? { fallbackReason: completion.fallbackReason }
+          : {}),
+        durationMs: completion.durationMs,
+      },
+      rawPrompt: diagnosticsText,
+      rawOutput: completion.content,
+    });
+
+    const domEval = evaluateDomFallback(captures);
+    let passed = false;
+    let evaluationModeLabel = 'Gemini Vision';
+    let reportIssuesLines: string[] = [];
+    let summary = '';
+
+    if (completion.mode === 'dom_check_queue') {
+      evaluationModeLabel = `DOM & Console Check Fallback (dom_check_queue — ${
+        completion.fallbackReason ?? 'Vision quota unavailable'
+      })`;
+      passed = domEval.passed;
+      reportIssuesLines = domEval.issues.map(
+        (issue) => `- **[${issue.severity.toUpperCase()} · ${issue.viewport}px]** ${issue.message}`,
+      );
+      summary = `Visual Reviewer (${evaluationModeLabel}): ${domEval.summary}`;
+    } else {
+      const parsed = parseStructuredLlmJson(completion.content);
+      const visionIssues = parsed !== null ? parseVisionIssues(parsed.issues) : [];
+      const visionPassed =
+        parsed !== null && typeof parsed.passed === 'boolean' ? parsed.passed : true;
+
+      const hasCriticalRuntimeError = captures.some(
+        (c) => c.pageErrors.length > 0 || c.consoleErrors.length > 0,
+      );
+      passed = visionPassed && !hasCriticalRuntimeError;
+
+      reportIssuesLines = [
+        ...visionIssues.map(
+          (i) =>
+            `- **[${i.severity.toUpperCase()} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`,
+        ),
+        ...domEval.issues.map(
+          (d) => `- **[RUNTIME · ${d.viewport}px]** ${d.message}`,
+        ),
+      ];
+
+      summary =
+        (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
+        (passed
+          ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel}.`
+          : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s).`);
+    }
+
+    const visualReportMarkdown = [
+      '# Visual Review Report',
+      '',
+      `- Project: ${context.project.title}`,
+      `- Evaluation Mode: ${evaluationModeLabel}`,
+      `- Overall Status: **${passed ? 'PASS' : 'FAIL'}**`,
+      `- Uploaded WebP Screenshots (${uploadedScreenshots.length}):`,
+      ...uploadedScreenshots.map((shot) => `  - \`${shot.viewport}px\`: \`${shot.storage_path}\``),
+      '',
+      '## Playwright Diagnostics',
+      diagnosticsText,
+      '',
+      '## Findings',
+      reportIssuesLines.length > 0 ? reportIssuesLines.join('\n') : '- No blocking issues detected.',
+      '',
+    ].join('\n');
+
+    await context.hybridContext.writeContextMarkdown(
+      context.sandbox,
+      'VISUAL_REPORT.md',
+      visualReportMarkdown,
+    );
+
+    if (passed) {
+      return {
+        decision: 'next',
+        ...(hasDevOpsNode ? { nextNodeId: 'devops_release' } : {}),
+        summary,
+        stepStatus: 'completed',
+      };
+    }
+
+    const hasFrontendNode = context.company.workflow_graph.nodes.some(
+      (node) => node.id === 'frontend_dev',
+    );
+    return {
+      decision: 'retry',
+      ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
+      summary,
+      stepStatus: 'retry',
+    };
+  }
+}
