@@ -1,5 +1,5 @@
 import type { Agent, AgentVisualState, DeskPosition } from '@poh-company/shared';
-import { Container, Graphics, Sprite, Text, TextStyle, type Texture } from 'pixi.js';
+import { Container, Graphics, Rectangle, Sprite, Text, TextStyle, type Texture } from 'pixi.js';
 import {
   TILE_WIDTH,
   computeIsoDepth,
@@ -53,6 +53,7 @@ export interface AgentSpriteOptions {
     currentState: AgentVisualState,
     lastMessage: string | null,
   ) => void;
+  readonly onHoverChange?: (agentId: string, hovered: boolean) => void;
 }
 
 function parseHexColor(colorStr: string | undefined, roleKey: string): number {
@@ -92,10 +93,14 @@ export class AgentSprite {
     currentState: AgentVisualState,
     lastMessage: string | null,
   ) => void;
+  private readonly onHoverChange?: (agentId: string, hovered: boolean) => void;
 
   private characterSprite: Sprite | null = null;
   private statusBubbleSprite: Sprite | null = null;
   private labelStatusDot: Graphics | null = null;
+  private labelPillBg: Graphics | null = null;
+  private labelPillWidth = 44;
+  private labelPillHeight = 16;
 
   private currentGridPos: DeskPosition;
   private state: AgentVisualState = 'idle';
@@ -103,6 +108,8 @@ export class AgentSprite {
   private elapsedSec = Math.random() * 6;
   private celebrateTimerSec = 0;
   private facingDir: 1 | -1 = 1;
+  private isHovered = false;
+  private isSelected = false;
 
   private handoffPhase: HandoffPhase = 'none';
   private forwardWaypoints: DeskPosition[] = [];
@@ -126,10 +133,18 @@ export class AgentSprite {
         : 1;
     this.accentColor = parseHexColor(options.agent.sprite_config.color, options.agent.role_key);
     this.onSelect = options.onSelect;
+    this.onHoverChange = options.onHoverChange;
 
     this.container = new Container();
     this.container.eventMode = 'static';
     this.container.cursor = 'pointer';
+    this.container.hitArea = new Rectangle(-24, -56, 48, 64);
+    this.container.on('pointerover', () => {
+      this.onHoverChange?.(this.agent.id, true);
+    });
+    this.container.on('pointerout', () => {
+      this.onHoverChange?.(this.agent.id, false);
+    });
     this.container.on('pointertap', (event) => {
       event.stopPropagation();
       this.onSelect?.(this.agent, this.state, this.lastMessage);
@@ -138,6 +153,12 @@ export class AgentSprite {
     this.labelContainer = new Container();
     this.labelContainer.eventMode = 'static';
     this.labelContainer.cursor = 'pointer';
+    this.labelContainer.on('pointerover', () => {
+      this.onHoverChange?.(this.agent.id, true);
+    });
+    this.labelContainer.on('pointerout', () => {
+      this.onHoverChange?.(this.agent.id, false);
+    });
     this.labelContainer.on('pointertap', (event) => {
       event.stopPropagation();
       this.onSelect?.(this.agent, this.state, this.lastMessage);
@@ -181,6 +202,31 @@ export class AgentSprite {
 
   public getCurrentGridPosition(): DeskPosition {
     return { ...this.currentGridPos };
+  }
+
+  public getWorldFocusPoint(): { readonly x: number; readonly y: number } {
+    return {
+      x: this.container.position.x,
+      y: this.container.position.y - 20,
+    };
+  }
+
+  public setHovered(hovered: boolean): void {
+    if (this.isHovered === hovered) {
+      return;
+    }
+    this.isHovered = hovered;
+    this.redrawLabelPillBg();
+    this.redrawStatusVisuals();
+  }
+
+  public setSelected(selected: boolean): void {
+    if (this.isSelected === selected) {
+      return;
+    }
+    this.isSelected = selected;
+    this.redrawLabelPillBg();
+    this.redrawStatusVisuals();
   }
 
   public getRemainingHandoffWaypoints(): readonly DeskPosition[] {
@@ -415,19 +461,57 @@ export class AgentSprite {
     const padX = 7;
     const pillHeight = 16;
     const pillWidth = Math.max(38, labelText.width + dotSpace + padX * 2);
+    this.labelPillWidth = pillWidth;
+    this.labelPillHeight = pillHeight;
 
     const pillBg = new Graphics();
-    pillBg
-      .roundRect(-pillWidth / 2, -pillHeight / 2, pillWidth, pillHeight, 4)
-      .fill({ color: 0x090b10, alpha: 0.92 })
-      .stroke({ color: this.accentColor, width: 1.15, alpha: 0.72 });
+    this.labelPillBg = pillBg;
+    this.redrawLabelPillBg();
 
     const statusDot = new Graphics();
     statusDot.position.set(-pillWidth / 2 + padX + 2.5, 0);
     this.labelStatusDot = statusDot;
 
     labelText.position.set(-pillWidth / 2 + padX + dotSpace, 0.5);
+    this.labelContainer.hitArea = new Rectangle(
+      -pillWidth / 2 - 4,
+      -pillHeight / 2 - 3,
+      pillWidth + 8,
+      pillHeight + 6,
+    );
     this.labelContainer.addChild(pillBg, statusDot, labelText);
+  }
+
+  private redrawLabelPillBg(): void {
+    if (this.labelPillBg === null) {
+      return;
+    }
+    const w = this.labelPillWidth;
+    const h = this.labelPillHeight;
+    this.labelPillBg.clear();
+
+    if (this.isSelected) {
+      this.labelPillBg
+        .roundRect(-w / 2 - 1.5, -h / 2 - 1.5, w + 3, h + 3, 5)
+        .stroke({ color: this.accentColor, width: 1.4, alpha: 0.45 })
+        .roundRect(-w / 2, -h / 2, w, h, 4)
+        .fill({ color: 0x161b28, alpha: 0.98 })
+        .stroke({ color: this.accentColor, width: 1.75, alpha: 1 });
+      return;
+    }
+
+    if (this.isHovered) {
+      this.labelPillBg
+        .roundRect(-w / 2, -h / 2, w, h, 4)
+        .fill({ color: 0x151926, alpha: 0.96 })
+        .stroke({ color: this.accentColor, width: 1.5, alpha: 0.95 });
+      return;
+    }
+
+    this.labelPillBg
+      .roundRect(-w / 2, -h / 2, w, h, 4)
+      .fill({ color: 0x090b10, alpha: 0.92 })
+      .stroke({ color: this.accentColor, width: 1.15, alpha: 0.72 });
   }
 
   private syncCharacterPoseTexture(): void {
@@ -470,8 +554,26 @@ export class AgentSprite {
 
   private redrawStatusVisuals(): void {
     const pulse = 0.5 + 0.5 * Math.sin(this.elapsedSec * 5);
+    const selectPulse = 0.5 + 0.5 * Math.sin(this.elapsedSec * 3.4);
 
     this.ringLayer.clear();
+
+    // Hover & Selected Foot Highlight Rings
+    if (this.isSelected) {
+      this.ringLayer
+        .ellipse(0, -1, 23 + selectPulse * 2.5, 11.5 + selectPulse * 1.2)
+        .fill({ color: this.accentColor, alpha: 0.14 + selectPulse * 0.08 })
+        .stroke({ color: this.accentColor, width: 2.2, alpha: 0.78 + selectPulse * 0.22 });
+      this.ringLayer
+        .ellipse(0, -1, 17, 8.5)
+        .stroke({ color: 0xffffff, width: 1, alpha: 0.55 });
+    } else if (this.isHovered) {
+      this.ringLayer
+        .ellipse(0, -1, 21, 10.5)
+        .fill({ color: this.accentColor, alpha: 0.1 })
+        .stroke({ color: this.accentColor, width: 1.6, alpha: 0.75 });
+    }
+
     if (this.state === 'working') {
       this.ringLayer
         .ellipse(0, -1, 18 + pulse * 3, 9 + pulse * 1.5)

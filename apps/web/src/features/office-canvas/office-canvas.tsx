@@ -1,10 +1,15 @@
-import type { AgentRealtimeBroadcastPayload, AgentVisualState } from '@poh-company/shared';
-import { Minus, Plus, Radio, RotateCcw, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { Badge } from '@/components/ui/badge';
+import type {
+  Agent,
+  AgentRealtimeBroadcastPayload,
+  AgentVisualState,
+  ProjectMessage,
+} from '@poh-company/shared';
+import { Minus, Plus, Radio, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import type { RealtimeBridgeStatus } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
+import { AgentInspectorPanel } from '@/features/office-canvas/agent-inspector-panel';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
 import {
   getStoredCompanyThemeId,
@@ -14,7 +19,6 @@ import {
 } from '@/features/office-canvas/office-theme-registry';
 import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
-import { soundFxController } from '@/features/sound-fx';
 import { cn } from '@/lib/utils';
 
 export interface OfficeCanvasProps {
@@ -23,18 +27,14 @@ export interface OfficeCanvasProps {
   readonly companySlug?: string | null;
   readonly realtimeStatus: RealtimeBridgeStatus;
   readonly lastEvent: AgentRealtimeBroadcastPayload | null;
-}
-
-function getVisualStateBadgeVariant(
-  state: AgentVisualState,
-): 'online' | 'stale' | 'secondary' | 'outline' {
-  if (state === 'working' || state === 'walk_handoff') {
-    return 'online';
-  }
-  if (state === 'alert') {
-    return 'stale';
-  }
-  return 'outline';
+  readonly recentMessages?: readonly ProjectMessage[];
+  readonly overlayOpen?: boolean;
+  readonly agentRefreshToken?: number;
+  readonly onEditAgent?: (agent: Agent) => void;
+  readonly onSelectSound?: () => void;
+  readonly onThemeChange?: (themeId: OfficeThemeId, userInitiated: boolean) => void;
+  readonly onDoorSound?: (action: 'open' | 'close') => void;
+  readonly onHandoffReceiveSound?: () => void;
 }
 
 export function OfficeCanvas({
@@ -43,9 +43,26 @@ export function OfficeCanvas({
   companySlug,
   realtimeStatus,
   lastEvent,
+  recentMessages = [],
+  overlayOpen = false,
+  agentRefreshToken = 0,
+  onEditAgent,
+  onSelectSound,
+  onThemeChange,
+  onDoorSound,
+  onHandoffReceiveSound,
 }: OfficeCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<OfficeScene | null>(null);
+  const onSelectSoundRef = useRef(onSelectSound);
+  const onThemeChangeRef = useRef(onThemeChange);
+  const onDoorSoundRef = useRef(onDoorSound);
+  const onHandoffReceiveSoundRef = useRef(onHandoffReceiveSound);
+  const prevSelectedIdRef = useRef<string | null>(null);
+  onSelectSoundRef.current = onSelectSound;
+  onThemeChangeRef.current = onThemeChange;
+  onDoorSoundRef.current = onDoorSound;
+  onHandoffReceiveSoundRef.current = onHandoffReceiveSound;
 
   const companyKey = companySlug ?? companyId ?? null;
   const defaultCompanyThemeId = resolveCompanyThemeId({
@@ -58,8 +75,15 @@ export function OfficeCanvas({
   );
   const [isThemeSwitching, setIsThemeSwitching] = useState(false);
 
-  const { entities, loading, error } = useCompanyAgents(companyId);
+  const { entities, loading, error, refetch } = useCompanyAgents(companyId);
   const [selectedAgent, setSelectedAgent] = useState<SelectedAgentInfo | null>(null);
+
+  // Refetch company agents whenever an external edit completes
+  useEffect(() => {
+    if (agentRefreshToken > 0) {
+      void refetch();
+    }
+  }, [agentRefreshToken, refetch]);
 
   // Mount & cleanly destroy PixiJS OfficeScene
   useEffect(() => {
@@ -74,7 +98,18 @@ export function OfficeCanvas({
       eventBus: clientEventBus,
       themeId: initialThemeId,
       onAgentSelect: (info) => {
+        const nextId = info?.agent.id ?? null;
+        if (nextId !== null && nextId !== prevSelectedIdRef.current) {
+          onSelectSoundRef.current?.();
+        }
+        prevSelectedIdRef.current = nextId;
         setSelectedAgent(info);
+      },
+      onDoorSound: (action) => {
+        onDoorSoundRef.current?.(action);
+      },
+      onHandoffReceiveSound: () => {
+        onHandoffReceiveSoundRef.current?.();
       },
     });
     sceneRef.current = scene;
@@ -92,15 +127,14 @@ export function OfficeCanvas({
   useEffect(() => {
     const nextThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
     setActiveThemeId(nextThemeId);
-    soundFxController.setActiveTheme(nextThemeId);
+    onThemeChangeRef.current?.(nextThemeId, false);
     void sceneRef.current?.setTheme(nextThemeId);
   }, [companyKey, defaultCompanyThemeId]);
 
   const handleSelectTheme = (nextThemeId: OfficeThemeId): void => {
     setActiveThemeId(nextThemeId);
     setStoredCompanyThemeId(companyKey, nextThemeId);
-    soundFxController.setActiveTheme(nextThemeId);
-    void soundFxController.play('theme:switch', { themeOverride: nextThemeId });
+    onThemeChangeRef.current?.(nextThemeId, true);
 
     const scene = sceneRef.current;
     if (scene === null) {
@@ -117,6 +151,35 @@ export function OfficeCanvas({
   useEffect(() => {
     sceneRef.current?.setEntities(entities);
   }, [entities]);
+
+  // Auto-close Inspector when Workflow NodeEditorOverlay opens
+  useEffect(() => {
+    if (overlayOpen) {
+      sceneRef.current?.selectAgent(null);
+    }
+  }, [overlayOpen]);
+
+  // Press Esc to deselect & close Inspector (ignored while a modal dialog/drawer is open)
+  useEffect(() => {
+    if (selectedAgent === null || overlayOpen) {
+      return;
+    }
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]') !== null) {
+        return;
+      }
+      sceneRef.current?.selectAgent(null);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedAgent, overlayOpen]);
 
   // Keep selected inspector card's state fresh when broadcast events arrive
   useEffect(() => {
@@ -156,6 +219,37 @@ export function OfficeCanvas({
 
     return unsub;
   }, [selectedAgent]);
+
+  const selectedEntityIndex =
+    selectedAgent !== null
+      ? entities.findIndex((entity) => entity.agent.id === selectedAgent.agent.id)
+      : -1;
+
+  const handleCloseInspector = useCallback((): void => {
+    sceneRef.current?.selectAgent(null);
+  }, []);
+
+  const handleFocusSelected = useCallback((): void => {
+    if (selectedAgent === null) {
+      return;
+    }
+    onSelectSoundRef.current?.();
+    sceneRef.current?.focusAgent(selectedAgent.agent.id, { inspectorOpen: true });
+  }, [selectedAgent]);
+
+  const handleStepAgent = useCallback(
+    (delta: -1 | 1): void => {
+      if (entities.length === 0 || selectedEntityIndex < 0) {
+        return;
+      }
+      const nextIndex = (selectedEntityIndex + delta + entities.length) % entities.length;
+      const targetEntity = entities[nextIndex];
+      if (targetEntity !== undefined) {
+        sceneRef.current?.selectAgent(targetEntity.agent.id);
+      }
+    },
+    [entities, selectedEntityIndex],
+  );
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-zinc-950 select-none">
@@ -213,43 +307,21 @@ export function OfficeCanvas({
         </div>
       )}
 
-      {/* Minimal Floating Inspector Badge (Bottom-Left) when an Agent is Clicked */}
-      {selectedAgent !== null && (
-        <div className="absolute bottom-3 left-3 z-10 w-64 rounded-xl border border-zinc-800/90 bg-zinc-900/90 p-3.5 backdrop-blur">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-medium text-zinc-100">
-                {selectedAgent.agent.name}
-              </p>
-              <p className="truncate font-mono text-[10px] text-zinc-500">
-                {selectedAgent.agent.role_key}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSelectedAgent(null)}
-              className="rounded p-0.5 text-zinc-500 transition-colors hover:text-zinc-200 cursor-pointer"
-              aria-label="Close inspector"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div className="mt-2.5 flex items-center justify-between gap-2">
-            <Badge variant={getVisualStateBadgeVariant(selectedAgent.state)} className="font-mono text-[10px]">
-              {selectedAgent.state}
-            </Badge>
-            <span className="truncate font-mono text-[10px] text-zinc-400">
-              {selectedAgent.agent.primary_model} → {selectedAgent.agent.fallback_model}
-            </span>
-          </div>
-
-          {selectedAgent.lastMessage !== null && (
-            <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-zinc-300">
-              {selectedAgent.lastMessage}
-            </p>
-          )}
-        </div>
+      {/* Interactive Agent Inspector Panel (Bottom-Left) */}
+      {selectedAgent !== null && !overlayOpen && (
+        <AgentInspectorPanel
+          agent={selectedAgent.agent}
+          visualState={selectedAgent.state}
+          statusText={selectedAgent.lastMessage}
+          recentMessages={recentMessages}
+          currentIndex={Math.max(0, selectedEntityIndex)}
+          totalAgents={entities.length}
+          onFocus={handleFocusSelected}
+          onEdit={onEditAgent}
+          onClose={handleCloseInspector}
+          onSelectPrev={() => handleStepAgent(-1)}
+          onSelectNext={() => handleStepAgent(1)}
+        />
       )}
 
       {/* Minimal Camera Controls HUD (Bottom-Right) */}

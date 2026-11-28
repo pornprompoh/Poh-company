@@ -15,15 +15,21 @@ import { Button } from '@/components/ui/button';
 import { useCompanyRealtimeBridge } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { getSupabaseClient } from '@/core/supabase-client';
-import { useAgentPool } from '@/features/agent-pool';
+import {
+  AgentFormDrawer,
+  useAgentPool,
+  type CreateAgentInput,
+  type UpdateAgentInput,
+} from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
 import {
   ChatFeedPanel,
   useCompanyProjects,
+  useProjectMessages,
   type CreateProjectInput,
 } from '@/features/chat-feed';
 import { NodeEditorOverlay } from '@/features/node-editor';
-import { OfficeCanvas } from '@/features/office-canvas';
+import { OfficeCanvas, type OfficeThemeId } from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
 import { attachSoundFxListener, soundFxController } from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
@@ -113,11 +119,14 @@ export function CompanyRoom() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
   const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
+  const [agentRefreshToken, setAgentRefreshToken] = useState(0);
+  const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [sideTab, setSideTab] = useState<'feed' | 'preview'>('feed');
 
-  const { agents: poolAgents } = useAgentPool();
-  const { availability } = useWorkersRealtime();
+  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
+  const { workers, availability } = useWorkersRealtime();
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
+  const projectMessagesResult = useProjectMessages(selectedProjectId);
   const {
     projects,
     queuePositionMap,
@@ -240,6 +249,18 @@ export function CompanyRoom() {
     return map;
   }, [poolAgents]);
 
+  const localOllamaModels = useMemo<string[]>(() => {
+    const models = new Set<string>();
+    for (const worker of workers) {
+      for (const model of worker.available_local_models) {
+        if (model.trim().length > 0) {
+          models.add(model.trim());
+        }
+      }
+    }
+    return Array.from(models);
+  }, [workers]);
+
   const selectedProject = useMemo<Project | null>(
     () => projects.find((item) => item.id === selectedProjectId) ?? null,
     [projects, selectedProjectId],
@@ -292,6 +313,55 @@ export function CompanyRoom() {
     void soundFxController.play('ui:click');
   }, []);
 
+  const handleSelectAgentSound = useCallback((): void => {
+    void soundFxController.play('ui:click');
+  }, []);
+
+  const handleOfficeThemeChange = useCallback(
+    (themeId: OfficeThemeId, userInitiated: boolean): void => {
+      soundFxController.setActiveTheme(themeId);
+      if (userInitiated) {
+        void soundFxController.play('theme:switch', { themeOverride: themeId });
+      }
+    },
+    [],
+  );
+
+  const handleOfficeDoorSound = useCallback((action: 'open' | 'close'): void => {
+    void soundFxController.play(action === 'open' ? 'door:open' : 'door:close');
+  }, []);
+
+  const handleOfficeHandoffReceiveSound = useCallback((): void => {
+    void soundFxController.play('handoff:receive');
+  }, []);
+
+  const handleEditAgentFromInspector = useCallback((agent: Agent): void => {
+    void soundFxController.play('ui:click');
+    setEditingAgent(agent);
+  }, []);
+
+  const handleCreateAgentFromRoom = useCallback(
+    async (input: CreateAgentInput): Promise<Agent | null> => {
+      const created = await createAgent(input);
+      if (created !== null) {
+        setAgentRefreshToken((token) => token + 1);
+      }
+      return created;
+    },
+    [createAgent],
+  );
+
+  const handleUpdateAgentFromRoom = useCallback(
+    async (id: string, input: UpdateAgentInput): Promise<Agent | null> => {
+      const updated = await updateAgent(id, input);
+      if (updated !== null) {
+        setAgentRefreshToken((token) => token + 1);
+      }
+      return updated;
+    },
+    [updateAgent],
+  );
+
   const officeStageSlot = (
     <OfficeCanvas
       key={officeSyncVersion}
@@ -300,6 +370,14 @@ export function CompanyRoom() {
       companySlug={company?.slug ?? slug}
       realtimeStatus={realtimeStatus}
       lastEvent={lastEvent}
+      recentMessages={projectMessagesResult.messages}
+      overlayOpen={workflowOverlayOpen}
+      agentRefreshToken={agentRefreshToken}
+      onEditAgent={handleEditAgentFromInspector}
+      onSelectSound={handleSelectAgentSound}
+      onThemeChange={handleOfficeThemeChange}
+      onDoorSound={handleOfficeDoorSound}
+      onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
     />
   );
 
@@ -365,6 +443,7 @@ export function CompanyRoom() {
             onPauseProject={handlePauseProject}
             onResumeProject={handleResumeProject}
             onDeleteProject={handleDeleteProject}
+            prefetchedMessages={projectMessagesResult}
           />
         ) : (
           <PreviewPanel project={selectedProject} />
@@ -400,6 +479,15 @@ export function CompanyRoom() {
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
         storageKey="poh-company:room-split-pane"
         onPanelCollapsedChange={handlePanelCollapsedChange}
+      />
+
+      <AgentFormDrawer
+        open={editingAgent !== null}
+        agent={editingAgent}
+        localOllamaModels={localOllamaModels}
+        onClose={() => setEditingAgent(null)}
+        onCreate={handleCreateAgentFromRoom}
+        onUpdate={handleUpdateAgentFromRoom}
       />
     </div>
   );

@@ -9,6 +9,7 @@ import {
   Application,
   Container,
   Graphics,
+  Rectangle,
   Sprite,
   Text,
   TextStyle,
@@ -50,7 +51,6 @@ import {
   type LoadedThemeAssets,
 } from '@/features/office-canvas/pixel-asset-loader';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
-import { soundFxController } from '@/features/sound-fx';
 
 export interface SelectedAgentInfo {
   readonly agent: Agent;
@@ -64,6 +64,8 @@ export interface OfficeSceneOptions {
   readonly themeId?: OfficeThemeId;
   readonly floorplan?: OfficeFloorplan;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  readonly onDoorSound?: (action: 'open' | 'close') => void;
+  readonly onHandoffReceiveSound?: () => void;
 }
 
 interface DeskVisual {
@@ -97,6 +99,8 @@ export class OfficeScene {
   private readonly eventBus: ClientEventBus;
   private readonly floorplan: OfficeFloorplan;
   private readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  private readonly onDoorSound?: (action: 'open' | 'close') => void;
+  private readonly onHandoffReceiveSound?: () => void;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
@@ -127,6 +131,9 @@ export class OfficeScene {
   private themeSwapRequestId = 0;
   private isInitialized = false;
   private isDestroyed = false;
+  private hasFittedCameraOnce = false;
+  private selectedAgentId: string | null = null;
+  private hoveredAgentId: string | null = null;
 
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
@@ -134,6 +141,8 @@ export class OfficeScene {
     this.floorplan = options.floorplan ?? ZONED_OFFICE_FLOORPLAN;
     this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
+    this.onDoorSound = options.onDoorSound;
+    this.onHandoffReceiveSound = options.onHandoffReceiveSound;
   }
 
   public async init(): Promise<void> {
@@ -180,13 +189,18 @@ export class OfficeScene {
       this.overlayLabelLayer,
     );
     app.stage.addChild(this.worldContainer);
+    app.stage.eventMode = 'static';
+    app.stage.hitArea = app.screen;
+    app.stage.on('pointertap', () => {
+      if (this.camera?.wasDragging()) {
+        return;
+      }
+      this.selectAgent(null);
+    });
 
     this.camera = new CameraController({
       hostElement: this.host,
       worldContainer: this.worldContainer,
-      onBackgroundClick: () => {
-        this.onAgentSelect?.(null);
-      },
     });
 
     this.unsubscribeBus = this.eventBus.onAny((event, payload) => {
@@ -203,6 +217,7 @@ export class OfficeScene {
         return;
       }
       this.app.resize();
+      this.app.stage.hitArea = this.app.screen;
       this.app.render();
     });
     this.resizeObserver.observe(this.host);
@@ -215,6 +230,63 @@ export class OfficeScene {
     this.pendingEntities = entities;
     if (this.isInitialized && !this.isDestroyed) {
       void this.loadAssetsAndRebuild();
+    }
+  }
+
+  public selectAgent(agentId: string | null): void {
+    if (this.selectedAgentId !== null && this.selectedAgentId !== agentId) {
+      this.spritesById.get(this.selectedAgentId)?.setSelected(false);
+    }
+
+    if (agentId === null) {
+      this.selectedAgentId = null;
+      this.onAgentSelect?.(null);
+      return;
+    }
+
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined) {
+      this.selectedAgentId = null;
+      this.onAgentSelect?.(null);
+      return;
+    }
+
+    this.selectedAgentId = agentId;
+    sprite.setSelected(true);
+    this.onAgentSelect?.({
+      agent: sprite.agent,
+      state: sprite.getState(),
+      lastMessage: sprite.getLastMessage(),
+    });
+  }
+
+  public focusAgent(agentId: string, options?: { readonly inspectorOpen?: boolean }): void {
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined || this.camera === null) {
+      return;
+    }
+
+    const target = sprite.getWorldFocusPoint();
+    const viewportWidth = this.host.clientWidth;
+    const offsetX = options?.inspectorOpen && viewportWidth >= 680 ? 110 : 0;
+
+    this.camera.focusOnPoint(target.x, target.y, {
+      targetScale: Math.max(this.camera.getScale(), 1.15),
+      offsetX,
+      offsetY: -12,
+    });
+  }
+
+  private setHoveredAgent(agentId: string | null): void {
+    if (this.hoveredAgentId === agentId) {
+      return;
+    }
+    if (this.hoveredAgentId !== null) {
+      this.spritesById.get(this.hoveredAgentId)?.setHovered(false);
+    }
+    this.hoveredAgentId = agentId;
+    if (agentId !== null) {
+      this.spritesById.get(agentId)?.setHovered(true);
     }
   }
 
@@ -428,7 +500,7 @@ export class OfficeScene {
         triggerRadius: doorSpec.triggerRadius,
         textures: doorTextures,
         onDoorStateChange: (action) => {
-          void soundFxController.play(action === 'open' ? 'door:open' : 'door:close');
+          this.onDoorSound?.(action);
         },
       });
       this.entityLayer.addChild(door.container);
@@ -473,8 +545,18 @@ export class OfficeScene {
         characterTextures: assets?.charactersByAgentId.get(entity.agent.id) ?? null,
         fxTextures: assets?.fx ?? null,
         characterAnchor: charAnchor,
-        onSelect: (agent, state, lastMessage) => {
-          this.onAgentSelect?.({ agent, state, lastMessage });
+        onSelect: (agent) => {
+          if (this.camera?.wasDragging()) {
+            return;
+          }
+          this.selectAgent(agent.id);
+        },
+        onHoverChange: (agentId, hovered) => {
+          if (hovered) {
+            this.setHoveredAgent(agentId);
+          } else if (this.hoveredAgentId === agentId) {
+            this.setHoveredAgent(null);
+          }
         },
       });
       this.entityLayer.addChild(sprite.container);
@@ -483,11 +565,30 @@ export class OfficeScene {
       this.spritesByRoleKey.set(entity.agent.role_key, sprite);
     }
 
-    this.camera.fitToViewport(
-      this.host.clientWidth || 800,
-      this.host.clientHeight || 560,
-      this.worldBounds,
-    );
+    if (!this.hasFittedCameraOnce) {
+      this.hasFittedCameraOnce = true;
+      this.camera.fitToViewport(
+        this.host.clientWidth || 800,
+        this.host.clientHeight || 560,
+        this.worldBounds,
+      );
+    }
+
+    // Preserve active selection highlight & refresh inspector metadata after entity updates
+    if (this.selectedAgentId !== null) {
+      const refreshedSprite = this.spritesById.get(this.selectedAgentId);
+      if (refreshedSprite !== undefined) {
+        refreshedSprite.setSelected(true);
+        this.onAgentSelect?.({
+          agent: refreshedSprite.agent,
+          state: refreshedSprite.getState(),
+          lastMessage: refreshedSprite.getLastMessage(),
+        });
+      } else {
+        this.selectedAgentId = null;
+        this.onAgentSelect?.(null);
+      }
+    }
   }
 
   private drawFloorGrid(bounds: GridBounds): void {
@@ -763,6 +864,24 @@ export class OfficeScene {
     const iso = gridToIso(pos.x, pos.y);
     container.position.set(iso.x - 8, iso.y - 4);
     container.zIndex = computeIsoDepth(pos.x, pos.y, 6);
+    container.eventMode = 'static';
+    container.cursor = 'pointer';
+    container.hitArea = new Rectangle(-36, -34, 72, 54);
+    container.on('pointerover', () => {
+      this.setHoveredAgent(agentId);
+    });
+    container.on('pointerout', () => {
+      if (this.hoveredAgentId === agentId) {
+        this.setHoveredAgent(null);
+      }
+    });
+    container.on('pointertap', (event) => {
+      event.stopPropagation();
+      if (this.camera?.wasDragging()) {
+        return;
+      }
+      this.selectAgent(agentId);
+    });
 
     const furniture = this.loadedAssets?.theme.furniture;
     const deskIdleTex = isCeoExecutiveDesk
@@ -927,7 +1046,7 @@ export class OfficeScene {
             : targetSprite.homePosition;
 
         sprite.startWalkHandoff(corridorPath, payload.message, () => {
-          void soundFxController.play('handoff:receive');
+          this.onHandoffReceiveSound?.();
           const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
           this.ripples.push({
             x: targetIso.x,
@@ -948,6 +1067,7 @@ export class OfficeScene {
 
   private readonly handleTick = (ticker: Ticker): void => {
     const deltaSec = Math.min(ticker.deltaMS / 1_000, 0.05);
+    this.camera?.tick(deltaSec);
     const walkingPositions: DeskPosition[] = [];
 
     for (const sprite of this.spritesById.values()) {

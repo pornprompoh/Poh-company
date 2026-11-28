@@ -1,3 +1,7 @@
+export {
+  AgentInspectorPanel,
+  type AgentInspectorPanelProps,
+} from '@/features/office-canvas/agent-inspector-panel';
 export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
 export { OfficeCanvas, type OfficeCanvasProps } from '@/features/office-canvas/office-canvas';
 export {
