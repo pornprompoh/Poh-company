@@ -86,17 +86,24 @@ describe('Phase 2 Step 2.1 — Worker Security & Process Tools', () => {
       );
     });
 
-    it('resolves flat layout by default, supports nested layout, and blocks illegal/reserved folder names', () => {
-      const flatPath = resolveProjectWorkspace(tempWorkspaceRoot, 'software-house', 'todo-app');
-      assert.equal(flatPath, path.resolve(tempWorkspaceRoot, 'todo-app'));
-
-      const nestedPath = resolveProjectWorkspace(
+    it('resolves nested layout by default, supports flat layout, and blocks illegal/reserved folder names', () => {
+      const defaultNestedPath = resolveProjectWorkspace(
         tempWorkspaceRoot,
         'software-house',
         'todo-app',
-        'nested',
       );
-      assert.equal(nestedPath, path.resolve(tempWorkspaceRoot, 'software-house', 'todo-app'));
+      assert.equal(
+        defaultNestedPath,
+        path.resolve(tempWorkspaceRoot, 'software-house', 'todo-app'),
+      );
+
+      const explicitFlatPath = resolveProjectWorkspace(
+        tempWorkspaceRoot,
+        'software-house',
+        'todo-app',
+        'flat',
+      );
+      assert.equal(explicitFlatPath, path.resolve(tempWorkspaceRoot, 'todo-app'));
 
       assert.equal(sanitizeFolderSegment('landing-page-v1'), 'landing-page-v1');
 

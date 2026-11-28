@@ -25,7 +25,6 @@ export function ProjectPromptBar({
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [repoMode, setRepoMode] = useState<ProjectGithubRepoMode>('auto_create');
-  const [targetRepo, setTargetRepo] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const isRevision = mode === 'revision' && selectedProject !== null;
@@ -57,13 +56,9 @@ export function ProjectPromptBar({
           title: cleanTitle,
           prompt: cleanPrompt,
           githubRepoMode: repoMode,
-          ...(repoMode === 'single_repo' && targetRepo.trim().length > 0
-            ? { githubTargetRepo: targetRepo.trim() }
-            : {}),
         });
         setTitle('');
         setPrompt('');
-        setTargetRepo('');
       }
     } finally {
       setSubmitting(false);
@@ -113,23 +108,10 @@ export function ProjectPromptBar({
               </button>
             </div>
 
-            {repoMode === 'auto_create' && (
-              <span className="font-mono text-[10px] text-zinc-500">
-                Auto-creates private repo
-              </span>
-            )}
+            <span className="font-mono text-[10px] text-zinc-500">
+              {repoMode === 'auto_create' ? 'Auto-creates private repo' : 'Uses repo from .env'}
+            </span>
           </div>
-
-          {repoMode === 'single_repo' && (
-            <input
-              type="text"
-              value={targetRepo}
-              onChange={(e) => setTargetRepo(e.target.value)}
-              placeholder="Target repo (blank = default from .env, or owner/repo)"
-              disabled={disabled || submitting}
-              className="h-7 w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
-            />
-          )}
 
           <input
             type="text"

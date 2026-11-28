@@ -710,7 +710,7 @@ describe('Phase 3 Step 3.4 — Git Manager, GitHub PR & Full 9-Agent Benchmark',
     assert.ok(uploadedScreenshots.length <= SCREENSHOT_POLICY.maxCapPerProject);
 
     // Real isolated Git commits recorded across steps on feature branch
-    const projectRoot = path.join(tempWorkspaceRoot, 'benchmark-todo');
+    const projectRoot = path.join(tempWorkspaceRoot, 'software-house', 'benchmark-todo');
     const commitLog = await gitManagerTool.getCommitLog(projectRoot);
     assert.ok(commitLog.length >= 5, `Expected >= 5 step auto-commits, got ${commitLog.length}`);
 

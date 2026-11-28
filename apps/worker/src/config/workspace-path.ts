@@ -3,7 +3,7 @@ import path from 'node:path';
 
 export type WorkspaceLayout = 'flat' | 'nested';
 
-export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = 'flat';
+export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = 'nested';
 
 const SAFE_SLUG_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const WINDOWS_ILLEGAL_CHARS_PATTERN = /[<>:"/\\|?*\x00-\x1f]/;
