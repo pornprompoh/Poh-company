@@ -50,6 +50,7 @@ import {
   type LoadedThemeAssets,
 } from '@/features/office-canvas/pixel-asset-loader';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
+import { soundFxController } from '@/features/sound-fx';
 
 export interface SelectedAgentInfo {
   readonly agent: Agent;
@@ -198,7 +199,11 @@ export class OfficeScene {
       if (this.isDestroyed || this.app === null) {
         return;
       }
+      if (this.host.clientWidth <= 0 || this.host.clientHeight <= 0) {
+        return;
+      }
       this.app.resize();
+      this.app.render();
     });
     this.resizeObserver.observe(this.host);
 
@@ -422,6 +427,9 @@ export class OfficeScene {
         gy: doorSpec.gy,
         triggerRadius: doorSpec.triggerRadius,
         textures: doorTextures,
+        onDoorStateChange: (action) => {
+          void soundFxController.play(action === 'open' ? 'door:open' : 'door:close');
+        },
       });
       this.entityLayer.addChild(door.container);
       this.doors.push(door);
@@ -919,6 +927,7 @@ export class OfficeScene {
             : targetSprite.homePosition;
 
         sprite.startWalkHandoff(corridorPath, payload.message, () => {
+          void soundFxController.play('handoff:receive');
           const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
           this.ripples.push({
             x: targetIso.x,

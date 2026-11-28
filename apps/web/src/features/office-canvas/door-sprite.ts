@@ -17,6 +17,7 @@ export interface DoorSpriteOptions {
   readonly gy: number;
   readonly triggerRadius?: number;
   readonly textures?: DoorTextureSet | null;
+  readonly onDoorStateChange?: (action: 'open' | 'close') => void;
 }
 
 const DOOR_BASE_MIDPOINT_ANCHOR_Y = 81 / 96;
@@ -34,6 +35,7 @@ export class DoorSprite {
 
   private readonly axis: 'left' | 'right';
   private readonly triggerRadius: number;
+  private readonly onDoorStateChange?: (action: 'open' | 'close') => void;
 
   private sprite: Sprite | null = null;
   private fallbackGraphics: Graphics;
@@ -47,6 +49,7 @@ export class DoorSprite {
     this.id = options.id;
     this.axis = options.axis;
     this.triggerRadius = options.triggerRadius ?? 1.65;
+    this.onDoorStateChange = options.onDoorStateChange;
     this.position =
       options.axis === 'left'
         ? { x: options.gx, y: options.gy + 0.5 }
@@ -100,8 +103,15 @@ export class DoorSprite {
       this.openProgress >= 0.75 ? 'open' : this.openProgress >= 0.25 ? 'half' : 'closed';
 
     if (nextState !== this.state) {
+      const prevState = this.state;
       this.state = nextState;
       this.applyCurrentFrame();
+
+      if (prevState === 'closed' && (nextState === 'half' || nextState === 'open')) {
+        this.onDoorStateChange?.('open');
+      } else if (prevState === 'open' && (nextState === 'half' || nextState === 'closed')) {
+        this.onDoorStateChange?.('close');
+      }
     }
   }
 

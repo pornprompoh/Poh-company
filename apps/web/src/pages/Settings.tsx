@@ -1,4 +1,4 @@
-import { Database, ShieldCheck, User, Volume2, VolumeX } from 'lucide-react';
+import { Database, Play, ShieldCheck, User, Volume2, VolumeX } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { Badge } from '@/components/ui/badge';
@@ -8,11 +8,29 @@ import { supabaseEnvStatus } from '@/core/supabase-client';
 import { AgentPoolPanel } from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
 import {
-  defaultSoundFxEngine,
-  getSoundFxEnabled,
-  setSoundFxEnabled,
+  DEFAULT_OFFICE_THEME_ID,
+  OFFICE_THEMES,
+  getStoredCompanyThemeId,
+  type OfficeThemeId,
+} from '@/features/office-canvas';
+import {
+  SOUND_CUE_CATALOG,
+  soundFxController,
+  updateSoundPreferences,
+  useSoundPreferences,
+  type SoundCueCategory,
+  type SoundCueKey,
 } from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
+import { cn } from '@/lib/utils';
+
+const SOUNDBOARD_CATEGORIES: readonly SoundCueCategory[] = [
+  'Intro',
+  'Agents',
+  'Tasks',
+  'Environment',
+  'UI',
+];
 
 function extractSupabaseHost(url: string): string {
   try {
@@ -25,7 +43,11 @@ function extractSupabaseHost(url: string): string {
 export function Settings() {
   const { user } = useAuth();
   const { workers } = useWorkersRealtime();
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getSoundFxEnabled());
+  const soundPrefs = useSoundPreferences();
+  const [previewThemeId, setPreviewThemeId] = useState<OfficeThemeId>(
+    () => getStoredCompanyThemeId('software-house') ?? DEFAULT_OFFICE_THEME_ID,
+  );
+  const [lastPlayedCue, setLastPlayedCue] = useState<SoundCueKey | null>(null);
 
   const localOllamaModels = useMemo<string[]>(() => {
     const models = new Set<string>();
@@ -39,10 +61,27 @@ export function Settings() {
     return Array.from(models);
   }, [workers]);
 
-  const handleToggleSound = (): void => {
-    const next = !soundEnabled;
-    setSoundFxEnabled(next);
-    setSoundEnabled(next);
+  const handleToggleMasterSound = (): void => {
+    const next = updateSoundPreferences({ enabled: !soundPrefs.enabled });
+    if (next.enabled) {
+      void soundFxController.play('ui:toggle', { bypassCooldown: true });
+    }
+  };
+
+  const handleToggleIntroSound = (): void => {
+    updateSoundPreferences({ introEnabled: !soundPrefs.introEnabled });
+    if (soundPrefs.enabled) {
+      void soundFxController.play('ui:click', { bypassCooldown: true });
+    }
+  };
+
+  const handlePreviewCue = (cue: SoundCueKey): void => {
+    setLastPlayedCue(cue);
+    void soundFxController.play(cue, {
+      themeOverride: previewThemeId,
+      bypassCooldown: true,
+      forceWhenMuted: true,
+    });
   };
 
   return (
@@ -99,39 +138,138 @@ export function Settings() {
           <Card className="bg-zinc-900/60">
             <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
               <div className="flex items-center gap-2">
-                {soundEnabled ? (
+                {soundPrefs.enabled ? (
                   <Volume2 className="h-4 w-4 text-emerald-400" />
                 ) : (
                   <VolumeX className="h-4 w-4 text-zinc-500" />
                 )}
                 <CardTitle>Sound FX</CardTitle>
               </div>
-              <div className="flex items-center gap-1.5">
-                {soundEnabled && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2.5 text-xs text-zinc-300 hover:text-zinc-50"
-                    onClick={() => defaultSoundFxEngine.playTestTone()}
-                  >
-                    Test Sound
-                  </Button>
-                )}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-3 text-xs"
-                  onClick={handleToggleSound}
-                >
-                  {soundEnabled ? 'Enabled' : 'Muted'}
-                </Button>
-              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                onClick={handleToggleMasterSound}
+              >
+                {soundPrefs.enabled ? 'Enabled' : 'Muted'}
+              </Button>
             </CardHeader>
-            <CardContent className="font-mono text-[11px] text-zinc-500">
-              {soundEnabled ? 'Retro Web Audio Synth active' : 'Muted by default · Event Bus ready'}
+            <CardContent className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-400">Startup Intro</span>
+                <button
+                  type="button"
+                  onClick={handleToggleIntroSound}
+                  className={cn(
+                    'rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors cursor-pointer',
+                    soundPrefs.introEnabled
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-500',
+                  )}
+                >
+                  {soundPrefs.introEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span className="shrink-0 text-zinc-400">Volume</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(soundPrefs.volume * 100)}
+                  onChange={(event) =>
+                    updateSoundPreferences({ volume: Number(event.target.value) / 100 })
+                  }
+                  aria-label="Master sound volume"
+                  className="h-1.5 w-full accent-emerald-400 cursor-pointer"
+                />
+                <span className="w-8 shrink-0 text-right font-mono text-[11px] text-zinc-300">
+                  {Math.round(soundPrefs.volume * 100)}%
+                </span>
+              </div>
             </CardContent>
           </Card>
         </div>
+
+        {/* Multi-Theme Audio Soundboard */}
+        <Card className="bg-zinc-900/60">
+          <CardHeader className="flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle>Multi-Theme Audio Soundboard</CardTitle>
+              <p className="mt-1 font-mono text-[11px] text-zinc-500">
+                Preview procedural 16-bit WAV audio cues across all 3 office base themes
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/80 p-1">
+              {OFFICE_THEMES.map((theme) => {
+                const isActive = theme.id === previewThemeId;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => {
+                      setPreviewThemeId(theme.id);
+                      void soundFxController.play('theme:switch', {
+                        themeOverride: theme.id,
+                        bypassCooldown: true,
+                        forceWhenMuted: true,
+                      });
+                    }}
+                    className={cn(
+                      'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                      isActive
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200',
+                    )}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-[2px]"
+                      style={{ backgroundColor: theme.previewSwatches[2] }}
+                    />
+                    <span>{theme.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </CardHeader>
+
+          <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {SOUNDBOARD_CATEGORIES.map((category) => {
+              const items = SOUND_CUE_CATALOG.filter((cue) => cue.category === category);
+              return (
+                <div
+                  key={category}
+                  className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5"
+                >
+                  <p className="mb-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                    {category}
+                  </p>
+                  <div className="flex flex-col gap-1">
+                    {items.map((cue) => (
+                      <button
+                        key={cue.key}
+                        type="button"
+                        onClick={() => handlePreviewCue(cue.key)}
+                        className={cn(
+                          'flex items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors cursor-pointer',
+                          lastPlayedCue === cue.key
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                            : 'border-zinc-800/80 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-50',
+                        )}
+                      >
+                        <span className="truncate">{cue.label}</span>
+                        <Play className="h-2.5 w-2.5 shrink-0 text-zinc-500" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
 
         <AgentPoolPanel localOllamaModels={localOllamaModels} />
       </main>

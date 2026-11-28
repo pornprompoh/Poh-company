@@ -14,6 +14,7 @@ import {
 } from '@/features/office-canvas/office-theme-registry';
 import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
+import { soundFxController } from '@/features/sound-fx';
 import { cn } from '@/lib/utils';
 
 export interface OfficeCanvasProps {
@@ -91,12 +92,15 @@ export function OfficeCanvas({
   useEffect(() => {
     const nextThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
     setActiveThemeId(nextThemeId);
+    soundFxController.setActiveTheme(nextThemeId);
     void sceneRef.current?.setTheme(nextThemeId);
   }, [companyKey, defaultCompanyThemeId]);
 
   const handleSelectTheme = (nextThemeId: OfficeThemeId): void => {
     setActiveThemeId(nextThemeId);
     setStoredCompanyThemeId(companyKey, nextThemeId);
+    soundFxController.setActiveTheme(nextThemeId);
+    void soundFxController.play('theme:switch', { themeOverride: nextThemeId });
 
     const scene = sceneRef.current;
     if (scene === null) {

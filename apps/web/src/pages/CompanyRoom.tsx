@@ -25,7 +25,7 @@ import {
 import { NodeEditorOverlay } from '@/features/node-editor';
 import { OfficeCanvas } from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
-import { attachSoundFxListener } from '@/features/sound-fx';
+import { attachSoundFxListener, soundFxController } from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -274,6 +274,10 @@ export function CompanyRoom() {
     setOfficeSyncVersion((version) => version + 1);
   }, []);
 
+  const handlePanelCollapsedChange = useCallback((): void => {
+    void soundFxController.play('ui:click');
+  }, []);
+
   const officeStageSlot = (
     <OfficeCanvas
       key={officeSyncVersion}
@@ -380,6 +384,8 @@ export function CompanyRoom() {
         overlayOpen={workflowOverlayOpen}
         stageLabel="Office"
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
+        storageKey="poh-company:room-split-pane"
+        onPanelCollapsedChange={handlePanelCollapsedChange}
       />
     </div>
   );
