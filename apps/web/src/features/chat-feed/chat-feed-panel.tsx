@@ -4,11 +4,12 @@ import {
   type Project,
   type ProjectStatus,
 } from '@poh-company/shared';
-import { FolderGit2, FolderPlus, Pause, Play, Plus } from 'lucide-react';
+import { FolderGit2, FolderPlus, Pause, Play, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ChatMessageItem } from '@/features/chat-feed/chat-message-item';
+import { DeleteProjectDialog } from '@/features/chat-feed/delete-project-dialog';
 import { ProjectPromptBar, type PromptBarMode } from '@/features/chat-feed/project-prompt-bar';
 import { QueueStatusPill } from '@/features/chat-feed/queue-status-pill';
 import type { CreateProjectInput } from '@/features/chat-feed/use-company-projects';
@@ -18,6 +19,7 @@ const NEW_PROJECT_OPTION_VALUE = '__new_project__';
 
 export interface ChatFeedPanelProps {
   readonly companyReady: boolean;
+  readonly companySlug: string;
   readonly hasOnlineWorker: boolean;
   readonly projects: readonly Project[];
   readonly queuePositionMap: ReadonlyMap<string, number>;
@@ -30,6 +32,7 @@ export interface ChatFeedPanelProps {
   readonly onSubmitRevision: (projectId: string, revisionPrompt: string) => Promise<void>;
   readonly onPauseProject: (project: Project) => Promise<void>;
   readonly onResumeProject: (project: Project) => Promise<void>;
+  readonly onDeleteProject: (project: Project) => Promise<void>;
 }
 
 function getStatusBadgeVariant(status: ProjectStatus): 'online' | 'stale' | 'secondary' {
@@ -44,6 +47,7 @@ function getStatusBadgeVariant(status: ProjectStatus): 'online' | 'stale' | 'sec
 
 export function ChatFeedPanel({
   companyReady,
+  companySlug,
   hasOnlineWorker,
   projects,
   queuePositionMap,
@@ -56,12 +60,14 @@ export function ChatFeedPanel({
   onSubmitRevision,
   onPauseProject,
   onResumeProject,
+  onDeleteProject,
 }: ChatFeedPanelProps) {
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
 
   const [promptMode, setPromptMode] = useState<PromptBarMode>(
     selectedProject === null ? 'new' : 'revision',
   );
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   const isDraftingNew = promptMode === 'new' || selectedProject === null;
   const activeProject = isDraftingNew ? null : selectedProject;
@@ -157,6 +163,24 @@ export function ChatFeedPanel({
             <Plus className="h-3 w-3" />
             <span>New</span>
           </Button>
+
+          {activeProject !== null && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 shrink-0 text-zinc-500 hover:bg-red-500/10 hover:text-red-400"
+              disabled={activeProject.status === 'running'}
+              onClick={() => setDeleteDialogOpen(true)}
+              aria-label="ลบโปรเจกต์ถาวร"
+              title={
+                activeProject.status === 'running'
+                  ? 'กด Pause ก่อนลบโปรเจกต์ที่กำลังทำงานอยู่'
+                  : 'ลบโปรเจกต์ถาวร'
+              }
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
         </div>
 
         {activeProject !== null && (
@@ -276,6 +300,15 @@ export function ChatFeedPanel({
           setPromptMode('revision');
         }}
         onSubmitRevision={onSubmitRevision}
+      />
+
+      {/* Safe Typed Confirmation Modal for Permanent Deletion */}
+      <DeleteProjectDialog
+        open={deleteDialogOpen}
+        project={activeProject}
+        companySlug={companySlug}
+        onClose={() => setDeleteDialogOpen(false)}
+        onConfirmDelete={onDeleteProject}
       />
     </div>
   );

@@ -124,6 +124,7 @@ export function CompanyRoom() {
     submitRevision,
     pauseProject,
     resumeProject,
+    deleteProject,
   } = useCompanyProjects(company?.id, user?.email);
 
   // Attach future-proof Sound FX subscriber to Client Event Bus
@@ -261,6 +262,13 @@ export function CompanyRoom() {
     [resumeProject],
   );
 
+  const handleDeleteProject = useCallback(
+    async (project: Project): Promise<void> => {
+      await deleteProject(project, company?.slug ?? slug);
+    },
+    [company?.slug, deleteProject, slug],
+  );
+
   const handleGraphSaved = useCallback((savedGraph: WorkflowGraph): void => {
     setCompany((prev) => (prev !== null ? { ...prev, workflow_graph: savedGraph } : null));
     setOfficeSyncVersion((version) => version + 1);
@@ -323,6 +331,7 @@ export function CompanyRoom() {
         {sideTab === 'feed' ? (
           <ChatFeedPanel
             companyReady={company !== null}
+            companySlug={company?.slug ?? slug}
             hasOnlineWorker={availability.hasOnlineWorker}
             projects={projects}
             queuePositionMap={queuePositionMap}
@@ -335,6 +344,7 @@ export function CompanyRoom() {
             onSubmitRevision={handleSubmitRevision}
             onPauseProject={handlePauseProject}
             onResumeProject={handleResumeProject}
+            onDeleteProject={handleDeleteProject}
           />
         ) : (
           <PreviewPanel project={selectedProject} />

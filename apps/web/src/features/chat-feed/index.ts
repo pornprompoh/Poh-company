@@ -7,6 +7,18 @@ export {
   type ChatMessageItemProps,
 } from '@/features/chat-feed/chat-message-item';
 export {
+  DeleteProjectDialog,
+  type DeleteProjectDialogProps,
+} from '@/features/chat-feed/delete-project-dialog';
+export {
+  deleteProjectPermanently,
+  getProjectDeletionImpact,
+  isConfirmationNameMatched,
+  PROJECT_SCREENSHOTS_BUCKET,
+  type DeleteProjectResult,
+  type ProjectDeletionImpact,
+} from '@/features/chat-feed/delete-project.service';
+export {
   ProjectPromptBar,
   type ProjectPromptBarProps,
   type PromptBarMode,

@@ -7,6 +7,7 @@ import type {
 } from '@poh-company/shared';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
+import { deleteProjectPermanently } from '@/features/chat-feed/delete-project.service';
 
 const WORKER_CONTROL_CHANNEL = 'worker-control';
 const WORKER_CONTROL_EVENT = 'control';
@@ -35,6 +36,7 @@ export interface UseCompanyProjectsResult {
   readonly submitRevision: (input: SubmitRevisionInput) => Promise<boolean>;
   readonly pauseProject: (project: Project) => Promise<boolean>;
   readonly resumeProject: (project: Project) => Promise<boolean>;
+  readonly deleteProject: (project: Project, companySlug: string) => Promise<void>;
 }
 
 interface StoredProjectEntry {
@@ -459,6 +461,15 @@ export function useCompanyProjects(
     [sendWorkerControlBroadcast],
   );
 
+  const deleteProject = useCallback(
+    async (project: Project, companySlug: string): Promise<void> => {
+      setError(null);
+      await deleteProjectPermanently(project, companySlug);
+      setEntries((prev) => prev.filter((item) => item.project.id !== project.id));
+    },
+    [],
+  );
+
   const projects = useMemo<readonly Project[]>(
     () => entries.map((entry) => entry.project),
     [entries],
@@ -486,5 +497,6 @@ export function useCompanyProjects(
     submitRevision,
     pauseProject,
     resumeProject,
+    deleteProject,
   };
 }
