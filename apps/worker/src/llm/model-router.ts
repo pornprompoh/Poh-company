@@ -345,7 +345,23 @@ export class ModelRouter {
         }
 
         if (!allowEmergency || fallbackTarget.provider === 'ollama') {
-          throw providerError;
+          throw new LlmProviderError({
+            provider: providerError.provider,
+            ...(providerError.statusCode !== undefined
+              ? { statusCode: providerError.statusCode }
+              : {}),
+            isRateLimit: providerError.isRateLimit,
+            ...(providerError.retryAfterMs !== undefined
+              ? { retryAfterMs: providerError.retryAfterMs }
+              : {}),
+            isAuthError: providerError.isAuthError,
+            isTimeout: providerError.isTimeout,
+            isNetworkError: providerError.isNetworkError,
+            message:
+              `Primary "${request.primaryModel}" unavailable (${primaryFailureReason}); ` +
+              `fallback "${fallbackAlias}" failed: ${providerError.message} ` +
+              `(Set GEMINI_API_KEY / GROQ_API_KEY in apps/worker/.env or start local Ollama.)`,
+          });
         }
 
         return this.executeOllamaEmergencyFallback(
@@ -384,18 +400,31 @@ export class ModelRouter {
       modelId: this.models.ollamaQwen,
     };
 
-    const result = await this.invokeLlmTarget(emergencyTarget, messages, request);
-    return {
-      mode: 'llm',
-      content: result.content,
-      provider: 'ollama',
-      requestedModel: request.primaryModel,
-      actualModel: result.actualModel,
-      usedFallback: true,
-      fallbackReason: combinedReason,
-      ...(result.usage !== undefined ? { usage: result.usage } : {}),
-      durationMs: Date.now() - startTime,
-    };
+    try {
+      const result = await this.invokeLlmTarget(emergencyTarget, messages, request);
+      return {
+        mode: 'llm',
+        content: result.content,
+        provider: 'ollama',
+        requestedModel: request.primaryModel,
+        actualModel: result.actualModel,
+        usedFallback: true,
+        fallbackReason: combinedReason,
+        ...(result.usage !== undefined ? { usage: result.usage } : {}),
+        durationMs: Date.now() - startTime,
+      };
+    } catch (error: unknown) {
+      const ollamaError = this.normalizeProviderError('ollama', error);
+      throw new LlmProviderError({
+        provider: 'ollama',
+        isNetworkError: ollamaError.isNetworkError,
+        isTimeout: ollamaError.isTimeout,
+        message:
+          `Primary "${request.primaryModel}" unavailable (${combinedReason}); ` +
+          `emergency Ollama fallback failed: ${ollamaError.message} ` +
+          `(Set GEMINI_API_KEY / GROQ_API_KEY in apps/worker/.env or start local Ollama.)`,
+      });
+    }
   }
 
   private getPreflightSkipReason(provider: LlmProvider): string | undefined {
