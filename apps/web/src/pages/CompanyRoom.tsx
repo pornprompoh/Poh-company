@@ -17,7 +17,11 @@ import { clientEventBus } from '@/core/event-bus';
 import { getSupabaseClient } from '@/core/supabase-client';
 import { useAgentPool } from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
-import { ChatFeedPanel, useCompanyProjects } from '@/features/chat-feed';
+import {
+  ChatFeedPanel,
+  useCompanyProjects,
+  type CreateProjectInput,
+} from '@/features/chat-feed';
 import { NodeEditorOverlay } from '@/features/node-editor';
 import { OfficeCanvas } from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
@@ -227,8 +231,8 @@ export function CompanyRoom() {
   );
 
   const handleCreateProject = useCallback(
-    async (title: string, prompt: string): Promise<void> => {
-      const createdId = await createProject({ title, prompt });
+    async (input: CreateProjectInput): Promise<void> => {
+      const createdId = await createProject(input);
       if (createdId !== null) {
         setSelectedProjectId(createdId);
       }

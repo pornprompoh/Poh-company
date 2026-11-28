@@ -1,5 +1,6 @@
 import type {
   Project,
+  ProjectGithubRepoMode,
   ProjectStatus,
   WorkerControlCommand,
   WorkerControlEvent,
@@ -10,11 +11,13 @@ import { getSupabaseClient } from '@/core/supabase-client';
 const WORKER_CONTROL_CHANNEL = 'worker-control';
 const WORKER_CONTROL_EVENT = 'control';
 const PROJECT_SELECT_COLUMNS =
-  'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port, created_at';
+  'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port, github_repo_mode, github_target_repo, created_at';
 
 export interface CreateProjectInput {
   readonly title: string;
   readonly prompt: string;
+  readonly githubRepoMode?: ProjectGithubRepoMode;
+  readonly githubTargetRepo?: string;
 }
 
 export interface SubmitRevisionInput {
@@ -71,6 +74,8 @@ function parseProjectEntry(row: unknown): StoredProjectEntry | null {
     branch_name,
     pr_url,
     local_port,
+    github_repo_mode,
+    github_target_repo,
     created_at,
   } = row;
 
@@ -86,6 +91,10 @@ function parseProjectEntry(row: unknown): StoredProjectEntry | null {
   }
 
   const parsedCreatedAt = typeof created_at === 'string' ? Date.parse(created_at) : Number.NaN;
+  const parsedRepoMode: ProjectGithubRepoMode | null =
+    github_repo_mode === 'auto_create' || github_repo_mode === 'single_repo'
+      ? github_repo_mode
+      : null;
 
   return {
     project: {
@@ -101,6 +110,11 @@ function parseProjectEntry(row: unknown): StoredProjectEntry | null {
       branch_name: typeof branch_name === 'string' ? branch_name : null,
       pr_url: typeof pr_url === 'string' ? pr_url : null,
       local_port: typeof local_port === 'number' ? local_port : null,
+      github_repo_mode: parsedRepoMode,
+      github_target_repo:
+        typeof github_target_repo === 'string' && github_target_repo.trim().length > 0
+          ? github_target_repo.trim()
+          : null,
     },
     createdAtMs: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : Date.now(),
   };
@@ -314,6 +328,7 @@ export function useCompanyProjects(
       setError(null);
       const existingSlugs = new Set<string>(entries.map((item) => item.project.slug));
       const cleanSlug = buildCleanProjectSlug(cleanTitle, existingSlugs);
+      const cleanTargetRepo = input.githubTargetRepo?.trim() ?? '';
 
       const supabase = getSupabaseClient();
       const { data, error: insertError } = await supabase
@@ -324,6 +339,11 @@ export function useCompanyProjects(
           title: cleanTitle,
           prompt: cleanPrompt,
           status: 'queued',
+          github_repo_mode: input.githubRepoMode ?? null,
+          github_target_repo:
+            input.githubRepoMode === 'single_repo' && cleanTargetRepo.length > 0
+              ? cleanTargetRepo
+              : null,
         })
         .select(PROJECT_SELECT_COLUMNS)
         .single();

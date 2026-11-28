@@ -192,16 +192,35 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       });
     }
 
-    // 3. Publish via Hybrid Mode (auto_create | single_repo) or fall back to Local-only Dry Run
+    // 3. Publish via Hybrid Mode (per-project override takes priority over .env default)
     const {
       token,
-      repoMode,
+      repoMode: envRepoMode,
       repoPrefix,
       newRepoPrivate,
-      targetOwner,
-      targetRepo,
+      targetOwner: envTargetOwner,
+      targetRepo: envTargetRepo,
       baseBranch,
     } = this.githubConfig;
+
+    const repoMode = context.project.github_repo_mode ?? envRepoMode;
+    const rawProjectTargetRepo = context.project.github_target_repo?.trim();
+    let targetOwner = envTargetOwner;
+    let targetRepo = envTargetRepo;
+
+    if (rawProjectTargetRepo !== undefined && rawProjectTargetRepo.length > 0) {
+      const cleaned = rawProjectTargetRepo
+        .replace(/^https?:\/\/github\.com\//i, '')
+        .replace(/\.git$/i, '')
+        .replace(/^\/+|\/+$/g, '');
+      const parts = cleaned.split('/').filter((segment) => segment.length > 0);
+      if (parts.length >= 2 && parts[0] !== undefined && parts[1] !== undefined) {
+        targetOwner = parts[0];
+        targetRepo = parts[1];
+      } else if (parts[0] !== undefined) {
+        targetRepo = parts[0];
+      }
+    }
 
     const hasGithubAuth = githubPrTool.isConfigured();
 
@@ -296,16 +315,16 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       };
     }
 
-    const canPublishSingleRepo =
+    if (
       hasGithubAuth &&
       repoMode === 'single_repo' &&
       targetRepo !== undefined &&
-      targetRepo.length > 0;
-
-    if (canPublishSingleRepo) {
+      targetRepo.length > 0
+    ) {
+      const resolvedTargetRepo = targetRepo;
       const resolvedOwner = await githubPrTool.resolveOwner(targetOwner);
-      const remoteUrl = `https://github.com/${resolvedOwner}/${targetRepo}.git`;
-      const repoHtmlUrl = `https://github.com/${resolvedOwner}/${targetRepo}`;
+      const remoteUrl = `https://github.com/${resolvedOwner}/${resolvedTargetRepo}.git`;
+      const repoHtmlUrl = `https://github.com/${resolvedOwner}/${resolvedTargetRepo}`;
 
       if (token !== undefined && token.length > 0) {
         await gitManagerTool.pushBranch({
@@ -319,7 +338,7 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
 
       const prResult = await githubPrTool.openOrUpdatePullRequest({
         owner: resolvedOwner,
-        repo: targetRepo,
+        repo: resolvedTargetRepo,
         headBranch: branchName,
         baseBranch,
         title: prTitle,

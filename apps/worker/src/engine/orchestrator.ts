@@ -402,6 +402,8 @@ function parseProjectRow(row: unknown): Project | null {
     branch_name,
     pr_url,
     local_port,
+    github_repo_mode,
+    github_target_repo,
   } = row;
 
   if (
@@ -414,6 +416,11 @@ function parseProjectRow(row: unknown): Project | null {
   ) {
     return null;
   }
+
+  const parsedRepoMode =
+    github_repo_mode === 'auto_create' || github_repo_mode === 'single_repo'
+      ? github_repo_mode
+      : null;
 
   return {
     id,
@@ -428,6 +435,11 @@ function parseProjectRow(row: unknown): Project | null {
     branch_name: typeof branch_name === 'string' ? branch_name : null,
     pr_url: typeof pr_url === 'string' ? pr_url : null,
     local_port: typeof local_port === 'number' ? local_port : null,
+    github_repo_mode: parsedRepoMode,
+    github_target_repo:
+      typeof github_target_repo === 'string' && github_target_repo.trim().length > 0
+        ? github_target_repo.trim()
+        : null,
   };
 }
 
@@ -503,7 +515,7 @@ export function createSupabaseOrchestratorStore(supabase: SupabaseAdminClient): 
       const { data: candidates, error: selectError } = await supabase
         .from('projects')
         .select(
-          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port',
+          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port, github_repo_mode, github_target_repo',
         )
         .eq('status', 'queued')
         .or(`worker_id.is.null,worker_id.eq.${workerId}`)
@@ -528,7 +540,7 @@ export function createSupabaseOrchestratorStore(supabase: SupabaseAdminClient): 
         .eq('id', candidate.id)
         .eq('status', 'queued')
         .select(
-          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port',
+          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port, github_repo_mode, github_target_repo',
         );
 
       if (claimError) {

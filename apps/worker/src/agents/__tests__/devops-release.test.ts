@@ -1160,4 +1160,123 @@ describe('Phase 3 Step 3.4 — Git Manager, GitHub PR & Full 9-Agent Benchmark',
       },
     );
   });
+
+  it('Hybrid Mode 6: per-project github_repo_mode and github_target_repo override .env defaults', async () => {
+    let createCalls = 0;
+    const pushedTargets: Array<{ branch: string; url: string }> = [];
+    const { octokit: baseOctokit, openPrs } = createMockOctokit();
+
+    const octokit: OctokitPullsClientLike = {
+      ...baseOctokit,
+      repos: {
+        async get() {
+          throw new Error('Should not check repo existence when project overrides to single_repo');
+        },
+        async createForAuthenticatedUser() {
+          createCalls += 1;
+          throw new Error('Should not auto-create when project overrides to single_repo');
+        },
+      },
+    };
+
+    const realGitManager = new GitManagerTool({ baseBranch: 'main' });
+    const spyGitManager = Object.create(realGitManager) as GitManagerTool;
+    spyGitManager.pushBranch = async (opts) => {
+      pushedTargets.push({ branch: opts.branchName, url: opts.remoteUrl });
+    };
+
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'override-repo-app',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile('index.html', '<h1>Override Repo App</h1>\n');
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+    });
+
+    // Worker .env default is auto_create, but this specific project chose Existing Repo -> custom-org/existing-repo
+    const devops = new DevOpsReleaseAgent({
+      githubConfig: {
+        token: 'ghp_mock_override_token',
+        repoMode: 'auto_create',
+        repoPrefix: 'poh-ai-',
+        newRepoPrivate: true,
+        targetOwner: 'pornprompoh',
+        baseBranch: 'main',
+        authorName: 'Poh-company AI',
+        authorEmail: 'ai@local',
+      },
+    });
+
+    const result = await devops.execute({
+      project: {
+        id: 'proj-override-1',
+        company_id: BENCHMARK_COMPANY.id,
+        worker_id: 'w-1',
+        slug: 'override-repo-app',
+        title: 'Override Repo App',
+        prompt: 'Push into existing repo override',
+        status: 'running',
+        current_node_id: 'devops_release',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+        github_repo_mode: 'single_repo',
+        github_target_repo: 'custom-org/existing-repo',
+      },
+      company: BENCHMARK_COMPANY,
+      node: BENCHMARK_COMPANY.workflow_graph.nodes[8]!,
+      agent: FULL_9_AGENTS[8]!,
+      roleKey: 'devops_release',
+      stepIndex: 9,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext,
+      modelRouter,
+      processManager: new ProcessManagerTool(),
+      gitManagerTool: spyGitManager,
+      githubPrTool: new GithubPrTool({ octokit }),
+      updateProjectPort: async () => undefined,
+      updateProjectRelease: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'done');
+    assert.equal(createCalls, 0);
+    assert.deepEqual(pushedTargets, [
+      {
+        branch: 'feat/software-house-override-repo-app',
+        url: 'https://github.com/custom-org/existing-repo.git',
+      },
+    ]);
+    assert.equal(openPrs.length, 1);
+    assert.equal(
+      openPrs[0]?.html_url,
+      'https://github.com/custom-org/existing-repo/pull/1',
+    );
+  });
 });

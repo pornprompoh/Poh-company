@@ -1,7 +1,9 @@
-import type { Project } from '@poh-company/shared';
-import { Loader2, Send } from 'lucide-react';
+import type { Project, ProjectGithubRepoMode } from '@poh-company/shared';
+import { FolderGit2, FolderPlus, Loader2, Send } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import type { CreateProjectInput } from '@/features/chat-feed/use-company-projects';
+import { cn } from '@/lib/utils';
 
 export type PromptBarMode = 'new' | 'revision';
 
@@ -9,7 +11,7 @@ export interface ProjectPromptBarProps {
   readonly mode: PromptBarMode;
   readonly selectedProject: Project | null;
   readonly disabled: boolean;
-  readonly onCreateProject: (title: string, prompt: string) => Promise<void>;
+  readonly onCreateProject: (input: CreateProjectInput) => Promise<void>;
   readonly onSubmitRevision: (projectId: string, revisionPrompt: string) => Promise<void>;
 }
 
@@ -22,6 +24,8 @@ export function ProjectPromptBar({
 }: ProjectPromptBarProps) {
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
+  const [repoMode, setRepoMode] = useState<ProjectGithubRepoMode>('auto_create');
+  const [targetRepo, setTargetRepo] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const isRevision = mode === 'revision' && selectedProject !== null;
@@ -49,9 +53,17 @@ export function ProjectPromptBar({
         if (cleanTitle.length === 0) {
           return;
         }
-        await onCreateProject(cleanTitle, cleanPrompt);
+        await onCreateProject({
+          title: cleanTitle,
+          prompt: cleanPrompt,
+          githubRepoMode: repoMode,
+          ...(repoMode === 'single_repo' && targetRepo.trim().length > 0
+            ? { githubTargetRepo: targetRepo.trim() }
+            : {}),
+        });
         setTitle('');
         setPrompt('');
+        setTargetRepo('');
       }
     } finally {
       setSubmitting(false);
@@ -64,15 +76,71 @@ export function ProjectPromptBar({
       className="shrink-0 space-y-2 border-t border-zinc-800/80 bg-zinc-950/95 p-3"
     >
       {!isRevision && (
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="Project title"
-          disabled={disabled || submitting}
-          required
-          className="h-8 w-full rounded-md border border-zinc-800 bg-zinc-900/70 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
-        />
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              className="inline-flex items-center gap-0.5 rounded-md border border-zinc-800 bg-zinc-900 p-0.5"
+              role="group"
+              aria-label="GitHub repository mode"
+            >
+              <button
+                type="button"
+                onClick={() => setRepoMode('auto_create')}
+                disabled={disabled || submitting}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                  repoMode === 'auto_create'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'text-zinc-400 hover:text-zinc-200',
+                )}
+              >
+                <FolderPlus className="h-3 w-3" />
+                <span>New Repo</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRepoMode('single_repo')}
+                disabled={disabled || submitting}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                  repoMode === 'single_repo'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'text-zinc-400 hover:text-zinc-200',
+                )}
+              >
+                <FolderGit2 className="h-3 w-3" />
+                <span>Existing Repo</span>
+              </button>
+            </div>
+
+            {repoMode === 'auto_create' && (
+              <span className="font-mono text-[10px] text-zinc-500">
+                Auto-creates private repo
+              </span>
+            )}
+          </div>
+
+          {repoMode === 'single_repo' && (
+            <input
+              type="text"
+              value={targetRepo}
+              onChange={(e) => setTargetRepo(e.target.value)}
+              placeholder="Target repo (blank = default from .env, or owner/repo)"
+              disabled={disabled || submitting}
+              className="h-7 w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+            />
+          )}
+
+          <input
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Project title"
+            disabled={disabled || submitting}
+            required
+            className="h-8 w-full rounded-md border border-zinc-800 bg-zinc-900/70 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+          />
+        </div>
       )}
 
       <div className="flex items-center gap-2">
