@@ -1,4 +1,14 @@
+export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
 export { OfficeCanvas, type OfficeCanvasProps } from '@/features/office-canvas/office-canvas';
+export {
+  ZONED_OFFICE_FLOORPLAN,
+  classifyFloorTileKind,
+  computeCorridorWaypoints,
+  resolveAgentSeatOnFloorplan,
+  type DepartmentZoneSpec,
+  type OfficeFloorplan,
+  type ResolvedAgentSeat,
+} from '@/features/office-canvas/office-floorplan';
 export {
   DEFAULT_OFFICE_THEME_ID,
   OFFICE_THEMES,

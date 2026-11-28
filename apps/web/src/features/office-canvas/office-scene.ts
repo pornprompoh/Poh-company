@@ -5,20 +5,39 @@ import type {
   ClientEventType,
   DeskPosition,
 } from '@poh-company/shared';
-import { Application, Container, Graphics, Sprite, type Texture, type Ticker } from 'pixi.js';
+import {
+  Application,
+  Container,
+  Graphics,
+  Sprite,
+  Text,
+  TextStyle,
+  type Texture,
+  type Ticker,
+} from 'pixi.js';
 import type { ClientEventBus } from '@/core/event-bus';
 import { AgentSprite } from '@/features/office-canvas/agent-sprite';
 import { CameraController } from '@/features/office-canvas/camera-controller';
+import { DoorSprite, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
 import {
   TILE_HEIGHT,
   TILE_WIDTH,
-  computeGridBounds,
   computeIsoDepth,
   computeWorldScreenBounds,
   gridToIso,
   type GridBounds,
   type WorldScreenBounds,
 } from '@/features/office-canvas/isometric-math';
+import {
+  ZONED_OFFICE_FLOORPLAN,
+  classifyFloorTileKind,
+  computeCorridorWaypoints,
+  resolveAgentSeatOnFloorplan,
+  type FloorplanPartitionSegment,
+  type FloorplanPropPlacement,
+  type OfficeFloorplan,
+  type ResolvedAgentSeat,
+} from '@/features/office-canvas/office-floorplan';
 import {
   DEFAULT_OFFICE_THEME_ID,
   parseCssHexToNumber,
@@ -28,6 +47,7 @@ import {
   loadOfficeAssetBundle,
   loadThemeAssetsOnly,
   type LoadedOfficeAssetBundle,
+  type LoadedThemeAssets,
 } from '@/features/office-canvas/pixel-asset-loader';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
 
@@ -41,16 +61,23 @@ export interface OfficeSceneOptions {
   readonly hostElement: HTMLElement;
   readonly eventBus: ClientEventBus;
   readonly themeId?: OfficeThemeId;
+  readonly floorplan?: OfficeFloorplan;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
 }
 
 interface DeskVisual {
   readonly agentId: string;
   readonly position: DeskPosition;
+  readonly isCeoExecutiveDesk: boolean;
   readonly container: Container;
   readonly deskSprite: Sprite | null;
   readonly fallbackScreenGlow: Graphics | null;
   lastRenderedState: AgentVisualState;
+}
+
+interface ThemeSwappableEntitySprite {
+  readonly sprite: Sprite;
+  readonly resolveTexture: (theme: LoadedThemeAssets) => Texture | null;
 }
 
 interface ActiveRipple {
@@ -62,17 +89,18 @@ interface ActiveRipple {
 }
 
 const WALL_BASE_MIDPOINT_ANCHOR_Y = 81 / 96;
+const LOW_PARTITION_BASE_MIDPOINT_ANCHOR_Y = 49 / 64;
 
 export class OfficeScene {
   private readonly host: HTMLElement;
   private readonly eventBus: ClientEventBus;
+  private readonly floorplan: OfficeFloorplan;
   private readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
   private floorLayer: Container | null = null;
   private wallLayer: Container | null = null;
-  private propsLayer: Container | null = null;
   private entityLayer: Container | null = null;
   private fxLayer: Container | null = null;
   private fxGraphics: Graphics | null = null;
@@ -83,13 +111,14 @@ export class OfficeScene {
 
   private readonly spritesById = new Map<string, AgentSprite>();
   private readonly spritesByRoleKey = new Map<string, AgentSprite>();
+  private readonly seatsByAgentId = new Map<string, ResolvedAgentSeat>();
   private readonly desksById = new Map<string, DeskVisual>();
+  private readonly doors: DoorSprite[] = [];
+  private readonly architectureSprites: ThemeSwappableEntitySprite[] = [];
   private readonly ripples: ActiveRipple[] = [];
 
   private unsubscribeBus: (() => void) | null = null;
   private worldBounds: WorldScreenBounds | null = null;
-  private lastGridBounds: GridBounds | null = null;
-  private lastDeskPositions: readonly DeskPosition[] = [];
   private pendingEntities: readonly OfficeAgentEntity[] = [];
   private activeThemeId: OfficeThemeId;
   private loadedAssets: LoadedOfficeAssetBundle | null = null;
@@ -101,6 +130,7 @@ export class OfficeScene {
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
     this.eventBus = options.eventBus;
+    this.floorplan = options.floorplan ?? ZONED_OFFICE_FLOORPLAN;
     this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
   }
@@ -116,7 +146,6 @@ export class OfficeScene {
       autoDensity: true,
     });
 
-    // React StrictMode safety: bail out cleanly if destroyed while init() was awaiting
     if (this.isDestroyed) {
       app.destroy(true, { children: true });
       return;
@@ -133,8 +162,6 @@ export class OfficeScene {
     this.worldContainer = new Container();
     this.floorLayer = new Container();
     this.wallLayer = new Container();
-    this.propsLayer = new Container();
-    this.propsLayer.sortableChildren = true;
     this.entityLayer = new Container();
     this.entityLayer.sortableChildren = true;
     this.fxLayer = new Container();
@@ -143,11 +170,10 @@ export class OfficeScene {
     this.overlayLabelLayer = new Container();
     this.overlayLabelLayer.sortableChildren = true;
 
-    // Strict layer stack: floor -> walls -> props -> depth-sorted desks & agents -> FX -> top overlay labels
+    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities (glass walls, doors, partitions, props, desks, agents) -> FX -> top-most overlay labels
     this.worldContainer.addChild(
       this.floorLayer,
       this.wallLayer,
-      this.propsLayer,
       this.entityLayer,
       this.fxLayer,
       this.overlayLabelLayer,
@@ -187,6 +213,11 @@ export class OfficeScene {
     }
   }
 
+  /**
+   * Live Theme Swap with Race Condition Guard:
+   * Updates floors, outer walls, wall sign, glass walls, auto doors, low partitions,
+   * department props, and CEO/standard desks IN PLACE without resetting camera or interrupting animations.
+   */
   public async setTheme(themeId: OfficeThemeId): Promise<void> {
     if (this.activeThemeId === themeId) {
       return;
@@ -197,23 +228,15 @@ export class OfficeScene {
       return;
     }
 
-    // If initial scene assets haven't mounted yet, trigger a full asset load for the new theme.
-    if (this.loadedAssets === null || this.lastGridBounds === null) {
+    if (this.loadedAssets === null) {
       await this.loadAssetsAndRebuild();
       return;
     }
 
-    // Live Theme Swap with Race Condition Guard:
-    // Preserves camera Pan/Zoom, active AgentSprite states/walk_handoff, and overlayLabelLayer.
     const swapId = ++this.themeSwapRequestId;
     const nextTheme = await loadThemeAssetsOnly(themeId);
 
-    if (
-      this.isDestroyed ||
-      swapId !== this.themeSwapRequestId ||
-      this.loadedAssets === null ||
-      this.lastGridBounds === null
-    ) {
+    if (this.isDestroyed || swapId !== this.themeSwapRequestId || this.loadedAssets === null) {
       return;
     }
 
@@ -223,11 +246,29 @@ export class OfficeScene {
       theme: nextTheme,
     };
 
-    this.clearEnvironmentLayers();
-    this.drawFloorGrid(this.lastGridBounds);
-    this.drawBackWalls(this.lastGridBounds);
-    this.drawThemeProps(this.lastGridBounds, this.lastDeskPositions);
+    // 1. Redraw floor & outer walls (cached textures preserved with texture: false)
+    this.clearBackdropLayers();
+    this.drawFloorGrid(this.floorplan.bounds);
+    this.drawBackWallsAndSign(this.floorplan.bounds);
 
+    // 2. Live-swap textures on all 2.5D depth-sorted partitions & props inside entityLayer
+    for (const item of this.architectureSprites) {
+      const nextTex = item.resolveTexture(nextTheme);
+      if (nextTex !== null) {
+        item.sprite.texture = nextTex;
+        item.sprite.visible = true;
+      } else {
+        item.sprite.visible = false;
+      }
+    }
+
+    // 3. Live-swap 3-frame DoorSprite textures
+    const doorTextures = this.extractDoorTextures(nextTheme);
+    for (const door of this.doors) {
+      door.setTextures(doorTextures);
+    }
+
+    // 4. Live-swap CEO & standard desk textures preserving live agent states
     for (const desk of this.desksById.values()) {
       const liveState = this.spritesById.get(desk.agentId)?.getState() ?? 'idle';
       this.syncDeskVisualState(desk, liveState, true);
@@ -274,7 +315,6 @@ export class OfficeScene {
     this.worldContainer = null;
     this.floorLayer = null;
     this.wallLayer = null;
-    this.propsLayer = null;
     this.entityLayer = null;
     this.fxLayer = null;
     this.fxGraphics = null;
@@ -300,11 +340,10 @@ export class OfficeScene {
     this.rebuildWorld(entitiesSnapshot);
   }
 
-  private clearEnvironmentLayers(): void {
+  private clearBackdropLayers(): void {
     const destroyOpts = { children: true, texture: false, textureSource: false } as const;
     this.floorLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
     this.wallLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
-    this.propsLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
   }
 
   private clearEntities(): void {
@@ -315,23 +354,43 @@ export class OfficeScene {
     }
     this.spritesById.clear();
     this.spritesByRoleKey.clear();
+    this.seatsByAgentId.clear();
 
     for (const desk of this.desksById.values()) {
       desk.container.destroy(destroyOpts);
     }
     this.desksById.clear();
 
-    this.clearEnvironmentLayers();
+    for (const door of this.doors) {
+      door.destroy();
+    }
+    this.doors.length = 0;
+
+    for (const arch of this.architectureSprites) {
+      arch.sprite.removeFromParent();
+      arch.sprite.destroy(destroyOpts);
+    }
+    this.architectureSprites.length = 0;
+
+    this.clearBackdropLayers();
+    this.entityLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
     this.overlayLabelLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
     this.fxGraphics?.clear();
     this.ripples.length = 0;
+  }
+
+  private extractDoorTextures(theme: LoadedThemeAssets | undefined): DoorTextureSet {
+    return {
+      closed: theme?.doors.glassDoorClosed ?? null,
+      half: theme?.doors.glassDoorHalf ?? null,
+      open: theme?.doors.glassDoorOpen ?? null,
+    };
   }
 
   private rebuildWorld(entities: readonly OfficeAgentEntity[]): void {
     if (
       this.floorLayer === null ||
       this.wallLayer === null ||
-      this.propsLayer === null ||
       this.entityLayer === null ||
       this.overlayLabelLayer === null ||
       this.camera === null
@@ -341,28 +400,68 @@ export class OfficeScene {
 
     this.clearEntities();
 
-    const positions = entities.map((item) => item.companyAgent.desk_position);
-    const gridBounds = computeGridBounds(positions, 2);
-    this.lastGridBounds = gridBounds;
-    this.lastDeskPositions = positions;
-    this.worldBounds = computeWorldScreenBounds(gridBounds);
+    const bounds = this.floorplan.bounds;
+    this.worldBounds = computeWorldScreenBounds(bounds);
 
-    this.drawFloorGrid(gridBounds);
-    this.drawBackWalls(gridBounds);
-    this.drawThemeProps(gridBounds, positions);
+    // 1. Zoned floor tiles & outer studio walls + wall sign
+    this.drawFloorGrid(bounds);
+    this.drawBackWallsAndSign(bounds);
 
+    // 2. Depth-sorted 2.5D interior partitions (CEO glass walls & low cubicle dividers)
+    for (const segment of this.floorplan.partitions) {
+      this.mountPartitionSegment(segment);
+    }
+
+    // 3. Interactive 3-frame auto-opening doors
+    const doorTextures = this.extractDoorTextures(this.loadedAssets?.theme);
+    for (const doorSpec of this.floorplan.doors) {
+      const door = new DoorSprite({
+        id: doorSpec.id,
+        axis: doorSpec.axis,
+        gx: doorSpec.gx,
+        gy: doorSpec.gy,
+        triggerRadius: doorSpec.triggerRadius,
+        textures: doorTextures,
+      });
+      this.entityLayer.addChild(door.container);
+      this.doors.push(door);
+    }
+
+    // 4. Depth-sorted department props (boards, server racks, trophy shelf, plants, water coolers)
+    for (const propSpec of this.floorplan.props) {
+      this.mountDepartmentProp(propSpec);
+    }
+
+    // 5. Minimal department zone plaques on top overlay layer
+    this.drawZoneHeaderPlaques();
+
+    // 6. Place desks & agents on their dedicated zoned seats (with overflow slots for custom Pool agents)
     const assets = this.loadedAssets;
     const charAnchor = assets?.theme.manifest.anchors.character;
+    let overflowCounter = 0;
 
     for (const entity of entities) {
-      const deskPos = entity.companyAgent.desk_position;
-      const deskVisual = this.createDeskVisual(entity.agent.id, deskPos);
+      const isStandardZone = this.floorplan.zones.some(
+        (z) => z.roleKey === entity.agent.role_key,
+      );
+      const seat = resolveAgentSeatOnFloorplan(
+        entity.agent.role_key,
+        isStandardZone ? 0 : overflowCounter++,
+        this.floorplan,
+      );
+      this.seatsByAgentId.set(entity.agent.id, seat);
+
+      const deskVisual = this.createDeskVisual(
+        entity.agent.id,
+        seat.deskPosition,
+        seat.isCeoExecutiveDesk,
+      );
       this.entityLayer.addChild(deskVisual.container);
       this.desksById.set(entity.agent.id, deskVisual);
 
       const sprite = new AgentSprite({
         agent: entity.agent,
-        homePosition: deskPos,
+        homePosition: seat.deskPosition,
         characterTextures: assets?.charactersByAgentId.get(entity.agent.id) ?? null,
         fxTextures: assets?.fx ?? null,
         characterAnchor: charAnchor,
@@ -399,9 +498,8 @@ export class OfficeScene {
     const rightCorner = gridToIso(maxX + 1, minY);
     const bottomCorner = gridToIso(maxX + 1, maxY + 1);
     const leftCorner = gridToIso(minX, maxY + 1);
-    const slabThickness = 14;
+    const slabThickness = 16;
 
-    // Platform base left & right edges
     slab
       .poly([
         leftCorner.x,
@@ -430,30 +528,49 @@ export class OfficeScene {
 
     this.floorLayer.addChild(slab);
 
-    const floorTex = this.loadedAssets?.theme.base.floorTile ?? null;
-    const floorAltTex = this.loadedAssets?.theme.base.floorTileAlt ?? floorTex;
+    const baseAssets = this.loadedAssets?.theme.base;
+    const floorTex = baseAssets?.floorTile ?? null;
+    const floorAltTex = baseAssets?.floorTileAlt ?? floorTex;
+    const floorCeoTex = baseAssets?.floorCeo ?? floorTex;
+    const floorCorridorTex = baseAssets?.floorCorridor ?? floorTex;
     const floorAnchor = this.loadedAssets?.theme.manifest.anchors.floor ?? { x: 0.5, y: 0.5 };
 
     if (floorTex !== null) {
       for (let gx = minX; gx <= maxX; gx += 1) {
         for (let gy = minY; gy <= maxY; gy += 1) {
           const center = gridToIso(gx + 0.5, gy + 0.5);
-          const isAlt = (gx + gy) % 2 !== 0;
-          const tileSprite = new Sprite(isAlt && floorAltTex !== null ? floorAltTex : floorTex);
+          const kind = classifyFloorTileKind(gx, gy, this.floorplan);
+          let chosenTex: Texture = floorTex;
+          if (kind === 'ceo' && floorCeoTex !== null) {
+            chosenTex = floorCeoTex;
+          } else if (kind === 'corridor' && floorCorridorTex !== null) {
+            chosenTex = floorCorridorTex;
+          } else if ((gx + gy) % 2 !== 0 && floorAltTex !== null) {
+            chosenTex = floorAltTex;
+          }
+
+          const tileSprite = new Sprite(chosenTex);
           tileSprite.anchor.set(floorAnchor.x, floorAnchor.y);
           tileSprite.position.set(center.x, center.y);
           this.floorLayer.addChild(tileSprite);
         }
       }
     } else {
-      // Safe Graphics fallback when floor PNGs are unavailable
       const halfW = TILE_WIDTH / 2;
       const halfH = TILE_HEIGHT / 2;
       const fallbackTiles = new Graphics();
       for (let gx = minX; gx <= maxX; gx += 1) {
         for (let gy = minY; gy <= maxY; gy += 1) {
           const c = gridToIso(gx + 0.5, gy + 0.5);
-          const isChecker = (gx + gy) % 2 === 0;
+          const kind = classifyFloorTileKind(gx, gy, this.floorplan);
+          const fillColor =
+            kind === 'ceo'
+              ? 0x3f2d20
+              : kind === 'corridor'
+                ? 0x252f42
+                : (gx + gy) % 2 === 0
+                  ? 0x1e2536
+                  : 0x181e2c;
           fallbackTiles
             .poly([
               c.x,
@@ -465,7 +582,7 @@ export class OfficeScene {
               c.x - halfW,
               c.y,
             ])
-            .fill({ color: isChecker ? 0x1e2536 : 0x181e2c })
+            .fill({ color: fillColor })
             .stroke({ color: 0x2e374c, width: 0.8, alpha: 0.6 });
         }
       }
@@ -484,20 +601,20 @@ export class OfficeScene {
         leftCorner.x,
         leftCorner.y,
       ])
-      .stroke({ color: rimColor, width: 1.4, alpha: 0.8 });
+      .stroke({ color: rimColor, width: 1.5, alpha: 0.85 });
     this.floorLayer.addChild(rim);
   }
 
-  private drawBackWalls(bounds: GridBounds): void {
+  private drawBackWallsAndSign(bounds: GridBounds): void {
     if (this.wallLayer === null) {
       return;
     }
 
     const wallLeftTex = this.loadedAssets?.theme.base.wallLeft ?? null;
     const wallRightTex = this.loadedAssets?.theme.base.wallRight ?? null;
+    const wallSignTex = this.loadedAssets?.theme.base.wallSign ?? null;
     const { minX, maxX, minY, maxY } = bounds;
 
-    // Back-left wall along gx = minX, gy = minY..maxY
     if (wallLeftTex !== null) {
       for (let gy = minY; gy <= maxY; gy += 1) {
         const edgeMid = gridToIso(minX, gy + 0.5);
@@ -508,7 +625,6 @@ export class OfficeScene {
       }
     }
 
-    // Back-right wall along gy = minY, gx = minX..maxX
     if (wallRightTex !== null) {
       for (let gx = minX; gx <= maxX; gx += 1) {
         const edgeMid = gridToIso(gx + 0.5, minY);
@@ -518,56 +634,132 @@ export class OfficeScene {
         this.wallLayer.addChild(wallSprite);
       }
     }
+
+    // Glowing "POH SOFTWARE HOUSE" wall sign mounted along upper-right studio wall
+    if (wallSignTex !== null) {
+      const signIso = gridToIso(
+        this.floorplan.wallSignPlacement.gx,
+        this.floorplan.wallSignPlacement.gy,
+      );
+      const signSprite = new Sprite(wallSignTex);
+      signSprite.anchor.set(0.5, 0.5);
+      signSprite.position.set(signIso.x + 12, signIso.y - 34);
+      this.wallLayer.addChild(signSprite);
+    }
   }
 
-  private drawThemeProps(bounds: GridBounds, deskPositions: readonly DeskPosition[]): void {
-    if (this.propsLayer === null || this.loadedAssets === null) {
+  private mountPartitionSegment(segment: FloorplanPartitionSegment): void {
+    if (this.entityLayer === null || this.loadedAssets === null) {
       return;
     }
 
-    const { manifest, props } = this.loadedAssets.theme;
-    const propAnchor = manifest.anchors.prop;
-    const occupiedKeys = new Set<string>();
+    const resolveTexture = (theme: LoadedThemeAssets): Texture | null => {
+      if (segment.kind === 'glass-left') return theme.partitions.glassWallLeft;
+      if (segment.kind === 'glass-right') return theme.partitions.glassWallRight;
+      if (segment.kind === 'low-left') return theme.partitions.partitionLowLeft;
+      return theme.partitions.partitionLowRight;
+    };
 
-    // Reserve each desk tile + immediate neighbor to prevent prop overlap
-    for (const desk of deskPositions) {
-      const rx = Math.round(desk.x);
-      const ry = Math.round(desk.y);
-      occupiedKeys.add(`${rx},${ry}`);
-      occupiedKeys.add(`${rx - 1},${ry}`);
-      occupiedKeys.add(`${rx},${ry - 1}`);
+    const initialTex = resolveTexture(this.loadedAssets.theme);
+    if (initialTex === null) {
+      return;
     }
 
-    for (const placement of manifest.decorPlacements) {
-      const texture: Texture | null = props[placement.prop];
-      if (texture === null) {
-        continue;
-      }
+    const isLeftAxis = segment.kind === 'glass-left' || segment.kind === 'low-left';
+    const isGlass = segment.kind === 'glass-left' || segment.kind === 'glass-right';
+    const edgeMid = isLeftAxis
+      ? gridToIso(segment.gx, segment.gy + 0.5)
+      : gridToIso(segment.gx + 0.5, segment.gy);
 
-      const gx = Math.min(bounds.maxX, Math.max(bounds.minX, bounds.minX + placement.offsetX));
-      const gy = Math.min(bounds.maxY, Math.max(bounds.minY, bounds.minY + placement.offsetY));
+    const sprite = new Sprite(initialTex);
+    sprite.anchor.set(
+      0.5,
+      isGlass ? WALL_BASE_MIDPOINT_ANCHOR_Y : LOW_PARTITION_BASE_MIDPOINT_ANCHOR_Y,
+    );
+    sprite.position.set(edgeMid.x, edgeMid.y);
 
-      if (occupiedKeys.has(`${gx},${gy}`)) {
-        continue;
-      }
-      occupiedKeys.add(`${gx},${gy}`);
+    const depthX = isLeftAxis ? segment.gx - 0.05 : segment.gx + 0.5;
+    const depthY = isLeftAxis ? segment.gy + 0.5 : segment.gy - 0.05;
+    sprite.zIndex = computeIsoDepth(depthX, depthY, isGlass ? 12 : 9);
 
-      const iso = gridToIso(gx + 0.5, gy + 0.5);
-      const propSprite = new Sprite(texture);
-      propSprite.anchor.set(propAnchor.x, propAnchor.y);
-      propSprite.position.set(iso.x, iso.y + 4);
-      propSprite.zIndex = computeIsoDepth(gx, gy, 4);
-      this.propsLayer.addChild(propSprite);
+    this.entityLayer.addChild(sprite);
+    this.architectureSprites.push({ sprite, resolveTexture });
+  }
+
+  private mountDepartmentProp(spec: FloorplanPropPlacement): void {
+    if (this.entityLayer === null || this.loadedAssets === null) {
+      return;
+    }
+
+    const resolveTexture = (theme: LoadedThemeAssets): Texture | null => theme.props[spec.prop];
+    const initialTex = resolveTexture(this.loadedAssets.theme);
+    if (initialTex === null) {
+      return;
+    }
+
+    const propAnchor = this.loadedAssets.theme.manifest.anchors.prop;
+    const iso = gridToIso(spec.gx + 0.5, spec.gy + 0.5);
+    const sprite = new Sprite(initialTex);
+    sprite.anchor.set(propAnchor.x, propAnchor.y);
+    sprite.position.set(iso.x + (spec.offsetX ?? 0), iso.y + 4 + (spec.offsetY ?? 0));
+    sprite.zIndex = computeIsoDepth(spec.gx + 0.5, spec.gy + 0.5, 5);
+
+    this.entityLayer.addChild(sprite);
+    this.architectureSprites.push({ sprite, resolveTexture });
+  }
+
+  private drawZoneHeaderPlaques(): void {
+    if (this.overlayLabelLayer === null) {
+      return;
+    }
+
+    for (const zone of this.floorplan.zones) {
+      const iso = gridToIso(zone.labelAnchor.x, zone.labelAnchor.y);
+      const accent = parseCssHexToNumber(zone.accentHex, 0x94a3b8);
+
+      const plaque = new Container();
+      plaque.position.set(iso.x, iso.y - 26);
+      plaque.zIndex = 1; // Below active agent badges on overlayLabelLayer, above all walls/desks
+
+      const labelText = new Text({
+        text: zone.zoneLabel,
+        style: new TextStyle({
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+          fontSize: 8,
+          fontWeight: '700',
+          fill: 0xd4d4d8,
+          letterSpacing: 0.6,
+        }),
+      });
+      labelText.anchor.set(0.5, 0.5);
+
+      const padX = 6;
+      const w = labelText.width + padX * 2;
+      const h = 13;
+      const bg = new Graphics();
+      bg.roundRect(-w / 2, -h / 2, w, h, 3)
+        .fill({ color: 0x090b10, alpha: 0.72 })
+        .stroke({ color: accent, width: 0.9, alpha: 0.45 });
+
+      plaque.addChild(bg, labelText);
+      this.overlayLabelLayer.addChild(plaque);
     }
   }
 
-  private createDeskVisual(agentId: string, pos: DeskPosition): DeskVisual {
+  private createDeskVisual(
+    agentId: string,
+    pos: DeskPosition,
+    isCeoExecutiveDesk: boolean,
+  ): DeskVisual {
     const container = new Container();
     const iso = gridToIso(pos.x, pos.y);
     container.position.set(iso.x - 8, iso.y - 4);
     container.zIndex = computeIsoDepth(pos.x, pos.y, 6);
 
-    const deskIdleTex = this.loadedAssets?.theme.furniture.deskIdle ?? null;
+    const furniture = this.loadedAssets?.theme.furniture;
+    const deskIdleTex = isCeoExecutiveDesk
+      ? (furniture?.deskCeoIdle ?? furniture?.deskIdle ?? null)
+      : (furniture?.deskIdle ?? null);
     const deskAnchor = this.loadedAssets?.theme.manifest.anchors.desk ?? { x: 0.5, y: 0.68 };
 
     if (deskIdleTex !== null) {
@@ -577,6 +769,7 @@ export class OfficeScene {
       return {
         agentId,
         position: { ...pos },
+        isCeoExecutiveDesk,
         container,
         deskSprite,
         fallbackScreenGlow: null,
@@ -584,7 +777,6 @@ export class OfficeScene {
       };
     }
 
-    // Safe Placeholder Fallback if desk PNGs are missing
     const desk = new Graphics();
     const w = 32;
     const h = 16;
@@ -609,6 +801,7 @@ export class OfficeScene {
     return {
       agentId,
       position: { ...pos },
+      isCeoExecutiveDesk,
       container,
       deskSprite: null,
       fallbackScreenGlow,
@@ -623,14 +816,19 @@ export class OfficeScene {
     desk.lastRenderedState = state;
 
     if (desk.deskSprite !== null && this.loadedAssets !== null) {
-      const { deskIdle, deskWorking, deskAlert } = this.loadedAssets.theme.furniture;
+      const f = this.loadedAssets.theme.furniture;
+      const idleTex = desk.isCeoExecutiveDesk ? (f.deskCeoIdle ?? f.deskIdle) : f.deskIdle;
+      const workTex = desk.isCeoExecutiveDesk ? (f.deskCeoWorking ?? f.deskWorking) : f.deskWorking;
+      const alertTex = desk.isCeoExecutiveDesk ? (f.deskCeoAlert ?? f.deskAlert) : f.deskAlert;
       const deskAnchor = this.loadedAssets.theme.manifest.anchors.desk;
+
       const nextTex =
         state === 'alert'
-          ? (deskAlert ?? deskIdle)
+          ? (alertTex ?? idleTex)
           : state === 'working' || state === 'walk_handoff'
-            ? (deskWorking ?? deskIdle)
-            : deskIdle;
+            ? (workTex ?? idleTex)
+            : idleTex;
+
       desk.deskSprite.anchor.set(deskAnchor.x, deskAnchor.y);
       if (nextTex !== null && desk.deskSprite.texture !== nextTex) {
         desk.deskSprite.texture = nextTex;
@@ -713,7 +911,14 @@ export class OfficeScene {
           : undefined;
 
       if (targetSprite !== undefined && targetSprite !== sprite) {
-        sprite.startWalkHandoff(targetSprite.homePosition, payload.message, () => {
+        const fromSeat = this.seatsByAgentId.get(sprite.agent.id);
+        const toSeat = this.seatsByAgentId.get(targetSprite.agent.id);
+        const corridorPath =
+          fromSeat !== undefined && toSeat !== undefined
+            ? computeCorridorWaypoints(fromSeat, toSeat, this.floorplan)
+            : targetSprite.homePosition;
+
+        sprite.startWalkHandoff(corridorPath, payload.message, () => {
           const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
           this.ripples.push({
             x: targetIso.x,
@@ -734,13 +939,22 @@ export class OfficeScene {
 
   private readonly handleTick = (ticker: Ticker): void => {
     const deltaSec = Math.min(ticker.deltaMS / 1_000, 0.05);
+    const walkingPositions: DeskPosition[] = [];
 
     for (const sprite of this.spritesById.values()) {
       sprite.tick(deltaSec);
+      if (sprite.getState() === 'walk_handoff') {
+        walkingPositions.push(sprite.getCurrentGridPosition());
+      }
       const desk = this.desksById.get(sprite.agent.id);
       if (desk !== undefined) {
         this.syncDeskVisualState(desk, sprite.getState());
       }
+    }
+
+    // Update proximity-triggered 3-frame auto doors (e.g. CEO glass door)
+    for (const door of this.doors) {
+      door.tick(deltaSec, walkingPositions);
     }
 
     this.renderFxLayer(deltaSec);
@@ -757,19 +971,20 @@ export class OfficeScene {
       0x22d3ee,
     );
 
-    // Draw subtle handoff trajectory lines
+    // Draw multi-segment corridor handoff trajectory lines
     for (const sprite of this.spritesById.values()) {
-      const target = sprite.getHandoffTargetGridPosition();
-      if (target !== null) {
-        const fromIso = gridToIso(
+      const remaining = sprite.getRemainingHandoffWaypoints();
+      if (remaining.length > 0) {
+        const currentIso = gridToIso(
           sprite.getCurrentGridPosition().x,
           sprite.getCurrentGridPosition().y,
         );
-        const toIso = gridToIso(target.x, target.y);
-        this.fxGraphics
-          .moveTo(fromIso.x, fromIso.y + 6)
-          .lineTo(toIso.x, toIso.y + 6)
-          .stroke({ color: handoffLineColor, width: 1.6, alpha: 0.5 });
+        this.fxGraphics.moveTo(currentIso.x, currentIso.y + 6);
+        for (const wp of remaining) {
+          const wpIso = gridToIso(wp.x, wp.y);
+          this.fxGraphics.lineTo(wpIso.x, wpIso.y + 6);
+        }
+        this.fxGraphics.stroke({ color: handoffLineColor, width: 1.6, alpha: 0.45 });
       }
     }
 

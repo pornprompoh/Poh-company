@@ -13,6 +13,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import {
+  createBlueprintBoard,
+  createCeoExecutiveDesk,
+  createCeoFloorTile,
+  createCorridorFloorTile,
+  createGlassDoorFrame,
+  createGlassWall,
+  createLowPartition,
+  createTrophyShelf,
+  createWallSign,
+  createWaterCooler,
+  createWhiteboardKanban,
+  createWhiteboardWireframe,
+} from './pixel-assets-zoned.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1650,18 +1664,40 @@ const SHARED_THEME_ASSETS = {
   base: {
     floorTile: 'base/floor-tile.png',
     floorTileAlt: 'base/floor-tile-alt.png',
+    floorCeo: 'base/floor-ceo.png',
+    floorCorridor: 'base/floor-corridor.png',
     wallLeft: 'base/wall-left.png',
     wallRight: 'base/wall-right.png',
+    wallSign: 'base/wall-sign.png',
+  },
+  partitions: {
+    glassWallLeft: 'partitions/glass-wall-left.png',
+    glassWallRight: 'partitions/glass-wall-right.png',
+    partitionLowLeft: 'partitions/partition-low-left.png',
+    partitionLowRight: 'partitions/partition-low-right.png',
+  },
+  doors: {
+    glassDoorClosed: 'doors/glass-door-closed.png',
+    glassDoorHalf: 'doors/glass-door-half.png',
+    glassDoorOpen: 'doors/glass-door-open.png',
   },
   furniture: {
     deskIdle: 'furniture/desk-idle.png',
     deskWorking: 'furniture/desk-working.png',
     deskAlert: 'furniture/desk-alert.png',
+    deskCeoIdle: 'furniture/desk-ceo-idle.png',
+    deskCeoWorking: 'furniture/desk-ceo-working.png',
+    deskCeoAlert: 'furniture/desk-ceo-alert.png',
   },
   props: {
     serverRack: 'props/server-rack.png',
     plant: 'props/plant.png',
     coffeeStation: 'props/coffee-station.png',
+    whiteboardKanban: 'props/whiteboard-kanban.png',
+    whiteboardWireframe: 'props/whiteboard-wireframe.png',
+    blueprintBoard: 'props/blueprint-board.png',
+    waterCooler: 'props/water-cooler.png',
+    trophyShelf: 'props/trophy-shelf.png',
   },
 };
 
@@ -1757,7 +1793,7 @@ function buildThemeManifest(themeDef) {
   return {
     id: themeDef.id,
     name: themeDef.name,
-    version: '1.0.0',
+    version: '2.0.0',
     tileWidth: 104,
     tileHeight: 52,
     anchors: SHARED_ANCHORS,
@@ -1768,19 +1804,19 @@ function buildThemeManifest(themeDef) {
 }
 
 function buildReadmeMarkdown() {
-  return `# Poh-company Isometric Pixel Art Assets
+  return `# Poh-company Isometric Pixel Art Assets (Zoned Office · 3 Themes)
 
-โฟลเดอร์นี้เก็บไฟล์ภาพ **16-bit/32-bit Isometric Pixel Art** แบบแยกเลเยอร์สำหรับฉากห้องทำงาน PixiJS (\`apps/web/src/features/office-canvas/\`) รองรับระบบ **Multi-Theme Live Swapping** และสามารถนำภาพที่วาดเองมาวางทับได้ทันทีโดยไม่ต้องแก้โค้ด
+โฟลเดอร์นี้เก็บไฟล์ภาพ **16-bit/32-bit Isometric Pixel Art** แบบแยกเลเยอร์สำหรับฉาก **Zoned Isometric Office (12×10 Tiles, 9 แผนก + ห้องกระจก CEO + ประตูเปิด-ปิดอัตโนมัติ 3 เฟรม)** ใน \`apps/web/src/features/office-canvas/\` รองรับ **Multi-Theme Live Swapping** และวางไฟล์ภาพทับเองได้ทันทีโดยไม่ต้องแก้โค้ด
 
 ---
 
 ## ธีมฐานที่ติดตั้งไว้ (Installed Base Themes)
 
-| Theme ID | ชื่อธีม | สไตล์ | รายละเอียดพร็อพ (\`props/\`) |
+| Theme ID | ชื่อธีม | สไตล์ | เอกลักษณ์ห้องกระจก & พร็อพ |
 | --- | --- | --- | --- |
-| \`software-house\` | **Software House Studio** | Dark Tech Studio (ค่าเริ่มต้น) | ตู้เซิร์ฟเวอร์, ต้นไม้กระถางขาว, มุมกาแฟ + ตู้น้ำ |
-| \`cyberpunk-lab\` | **Cyberpunk Neon Lab** | Dark Neon Cyan / Magenta Grid + จอ Holo | Neon Core Monolith, Cyber Bonsai, Synth Dispenser |
-| \`cozy-loft\` | **Cozy Warm Loft** | พื้นไม้ปาร์เกต์วอลนัตเข้ม + ไฟวอร์มอำพัน | ชั้นหนังสือไม้สตูดิโอ, มอนสเตอร่ากระถางดินเผา, บาร์เอสเปรสโซ |
+| \`software-house\` | **Software House Studio** | Dark Tech Studio (ค่าเริ่มต้น) | ห้องกระจกกรอบอะลูมิเนียม + พื้นไม้ CEO, ป้ายไฟ Cyan, เซิร์ฟเวอร์, ตู้น้ำ, บอร์ด Kanban/Wireframe/Blueprint |
+| \`cyberpunk-lab\` | **Cyberpunk Neon Lab** | Dark Neon Cyan / Magenta Grid | กระจกโฮโลแกรมกรอบนีออน, พื้นหกเหลี่ยม CEO, ทางเดิน LED, Neon Core, Cyber Bonsai, Synth Dispenser |
+| \`cozy-loft\` | **Cozy Warm Loft** | พื้นไม้ปาร์เกต์วอลนัต + ไฟวอร์มอำพัน | กระจกกรอบเหล็ก Industrial Loft, พรมแดงห้อง CEO, โคมไฟตั้งโต๊ะสีทอง, ชั้นหนังสือ, มอนสเตอร่า, บาร์เอสเปรสโซ |
 
 ---
 
@@ -1790,63 +1826,44 @@ function buildReadmeMarkdown() {
 apps/web/public/assets/office/
 ├── README.md
 ├── themes/
-│   ├── software-house/              # theme.manifest.json + base/ + furniture/ + props/
-│   ├── cyberpunk-lab/               # theme.manifest.json + base/ + furniture/ + props/
-│   └── cozy-loft/                   # theme.manifest.json + base/ + furniture/ + props/
-├── characters/                      # แยก 1 โฟลเดอร์ต่อ 1 ตำแหน่ง (แชร์ข้ามทุกธีม)
-│   ├── ceo_manager/                 # idle.png, working.png, alert.png, walk.png
-│   ├── pm_ba/
-│   ├── architect/
-│   ├── ui_designer/
-│   ├── frontend_dev/
-│   ├── backend_dev/
-│   ├── qa_engineer/
-│   ├── visual_reviewer/
-│   ├── devops_release/
-│   └── default/                     # Fallback สำหรับ Custom Agent จาก Agent Pool
-└── fx/
-    ├── shadow.png
-    ├── handoff-package.png
-    ├── bubble-working.png
-    ├── bubble-alert.png
-    └── bubble-done.png
+│   ├── software-house/
+│   ├── cyberpunk-lab/
+│   └── cozy-loft/
+│       ├── theme.manifest.json
+│       ├── base/          # floor-tile, floor-tile-alt, floor-ceo, floor-corridor, wall-left, wall-right, wall-sign
+│       ├── partitions/    # glass-wall-left, glass-wall-right, partition-low-left, partition-low-right
+│       ├── doors/         # glass-door-closed, glass-door-half, glass-door-open
+│       ├── furniture/     # desk-{idle,working,alert}, desk-ceo-{idle,working,alert}
+│       └── props/         # server-rack, plant, coffee-station, whiteboard-kanban, whiteboard-wireframe, blueprint-board, water-cooler, trophy-shelf
+├── characters/            # 9 ตำแหน่ง + default (แต่ละโฟลเดอร์มี idle.png, working.png, alert.png, walk.png)
+└── fx/                    # shadow, handoff-package, bubble-working, bubble-alert, bubble-done
 \`\`\`
 
 ---
 
 ## ขนาดพิกเซลและจุด Anchor มาตรฐาน (เหมือนกันทุกธีม)
 
-| หมวด | ไฟล์ | ขนาด (Width × Height) | Anchor (x, y) | หมายเหตุ |
-| --- | --- | :---: | :---: | --- |
-| **Base (พื้น)** | \`floor-tile.png\`, \`floor-tile-alt.png\` | \`104 × 52\` px | \`(0.5, 0.5)\` | อัตราส่วน Isometric 2:1 ตรงกับ \`TILE_WIDTH\`/\`TILE_HEIGHT\` |
-| **Base (ผนัง)** | \`wall-left.png\`, \`wall-right.png\` | \`56 × 96\` px | \`(0.5, 0.86)\` | ผนังชิดขอบบนซ้าย-บนขวาของห้อง |
-| **Furniture** | \`desk-idle.png\`, \`desk-working.png\`, \`desk-alert.png\` | \`96 × 80\` px | \`(0.5, 0.68)\` | โต๊ะทำงาน + จอคอมพิวเตอร์ 3 สถานะ |
-| **Props** | \`server-rack.png\` | \`64 × 88\` px | \`(0.5, 0.80)\` | พร็อพแนวตั้งหลัก (Server / Neon Core / Bookshelf) |
-| **Props** | \`plant.png\` | \`48 × 64\` px | \`(0.5, 0.82)\` | ต้นไม้ประดับห้องตามธีม |
-| **Props** | \`coffee-station.png\` | \`64 × 76\` px | \`(0.5, 0.80)\` | มุมเครื่องดื่มตามธีม |
-| **Characters** | \`idle.png\`, \`working.png\`, \`alert.png\`, \`walk.png\` | \`48 × 64\` px | \`(0.5, 0.85)\` | พื้นหลังโปร่งใส (RGBA PNG) วางเท้าตรงกลางล่าง |
-| **FX** | \`shadow.png\` | \`40 × 20\` px | \`(0.5, 0.5)\` | เงาใต้เท้า |
-| **FX** | \`handoff-package.png\` | \`24 × 24\` px | \`(0.5, 0.5)\` | ซอง/แพ็กเกจตอนเดิน Handoff |
-| **FX** | \`bubble-working.png\` | \`32 × 24\` px | \`(0.5, 1.0)\` | ไอคอนกำลังทำงานเหนือหัว |
-| **FX** | \`bubble-alert.png\`, \`bubble-done.png\` | \`28 × 28\` px | \`(0.5, 1.0)\` | ไอคอนแจ้งเตือนและสำเร็จ |
+| หมวด | ไฟล์ | ขนาด (Width × Height) | Anchor (x, y) |
+| --- | --- | :---: | :---: |
+| **Base (พื้น)** | \`floor-tile\`, \`floor-tile-alt\`, \`floor-ceo\`, \`floor-corridor\` | \`104 × 52\` px | \`(0.5, 0.5)\` |
+| **Base (ผนัง)** | \`wall-left\`, \`wall-right\` | \`56 × 96\` px | \`(0.5, 0.844)\` |
+| **Base (ป้ายผนัง)** | \`wall-sign.png\` ("POH SOFTWARE HOUSE") | \`208 × 124\` px | \`(0.5, 0.5)\` |
+| **Partitions** | \`glass-wall-left\`, \`glass-wall-right\` | \`56 × 96\` px | \`(0.5, 0.844)\` |
+| **Partitions** | \`partition-low-left\`, \`partition-low-right\` | \`56 × 64\` px | \`(0.5, 0.766)\` |
+| **Doors (3 เฟรม)** | \`glass-door-closed\`, \`glass-door-half\`, \`glass-door-open\` | \`56 × 96\` px | \`(0.5, 0.844)\` |
+| **Furniture** | \`desk-{idle,working,alert}\` | \`96 × 80\` px | \`(0.5, 0.68)\` |
+| **Furniture (CEO)** | \`desk-ceo-{idle,working,alert}\` | \`108 × 88\` px | \`(0.5, 0.68)\` |
+| **Props** | \`server-rack\`, \`trophy-shelf\` (\`64×88\`), \`whiteboard-*\`, \`blueprint-board\` (\`64×84\`), \`coffee-station\` (\`64×76\`), \`water-cooler\` (\`48×72\`), \`plant\` (\`48×64\`) | ตามรายการ | \`(0.5, 0.80)\` |
+| **Characters** | \`idle.png\`, \`working.png\`, \`alert.png\`, \`walk.png\` | \`48 × 64\` px | \`(0.5, 0.85)\` |
+| **FX** | \`shadow\` (\`40×20\`), \`handoff-package\` (\`24×24\`), \`bubble-working\` (\`32×24\`), \`bubble-alert/done\` (\`28×28\`) | ตามรายการ | \`(0.5, 0.5 / 1.0)\` |
 
-> ทุก Texture ถูกบังคับโหลดด้วย \`scaleMode = 'nearest'\` ใน PixiJS เพื่อให้คมชัดระดับ Pixel-Perfect เมื่อซูมเข้า-ออก และสลับธีมสดๆ ได้โดยไม่รีเซ็ตกล้องหรือแอนิเมชัน
-
----
-
-## วิธีเปลี่ยนภาพเอง (Drop-in Replacement)
-
-1. เตรียมภาพ Pixel Art แบบพื้นหลังโปร่งใส (\`.png\`) ให้มีขนาดและตำแหน่ง Anchor ตามตารางด้านบน
-2. นำไปวางทับชื่อไฟล์เดิมได้เลย เช่น เปลี่ยนโต๊ะในธีม Cyberpunk Lab ที่ \`themes/cyberpunk-lab/furniture/desk-working.png\` หรือเปลี่ยนตัวละครที่ \`characters/frontend_dev/{idle,working,alert,walk}.png\`
-3. รีเฟรชหน้าเว็บ ภาพใหม่จะแสดงอัตโนมัติ (หากต้องการรีเจนภาพมาตรฐานทั้ง 3 ธีมกลับมา ให้รัน \`pnpm --filter @poh-company/web assets:pixel\`)
+> ทุก Texture โหลดด้วย \`scaleMode = 'nearest'\` ใน PixiJS และสามารถรีเจนชุดภาพมาตรฐานทั้งหมดได้ผ่าน \`pnpm --filter @poh-company/web assets:pixel\`
 
 ---
 
-## วิธีเพิ่มธีมฐานใหม่ในอนาคต (ธีมที่ 4, 5, ...)
-
-1. คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\`
-2. เปลี่ยนไฟล์ภาพใน \`base/\`, \`furniture/\`, \`props/\` และแก้ \`id\`, \`name\`, \`palette\` ใน \`theme.manifest.json\`
-3. เพิ่มรายการธีมใหม่ลงใน \`OFFICE_THEMES\` ใน \`apps/web/src/features/office-canvas/office-theme-registry.ts\` — ปุ่มเปลี่ยนธีมบนหน้าเว็บ (\`ThemeSwitcher\`) จะโชว์ธีมใหม่ให้อัตโนมัติทันที
+## วิธีเปลี่ยนภาพเอง & เพิ่มธีมฐานใหม่
+1. **เปลี่ยนภาพเอง:** นำไฟล์ \`.png\` พื้นหลังโปร่งใสมาวางทับชื่อไฟล์เดิมในโฟลเดอร์ธีมหรือ \`characters/<role_key>/\` แล้วรีเฟรชหน้าเว็บได้ทันที
+2. **เพิ่มธีมฐานใหม่ (ธีมที่ 4, 5, ...):** คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\`, แก้ภาพ + \`theme.manifest.json\`, แล้วเพิ่มรายการใน \`OFFICE_THEMES\` ภายใน \`apps/web/src/features/office-canvas/office-theme-registry.ts\` ปุ่มเลือกธีม \`Base: ...\` จะแสดงธีมใหม่ให้อัตโนมัติทันที
 `;
 }
 
@@ -1856,24 +1873,100 @@ apps/web/public/assets/office/
 function main() {
   let fileCount = 0;
 
-  // 1. All Themes (software-house, cyberpunk-lab, cozy-loft)
+  // 1. All 3 Themes (28 PNGs each = 84 theme PNGs)
   for (const themeDef of THEME_GENERATORS) {
     const themeBase = `themes/${themeDef.id}`;
+    // Base (7)
     writeAssetFile(`${themeBase}/base/floor-tile.png`, themeDef.render.floor());
     writeAssetFile(`${themeBase}/base/floor-tile-alt.png`, themeDef.render.floorAlt());
+    writeAssetFile(`${themeBase}/base/floor-ceo.png`, createCeoFloorTile(PixelCanvas, themeDef.id));
+    writeAssetFile(
+      `${themeBase}/base/floor-corridor.png`,
+      createCorridorFloorTile(PixelCanvas, themeDef.id),
+    );
     writeAssetFile(`${themeBase}/base/wall-left.png`, themeDef.render.wallLeft());
     writeAssetFile(`${themeBase}/base/wall-right.png`, themeDef.render.wallRight());
+    writeAssetFile(`${themeBase}/base/wall-sign.png`, createWallSign(PixelCanvas, themeDef.id));
+
+    // Partitions (4)
+    writeAssetFile(
+      `${themeBase}/partitions/glass-wall-left.png`,
+      createGlassWall(PixelCanvas, themeDef.id, 'left'),
+    );
+    writeAssetFile(
+      `${themeBase}/partitions/glass-wall-right.png`,
+      createGlassWall(PixelCanvas, themeDef.id, 'right'),
+    );
+    writeAssetFile(
+      `${themeBase}/partitions/partition-low-left.png`,
+      createLowPartition(PixelCanvas, themeDef.id, 'left'),
+    );
+    writeAssetFile(
+      `${themeBase}/partitions/partition-low-right.png`,
+      createLowPartition(PixelCanvas, themeDef.id, 'right'),
+    );
+
+    // Doors (3 frames)
+    writeAssetFile(
+      `${themeBase}/doors/glass-door-closed.png`,
+      createGlassDoorFrame(PixelCanvas, themeDef.id, 'closed'),
+    );
+    writeAssetFile(
+      `${themeBase}/doors/glass-door-half.png`,
+      createGlassDoorFrame(PixelCanvas, themeDef.id, 'half'),
+    );
+    writeAssetFile(
+      `${themeBase}/doors/glass-door-open.png`,
+      createGlassDoorFrame(PixelCanvas, themeDef.id, 'open'),
+    );
+
+    // Furniture (6)
     writeAssetFile(`${themeBase}/furniture/desk-idle.png`, themeDef.render.deskIdle());
     writeAssetFile(`${themeBase}/furniture/desk-working.png`, themeDef.render.deskWorking());
     writeAssetFile(`${themeBase}/furniture/desk-alert.png`, themeDef.render.deskAlert());
+    writeAssetFile(
+      `${themeBase}/furniture/desk-ceo-idle.png`,
+      createCeoExecutiveDesk(PixelCanvas, themeDef.id, 'idle'),
+    );
+    writeAssetFile(
+      `${themeBase}/furniture/desk-ceo-working.png`,
+      createCeoExecutiveDesk(PixelCanvas, themeDef.id, 'working'),
+    );
+    writeAssetFile(
+      `${themeBase}/furniture/desk-ceo-alert.png`,
+      createCeoExecutiveDesk(PixelCanvas, themeDef.id, 'alert'),
+    );
+
+    // Props (8)
     writeAssetFile(`${themeBase}/props/server-rack.png`, themeDef.render.serverRack());
     writeAssetFile(`${themeBase}/props/plant.png`, themeDef.render.plant());
     writeAssetFile(`${themeBase}/props/coffee-station.png`, themeDef.render.coffeeStation());
     writeAssetFile(
+      `${themeBase}/props/whiteboard-kanban.png`,
+      createWhiteboardKanban(PixelCanvas, themeDef.id),
+    );
+    writeAssetFile(
+      `${themeBase}/props/whiteboard-wireframe.png`,
+      createWhiteboardWireframe(PixelCanvas, themeDef.id),
+    );
+    writeAssetFile(
+      `${themeBase}/props/blueprint-board.png`,
+      createBlueprintBoard(PixelCanvas, themeDef.id),
+    );
+    writeAssetFile(
+      `${themeBase}/props/water-cooler.png`,
+      createWaterCooler(PixelCanvas, themeDef.id),
+    );
+    writeAssetFile(
+      `${themeBase}/props/trophy-shelf.png`,
+      createTrophyShelf(PixelCanvas, themeDef.id),
+    );
+
+    writeAssetFile(
       `${themeBase}/theme.manifest.json`,
       Buffer.from(`${JSON.stringify(buildThemeManifest(themeDef), null, 2)}\n`, 'utf8'),
     );
-    fileCount += 10;
+    fileCount += 28;
   }
 
   // 2. Characters (9 roles + default, 4 poses each)

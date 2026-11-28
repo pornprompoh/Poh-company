@@ -35,7 +35,7 @@ const ROLE_SHORT_LABELS: Readonly<Record<string, string>> = {
   devops_release: 'DEVOPS',
 };
 
-const WALK_SPEED_TILES_PER_SEC = 2.8;
+const WALK_SPEED_TILES_PER_SEC = 3.6;
 const DELIVER_PAUSE_SEC = 0.35;
 const CELEBRATE_DURATION_SEC = 1.6;
 const DEFAULT_CHARACTER_ANCHOR: OfficeAnchor = { x: 0.5, y: 0.85 };
@@ -71,10 +71,6 @@ function getShortLabel(agent: Agent): string {
 
 export class AgentSprite {
   public readonly container: Container;
-  /**
-   * Mounted by OfficeScene into `overlayLabelLayer` (top-most layer)
-   * so role badges are never clipped by desks, walls, props, or other sprites.
-   */
   public readonly labelContainer: Container;
   public readonly agent: Agent;
   public readonly homePosition: DeskPosition;
@@ -109,7 +105,9 @@ export class AgentSprite {
   private facingDir: 1 | -1 = 1;
 
   private handoffPhase: HandoffPhase = 'none';
-  private handoffTargetPos: DeskPosition | null = null;
+  private forwardWaypoints: DeskPosition[] = [];
+  private returnWaypoints: DeskPosition[] = [];
+  private activeWaypointIndex = 0;
   private handoffWaitSec = 0;
   private onHandoffDelivered: (() => void) | null = null;
 
@@ -185,10 +183,11 @@ export class AgentSprite {
     return { ...this.currentGridPos };
   }
 
-  public getHandoffTargetGridPosition(): DeskPosition | null {
-    return this.handoffPhase === 'to_target' && this.handoffTargetPos !== null
-      ? { ...this.handoffTargetPos }
-      : null;
+  public getRemainingHandoffWaypoints(): readonly DeskPosition[] {
+    if (this.handoffPhase !== 'to_target') {
+      return [];
+    }
+    return this.forwardWaypoints.slice(this.activeWaypointIndex);
   }
 
   public setState(nextState: AgentVisualState, message?: string): void {
@@ -199,7 +198,9 @@ export class AgentSprite {
 
     if (nextState !== 'walk_handoff') {
       this.handoffPhase = 'none';
-      this.handoffTargetPos = null;
+      this.forwardWaypoints = [];
+      this.returnWaypoints = [];
+      this.activeWaypointIndex = 0;
       this.onHandoffDelivered = null;
       this.packetLayer.visible = false;
       this.facingDir = 1;
@@ -212,26 +213,49 @@ export class AgentSprite {
     this.redrawStatusVisuals();
   }
 
+  /**
+   * Starts a multi-waypoint corridor walk handoff (or single target fallback),
+   * delivering the handoff packet at the final waypoint and walking back along the reverse corridor path.
+   */
   public startWalkHandoff(
-    targetDeskPos: DeskPosition,
+    targetOrWaypoints: DeskPosition | readonly DeskPosition[],
     message?: string,
     onDelivered?: () => void,
   ): void {
-    const standPos: DeskPosition = {
-      x: targetDeskPos.x - 0.35,
-      y: targetDeskPos.y + 0.35,
-    };
+    const rawList: readonly DeskPosition[] = Array.isArray(targetOrWaypoints)
+      ? targetOrWaypoints
+      : [
+          {
+            x: (targetOrWaypoints as DeskPosition).x - 0.35,
+            y: (targetOrWaypoints as DeskPosition).y + 0.35,
+          },
+        ];
+
+    const forward = rawList.map((pt) => ({ x: pt.x, y: pt.y }));
+    if (forward.length === 0) {
+      this.setState('idle', message);
+      onDelivered?.();
+      return;
+    }
+
+    const reversePath = [...forward].slice(0, -1).reverse();
+    reversePath.push({ ...this.homePosition });
 
     this.state = 'walk_handoff';
     if (message !== undefined) {
       this.lastMessage = message;
     }
-    this.handoffTargetPos = standPos;
+    this.forwardWaypoints = forward;
+    this.returnWaypoints = reversePath;
+    this.activeWaypointIndex = 0;
     this.handoffPhase = 'to_target';
     this.handoffWaitSec = 0;
     this.onHandoffDelivered = onDelivered ?? null;
     this.packetLayer.visible = true;
-    this.updateFacingToward(standPos);
+    const firstWaypoint = forward[0];
+    if (firstWaypoint !== undefined) {
+      this.updateFacingToward(firstWaypoint);
+    }
     this.syncCharacterPoseTexture();
     this.redrawStatusVisuals();
   }
@@ -279,10 +303,11 @@ export class AgentSprite {
   }
 
   public destroy(): void {
+    const destroyOpts = { children: true, texture: false, textureSource: false } as const;
     this.labelContainer.removeFromParent();
-    this.labelContainer.destroy({ children: true });
+    this.labelContainer.destroy(destroyOpts);
     this.container.removeFromParent();
-    this.container.destroy({ children: true });
+    this.container.destroy(destroyOpts);
   }
 
   private renderShadow(): void {
@@ -446,7 +471,6 @@ export class AgentSprite {
   private redrawStatusVisuals(): void {
     const pulse = 0.5 + 0.5 * Math.sin(this.elapsedSec * 5);
 
-    // 1. Floor status ring
     this.ringLayer.clear();
     if (this.state === 'working') {
       this.ringLayer
@@ -463,7 +487,6 @@ export class AgentSprite {
         .stroke({ color: 0x22d3ee, width: 1.5, alpha: 0.65 });
     }
 
-    // 2. Overlay label status dot
     if (this.labelStatusDot !== null) {
       this.labelStatusDot.clear();
       const dotColor =
@@ -479,7 +502,6 @@ export class AgentSprite {
       this.labelStatusDot.circle(0, 0, 2.5).fill({ color: dotColor, alpha: 0.95 });
     }
 
-    // 3. Overhead FX status bubble (prefer pixel art PNGs, safe Graphics fallback)
     this.fallbackBubbleGraphics.clear();
     if (this.statusBubbleSprite !== null) {
       this.statusBubbleSprite.visible = false;
@@ -543,16 +565,15 @@ export class AgentSprite {
   }
 
   private tickWalkHandoff(deltaSec: number): void {
-    if (this.handoffPhase === 'to_target' && this.handoffTargetPos !== null) {
-      this.updateFacingToward(this.handoffTargetPos);
-      const arrived = this.stepTowards(this.handoffTargetPos, deltaSec);
-      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 4.2;
+    if (this.handoffPhase === 'to_target') {
+      const arrivedAll = this.advanceAlongWaypoints(this.forwardWaypoints, deltaSec);
+      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 4.0;
       this.bodyLayer.y = bounce;
       this.packetLayer.y = bounce;
       this.statusBubbleLayer.y = bounce;
-      this.syncScreenPosition(22);
+      this.syncScreenPosition(18);
 
-      if (arrived) {
+      if (arrivedAll) {
         this.handoffPhase = 'delivering';
         this.handoffWaitSec = DELIVER_PAUSE_SEC;
         this.packetLayer.visible = false;
@@ -565,14 +586,14 @@ export class AgentSprite {
       this.bodyLayer.y = 0;
       if (this.handoffWaitSec <= 0) {
         this.handoffPhase = 'returning';
+        this.activeWaypointIndex = 0;
       }
     } else if (this.handoffPhase === 'returning') {
-      this.updateFacingToward(this.homePosition);
-      const arrivedHome = this.stepTowards(this.homePosition, deltaSec);
+      const arrivedHome = this.advanceAlongWaypoints(this.returnWaypoints, deltaSec);
       const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 3.2;
       this.bodyLayer.y = bounce;
       this.statusBubbleLayer.y = bounce;
-      this.syncScreenPosition(22);
+      this.syncScreenPosition(18);
 
       if (arrivedHome) {
         this.setState('idle');
@@ -582,28 +603,43 @@ export class AgentSprite {
     this.redrawStatusVisuals();
   }
 
-  private stepTowards(target: DeskPosition, deltaSec: number): boolean {
-    const dx = target.x - this.currentGridPos.x;
-    const dy = target.y - this.currentGridPos.y;
-    const dist = Math.hypot(dx, dy);
-    const maxStep = WALK_SPEED_TILES_PER_SEC * deltaSec;
+  /**
+   * Advances smoothly at constant speed across multi-segment corridor waypoints within a single frame.
+   */
+  private advanceAlongWaypoints(waypoints: readonly DeskPosition[], deltaSec: number): boolean {
+    let remainingBudget = WALK_SPEED_TILES_PER_SEC * deltaSec;
 
-    if (dist <= maxStep || dist < 0.02) {
-      this.currentGridPos = { ...target };
-      return true;
+    while (this.activeWaypointIndex < waypoints.length) {
+      const target = waypoints[this.activeWaypointIndex];
+      if (target === undefined) {
+        return true;
+      }
+
+      this.updateFacingToward(target);
+      const dx = target.x - this.currentGridPos.x;
+      const dy = target.y - this.currentGridPos.y;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist <= remainingBudget || dist < 0.02) {
+        this.currentGridPos = { x: target.x, y: target.y };
+        remainingBudget = Math.max(0, remainingBudget - dist);
+        this.activeWaypointIndex += 1;
+        continue;
+      }
+
+      this.currentGridPos = {
+        x: this.currentGridPos.x + (dx / dist) * remainingBudget,
+        y: this.currentGridPos.y + (dy / dist) * remainingBudget,
+      };
+      return false;
     }
 
-    this.currentGridPos = {
-      x: this.currentGridPos.x + (dx / dist) * maxStep,
-      y: this.currentGridPos.y + (dy / dist) * maxStep,
-    };
-    return false;
+    return true;
   }
 
   private syncScreenPosition(depthOffset: number): void {
     const iso = gridToIso(this.currentGridPos.x, this.currentGridPos.y);
     const isAtDesk = this.state !== 'walk_handoff';
-    // Stand/sit slightly front-right of workstation so both glowing monitor and character are clear
     const posX = iso.x + (isAtDesk ? 12 : 0);
     const posY = iso.y + (isAtDesk ? 10 : 6);
     const zIndex = computeIsoDepth(this.currentGridPos.x, this.currentGridPos.y, depthOffset);
@@ -611,7 +647,6 @@ export class AgentSprite {
     this.container.position.set(posX, posY);
     this.container.zIndex = zIndex;
 
-    // Role label sits on overlayLabelLayer right beneath workstation/feet so nothing clips it
     this.labelContainer.position.set(iso.x, iso.y + 26);
     this.labelContainer.zIndex = zIndex;
   }
