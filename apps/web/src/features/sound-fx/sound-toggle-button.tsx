@@ -1,5 +1,6 @@
 import { Volume2, VolumeX } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { bgmPlayer } from '@/features/sound-fx/bgm-player';
 import { soundFxController } from '@/features/sound-fx/sound-fx-engine';
 import {
   toggleSoundEnabled,
@@ -13,6 +14,7 @@ export function SoundToggleButton() {
   const handleToggle = (): void => {
     const nextEnabled = toggleSoundEnabled();
     if (nextEnabled) {
+      void bgmPlayer.unlock();
       void soundFxController.play('ui:toggle', { bypassCooldown: true });
     }
   };
@@ -24,9 +26,9 @@ export function SoundToggleButton() {
       size="icon"
       data-sound-toggle="true"
       onClick={handleToggle}
-      aria-label={enabled ? 'Mute sound effects' : 'Enable sound effects'}
+      aria-label={enabled ? 'Mute all audio (SFX & BGM)' : 'Enable all audio (SFX & BGM)'}
       aria-pressed={enabled}
-      title={enabled ? 'Sound FX: ON (Click to mute)' : 'Sound FX: Muted (Click to enable)'}
+      title={enabled ? 'Audio (SFX & BGM): ON (Click to mute)' : 'Audio (SFX & BGM): Muted (Click to enable)'}
       className={cn(
         'h-8 w-8 transition-colors',
         enabled

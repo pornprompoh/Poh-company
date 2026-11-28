@@ -1,4 +1,4 @@
-import { Database, Play, ShieldCheck, User, Volume2, VolumeX } from 'lucide-react';
+import { Database, Music, Play, ShieldCheck, User, Volume2, VolumeX } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { Badge } from '@/components/ui/badge';
@@ -14,10 +14,15 @@ import {
   type OfficeThemeId,
 } from '@/features/office-canvas';
 import {
+  BGM_TRACK_CATALOG,
   SOUND_CUE_CATALOG,
+  bgmPlayer,
+  getBgmTrackMeta,
   soundFxController,
   updateSoundPreferences,
+  useBgmPlaybackState,
   useSoundPreferences,
+  type BgmTrackId,
   type SoundCueCategory,
   type SoundCueKey,
 } from '@/features/sound-fx';
@@ -44,10 +49,12 @@ export function Settings() {
   const { user } = useAuth();
   const { workers } = useWorkersRealtime();
   const soundPrefs = useSoundPreferences();
+  const bgmPlayback = useBgmPlaybackState();
   const [previewThemeId, setPreviewThemeId] = useState<OfficeThemeId>(
     () => getStoredCompanyThemeId('software-house') ?? DEFAULT_OFFICE_THEME_ID,
   );
   const [lastPlayedCue, setLastPlayedCue] = useState<SoundCueKey | null>(null);
+  const selectedBgmTrack = getBgmTrackMeta(soundPrefs.bgmTrackId);
 
   const localOllamaModels = useMemo<string[]>(() => {
     const models = new Set<string>();
@@ -64,6 +71,7 @@ export function Settings() {
   const handleToggleMasterSound = (): void => {
     const next = updateSoundPreferences({ enabled: !soundPrefs.enabled });
     if (next.enabled) {
+      void bgmPlayer.unlock();
       void soundFxController.play('ui:toggle', { bypassCooldown: true });
     }
   };
@@ -74,6 +82,37 @@ export function Settings() {
       void soundFxController.play('ui:click', { bypassCooldown: true });
     }
   };
+
+  const handleToggleBgm = (): void => {
+    const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+    if (next.enabled && next.bgmEnabled) {
+      void bgmPlayer.unlock();
+    }
+    if (next.enabled) {
+      void soundFxController.play('ui:click', { bypassCooldown: true });
+    }
+  };
+
+  const handleSelectBgmTrack = (trackId: BgmTrackId): void => {
+    void bgmPlayer.unlock();
+    updateSoundPreferences({ bgmTrackId: trackId });
+    if (soundPrefs.enabled) {
+      void soundFxController.play('ui:click', { bypassCooldown: true });
+    }
+  };
+
+  const bgmStatusLabel = !soundPrefs.enabled
+    ? 'Muted'
+    : !soundPrefs.bgmEnabled
+      ? 'Paused'
+      : bgmPlayback.status === 'playing'
+        ? `Playing · ${selectedBgmTrack.title}`
+        : bgmPlayback.status === 'loading'
+          ? `Loading · ${selectedBgmTrack.title}`
+          : `Ready · ${selectedBgmTrack.title}`;
+
+  const isBgmActivePlaying =
+    soundPrefs.enabled && soundPrefs.bgmEnabled && bgmPlayback.status === 'playing';
 
   const handlePreviewCue = (cue: SoundCueKey): void => {
     setLastPlayedCue(cue);
@@ -192,6 +231,117 @@ export function Settings() {
             </CardContent>
           </Card>
         </div>
+
+        {/* Background Music (BGM) */}
+        <Card className="bg-zinc-900/60">
+          <CardHeader className="flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2.5">
+              <Music
+                className={cn(
+                  'h-4 w-4 shrink-0',
+                  isBgmActivePlaying ? 'text-emerald-400' : 'text-zinc-500',
+                )}
+              />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle>Background Music (BGM)</CardTitle>
+                  <Badge variant={isBgmActivePlaying ? 'online' : 'secondary'}>
+                    {bgmStatusLabel}
+                  </Badge>
+                </div>
+                {!soundPrefs.enabled && (
+                  <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
+                    Master sound is muted
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex w-44 items-center gap-2 text-xs">
+                <span className="shrink-0 text-zinc-400">BGM</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(soundPrefs.bgmVolume * 100)}
+                  onChange={(event) =>
+                    updateSoundPreferences({ bgmVolume: Number(event.target.value) / 100 })
+                  }
+                  aria-label="Background music volume"
+                  className="h-1.5 w-full accent-emerald-400 cursor-pointer"
+                />
+                <span className="w-8 shrink-0 text-right font-mono text-[11px] text-zinc-300">
+                  {Math.round(soundPrefs.bgmVolume * 100)}%
+                </span>
+              </div>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                onClick={handleToggleBgm}
+              >
+                {soundPrefs.bgmEnabled ? 'BGM ON' : 'BGM OFF'}
+              </Button>
+            </div>
+          </CardHeader>
+
+          <CardContent className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {BGM_TRACK_CATALOG.map((track) => {
+              const isSelected = track.id === soundPrefs.bgmTrackId;
+              const isTrackPlaying = isSelected && isBgmActivePlaying;
+
+              return (
+                <button
+                  key={track.id}
+                  type="button"
+                  onClick={() => handleSelectBgmTrack(track.id)}
+                  aria-pressed={isSelected}
+                  className={cn(
+                    'flex items-start justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                    isSelected
+                      ? 'border-emerald-500/50 bg-emerald-500/10 text-zinc-50'
+                      : 'border-zinc-800/80 bg-zinc-950/60 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900/70 hover:text-zinc-100',
+                  )}
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: track.accentHex }}
+                      />
+                      <span className="truncate text-xs font-medium">{track.title}</span>
+                    </div>
+                    <p className="truncate text-[11px] text-zinc-400">{track.mood}</p>
+                    <p className="font-mono text-[10px] text-zinc-500">
+                      {track.bpm} BPM · {Math.round(track.durationSec)}s loop
+                    </p>
+                  </div>
+
+                  <span
+                    className={cn(
+                      'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border',
+                      isTrackPlaying
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : isSelected
+                          ? 'border-zinc-700 bg-zinc-900 text-zinc-200'
+                          : 'border-zinc-800 bg-zinc-900/80 text-zinc-500',
+                    )}
+                  >
+                    {isTrackPlaying ? (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Music className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </CardContent>
+        </Card>
 
         {/* Multi-Theme Audio Soundboard */}
         <Card className="bg-zinc-900/60">

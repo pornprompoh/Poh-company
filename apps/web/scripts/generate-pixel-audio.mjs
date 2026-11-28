@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
  * Deterministic Pure Node.js 16-bit PCM WAV Synthesizer (Zero External Dependencies)
- * Generates cohesive multi-theme game SFX in apps/web/public/assets/audio/ for:
+ * Generates cohesive multi-theme game SFX & Seamless-Loop BGM in apps/web/public/assets/audio/ for:
  *   - themes/software-house/  (Clean 16-bit/32-bit Tech Studio)
  *   - themes/cyberpunk-lab/   (Synthwave Neon Sci-Fi)
  *   - themes/cozy-loft/       (Warm Lo-Fi Rhodes / Marimba)
  *   - ui/                     (Shared crisp UI sounds)
+ *   - bgm/                    (3 Bar-Aligned Seamless-Loop Background Music Tracks)
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -491,6 +492,518 @@ function buildCozyLoftAudio() {
 }
 
 // ============================================================================
+// SEAMLESS-LOOP BGM SYNTHESIS (8-Bar Bar-Aligned 16-bit Mono PCM WAV)
+// ============================================================================
+function midiToHz(midi) {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function addWrappedTone(buf, opts) {
+  const {
+    startSec = 0,
+    durationSec = 0.5,
+    freqStart = 440,
+    freqEnd = freqStart,
+    wave = 'sine',
+    gain = 0.2,
+    attackSec = 0.02,
+    releaseSec = Math.min(0.25, durationSec * 0.5),
+    detuneRatio = 0,
+    harmonic2 = 0,
+    harmonic3 = 0,
+    tremoloHz = 0,
+    tremoloDepth = 0,
+  } = opts;
+
+  const len = buf.length;
+  const startIdx = Math.floor(startSec * SAMPLE_RATE);
+  const totalSamples = Math.max(1, Math.ceil(durationSec * SAMPLE_RATE));
+  let phase1 = 0;
+  let phase2 = 0;
+
+  for (let n = 0; n < totalSamples; n += 1) {
+    const t = n / SAMPLE_RATE;
+    const progress = Math.min(1, t / durationSec);
+    const freq = freqStart * Math.pow(freqEnd / freqStart, progress);
+    phase1 += freq / SAMPLE_RATE;
+    phase2 += (freq * (1 + detuneRatio)) / SAMPLE_RATE;
+
+    let s = oscSample(wave, phase1);
+    if (detuneRatio !== 0) {
+      s = (s + oscSample(wave, phase2)) * 0.55;
+    }
+    if (harmonic2 > 0) {
+      s += oscSample('sine', phase1 * 2) * harmonic2;
+    }
+    if (harmonic3 > 0) {
+      s += oscSample('sine', phase1 * 3) * harmonic3;
+    }
+
+    let env = envelope(t, durationSec, attackSec, releaseSec);
+    if (tremoloHz > 0 && tremoloDepth > 0) {
+      env *= 1 - tremoloDepth * 0.5 * (1 - Math.cos(2 * Math.PI * tremoloHz * t));
+    }
+
+    const wrappedIdx = (((startIdx + n) % len) + len) % len;
+    buf[wrappedIdx] += s * gain * env;
+  }
+}
+
+function addWrappedNoise(buf, opts) {
+  const {
+    startSec = 0,
+    durationSec = 0.05,
+    gain = 0.06,
+    cutoffHz = 3200,
+    attackSec = 0.004,
+    releaseSec = 0.035,
+    seed = 777,
+  } = opts;
+
+  const rng = createRng(seed);
+  const len = buf.length;
+  const startIdx = Math.floor(startSec * SAMPLE_RATE);
+  const totalSamples = Math.max(1, Math.ceil(durationSec * SAMPLE_RATE));
+  const rc = 1 / (2 * Math.PI * Math.max(100, cutoffHz));
+  const dt = 1 / SAMPLE_RATE;
+  const alpha = dt / (rc + dt);
+  let lp = 0;
+
+  for (let n = 0; n < totalSamples; n += 1) {
+    const t = n / SAMPLE_RATE;
+    lp = lp + alpha * (rng() - lp);
+    const hp = rng() - lp; // Crisp soft brush/hi-hat shimmer
+    const env = envelope(t, durationSec, attackSec, releaseSec);
+    const wrappedIdx = (((startIdx + n) % len) + len) % len;
+    buf[wrappedIdx] += hp * gain * env;
+  }
+}
+
+function addWrappedSoftKick(buf, startSec, gain = 0.16) {
+  addWrappedTone(buf, {
+    startSec,
+    durationSec: 0.16,
+    freqStart: 108,
+    freqEnd: 48,
+    wave: 'sine',
+    gain,
+    attackSec: 0.006,
+    releaseSec: 0.13,
+  });
+}
+
+/**
+ * Circular 1-pole low-pass filter:
+ * Pre-warms filter state on the tail of the loop so sample[0] continues smoothly from sample[N-1]
+ * with zero loop-boundary step or click.
+ */
+function applyCircularLowPass(buf, cutoffHz) {
+  const rc = 1 / (2 * Math.PI * Math.max(100, cutoffHz));
+  const dt = 1 / SAMPLE_RATE;
+  const alpha = dt / (rc + dt);
+
+  // Pre-warm from the last ~0.5s of the buffer
+  const warmCount = Math.min(buf.length, Math.floor(SAMPLE_RATE * 0.5));
+  let state = 0;
+  for (let i = buf.length - warmCount; i < buf.length; i += 1) {
+    state = state + alpha * (buf[i] - state);
+  }
+  for (let i = 0; i < buf.length; i += 1) {
+    state = state + alpha * (buf[i] - state);
+    buf[i] = state;
+  }
+}
+
+function removeDcOffset(buf) {
+  let sum = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    sum += buf[i];
+  }
+  const mean = sum / buf.length;
+  for (let i = 0; i < buf.length; i += 1) {
+    buf[i] -= mean;
+  }
+}
+
+function buildStudioFocusBgm() {
+  // 96 BPM, 8 bars (32 beats) => exact 20.000s (441,000 samples)
+  const bpm = 96;
+  const beatSec = 60 / bpm;
+  const barSec = beatSec * 4;
+  const totalSamples = Math.round(barSec * 8 * SAMPLE_RATE);
+  const b = new Float32Array(totalSamples);
+
+  // Cmaj7 -> Am7 -> Fmaj7 -> G6 -> Cmaj7 -> Em7 -> Dm7 -> G9sus4
+  const chords = [
+    { bass: 48, notes: [60, 64, 67, 71] },
+    { bass: 45, notes: [57, 60, 64, 67] },
+    { bass: 41, notes: [53, 57, 60, 64] },
+    { bass: 43, notes: [55, 59, 62, 64] },
+    { bass: 48, notes: [60, 64, 67, 71] },
+    { bass: 40, notes: [52, 55, 59, 62] },
+    { bass: 38, notes: [50, 53, 57, 60] },
+    { bass: 43, notes: [55, 60, 62, 65] },
+  ];
+
+  // Sparse chill 16-bit bell melody [barIndex, beatOffset, midi, durationBeats]
+  const melody = [
+    [0, 0.5, 76, 1.2],
+    [0, 2.0, 74, 0.9],
+    [0, 3.0, 72, 1.3],
+    [1, 1.0, 71, 1.4],
+    [1, 3.0, 67, 1.2],
+    [2, 0.5, 69, 1.3],
+    [2, 2.0, 72, 1.1],
+    [2, 3.5, 74, 0.9],
+    [3, 1.0, 71, 1.8],
+    [4, 0.5, 76, 1.1],
+    [4, 2.0, 79, 1.2],
+    [4, 3.5, 76, 0.9],
+    [5, 1.0, 74, 1.4],
+    [5, 2.5, 71, 1.4],
+    [6, 0.5, 72, 1.2],
+    [6, 2.0, 69, 1.1],
+    [6, 3.25, 72, 1.0],
+    [7, 1.0, 74, 2.2],
+  ];
+
+  for (let bar = 0; bar < 8; bar += 1) {
+    const barStart = bar * barSec;
+    const chord = chords[bar];
+
+    // Electric piano warm sustained chord + gentle re-articulation on beat 2.5
+    chord.notes.forEach((midi, idx) => {
+      addWrappedTone(b, {
+        startSec: barStart + idx * 0.028,
+        durationSec: barSec * 0.98,
+        freqStart: midiToHz(midi),
+        wave: 'sine',
+        gain: 0.11,
+        harmonic2: 0.22,
+        harmonic3: 0.05,
+        attackSec: 0.035,
+        releaseSec: 0.65,
+        tremoloHz: 3.2,
+        tremoloDepth: 0.12,
+      });
+    });
+
+    // Smooth sub-bass root + soft fifth anticipation
+    addWrappedTone(b, {
+      startSec: barStart,
+      durationSec: beatSec * 2.8,
+      freqStart: midiToHz(chord.bass),
+      wave: 'sine',
+      gain: 0.22,
+      harmonic2: 0.1,
+      attackSec: 0.025,
+      releaseSec: 0.35,
+    });
+    addWrappedTone(b, {
+      startSec: barStart + beatSec * 3.0,
+      durationSec: beatSec * 0.95,
+      freqStart: midiToHz(chord.bass + 7),
+      wave: 'sine',
+      gain: 0.14,
+      attackSec: 0.02,
+      releaseSec: 0.22,
+    });
+
+    // Soft rhythmic pulse: feather kick + light off-beat tech hi-hat
+    addWrappedSoftKick(b, barStart, 0.14);
+    addWrappedSoftKick(b, barStart + beatSec * 2.5, 0.1);
+    for (let step = 0; step < 8; step += 1) {
+      if (step % 2 === 1) {
+        addWrappedNoise(b, {
+          startSec: barStart + step * (beatSec * 0.5),
+          durationSec: 0.04,
+          gain: step === 3 || step === 7 ? 0.045 : 0.03,
+          cutoffHz: 3600,
+          seed: 1000 + bar * 16 + step,
+        });
+      }
+    }
+  }
+
+  for (const [bar, beatOffset, midi, durBeats] of melody) {
+    addWrappedTone(b, {
+      startSec: bar * barSec + beatOffset * beatSec,
+      durationSec: durBeats * beatSec,
+      freqStart: midiToHz(midi),
+      wave: 'triangle',
+      gain: 0.095,
+      harmonic2: 0.18,
+      attackSec: 0.014,
+      releaseSec: durBeats * beatSec * 0.72,
+    });
+  }
+
+  applyCircularLowPass(b, 2700);
+  removeDcOffset(b);
+  return normalizeAndEncode(b, 0.48);
+}
+
+function buildNeonNightshiftBgm() {
+  // 100 BPM, 8 bars (32 beats) => exact 19.200s (423,360 samples)
+  const bpm = 100;
+  const beatSec = 60 / bpm;
+  const barSec = beatSec * 4;
+  const totalSamples = Math.round(barSec * 8 * SAMPLE_RATE);
+  const b = new Float32Array(totalSamples);
+
+  // Dm9 -> Bbmaj7 -> Cadd9 -> Am7 -> Dm9 -> Gm7 -> Bbmaj7 -> A7sus4
+  const chords = [
+    { bass: 38, pad: [50, 53, 57, 60, 64], arp: [62, 65, 69, 72] },
+    { bass: 34, pad: [46, 50, 53, 57], arp: [58, 62, 65, 69] },
+    { bass: 36, pad: [48, 52, 55, 62], arp: [60, 64, 67, 74] },
+    { bass: 33, pad: [45, 48, 52, 55], arp: [57, 60, 64, 67] },
+    { bass: 38, pad: [50, 53, 57, 60, 64], arp: [62, 65, 69, 76] },
+    { bass: 43, pad: [55, 58, 62, 65], arp: [67, 70, 74, 77] },
+    { bass: 34, pad: [46, 50, 53, 57], arp: [58, 62, 65, 72] },
+    { bass: 33, pad: [45, 50, 52, 55], arp: [57, 62, 64, 69] },
+  ];
+
+  for (let bar = 0; bar < 8; bar += 1) {
+    const barStart = bar * barSec;
+    const chord = chords[bar];
+
+    // Warm detuned synthwave pad (heavily filtered later for velvet warmth)
+    for (const midi of chord.pad) {
+      addWrappedTone(b, {
+        startSec: barStart,
+        durationSec: barSec * 1.06,
+        freqStart: midiToHz(midi),
+        wave: 'saw',
+        gain: 0.055,
+        detuneRatio: 0.0055,
+        attackSec: 0.28,
+        releaseSec: 0.55,
+      });
+    }
+
+    // Driving 8th-note smooth synth bass
+    for (let step = 0; step < 8; step += 1) {
+      const bassNote = step === 6 ? chord.bass + 12 : chord.bass;
+      addWrappedTone(b, {
+        startSec: barStart + step * (beatSec * 0.5),
+        durationSec: beatSec * 0.46,
+        freqStart: midiToHz(bassNote),
+        wave: 'triangle',
+        gain: step % 2 === 0 ? 0.19 : 0.14,
+        harmonic2: 0.2,
+        attackSec: 0.01,
+        releaseSec: 0.12,
+      });
+    }
+
+    // Dreamy sci-fi synth arpeggio (gentle 8th-note pattern)
+    const arpPattern = [0, 1, 2, 3, 2, 1, 3, 2];
+    for (let step = 0; step < 8; step += 1) {
+      const midi = chord.arp[arpPattern[step]];
+      addWrappedTone(b, {
+        startSec: barStart + step * (beatSec * 0.5),
+        durationSec: beatSec * 0.65,
+        freqStart: midiToHz(midi),
+        wave: 'saw',
+        gain: step % 2 === 0 ? 0.068 : 0.052,
+        detuneRatio: 0.004,
+        attackSec: 0.012,
+        releaseSec: beatSec * 0.45,
+      });
+    }
+
+    // Subtle neon pulse kick & airy hats
+    addWrappedSoftKick(b, barStart, 0.15);
+    addWrappedSoftKick(b, barStart + beatSec * 2, 0.13);
+    addWrappedNoise(b, {
+      startSec: barStart + beatSec,
+      durationSec: 0.055,
+      gain: 0.036,
+      cutoffHz: 2800,
+      seed: 2000 + bar * 4,
+    });
+    addWrappedNoise(b, {
+      startSec: barStart + beatSec * 3,
+      durationSec: 0.055,
+      gain: 0.038,
+      cutoffHz: 2800,
+      seed: 2001 + bar * 4,
+    });
+  }
+
+  applyCircularLowPass(b, 2100);
+  removeDcOffset(b);
+  return normalizeAndEncode(b, 0.49);
+}
+
+function buildWarmCoffeeLoftBgm() {
+  // 84 BPM, 8 bars (32 beats) => exact 22.857142...s (504,000 exact samples)
+  const bpm = 84;
+  const beatSec = 60 / bpm;
+  const barSec = beatSec * 4;
+  const totalSamples = Math.round(barSec * 8 * SAMPLE_RATE);
+  const b = new Float32Array(totalSamples);
+
+  // Fmaj7 -> Dm9 -> Gm7 -> C9 -> Fmaj7 -> Am7 -> Bbmaj7 -> C7sus4
+  const chords = [
+    { bass: 41, notes: [53, 57, 60, 64] },
+    { bass: 38, notes: [50, 53, 57, 60, 64] },
+    { bass: 43, notes: [55, 58, 62, 65] },
+    { bass: 36, notes: [48, 52, 58, 62] },
+    { bass: 41, notes: [53, 57, 60, 64] },
+    { bass: 45, notes: [57, 60, 64, 67] },
+    { bass: 34, notes: [46, 50, 53, 57] },
+    { bass: 36, notes: [48, 53, 55, 58] },
+  ];
+
+  // Cozy wooden marimba call-and-response [bar, beatOffset, midi, durationBeats]
+  const marimba = [
+    [0, 1.0, 69, 0.7],
+    [0, 1.75, 72, 0.8],
+    [0, 3.0, 74, 0.9],
+    [1, 1.5, 72, 0.8],
+    [1, 2.5, 69, 1.0],
+    [2, 1.0, 70, 0.7],
+    [2, 2.0, 74, 0.8],
+    [2, 3.25, 72, 0.8],
+    [3, 1.0, 67, 1.2],
+    [4, 0.75, 69, 0.7],
+    [4, 1.75, 72, 0.8],
+    [4, 3.0, 76, 1.0],
+    [5, 1.5, 74, 0.8],
+    [5, 2.5, 72, 0.9],
+    [6, 1.0, 70, 0.8],
+    [6, 2.25, 69, 0.9],
+    [7, 1.0, 67, 0.8],
+    [7, 2.5, 70, 1.1],
+  ];
+
+  for (let bar = 0; bar < 8; bar += 1) {
+    const barStart = bar * barSec;
+    const chord = chords[bar];
+
+    // Warm Rhodes chord strum on beat 1 and gentle comp on beat 3
+    chord.notes.forEach((midi, idx) => {
+      addWrappedTone(b, {
+        startSec: barStart + idx * 0.032,
+        durationSec: beatSec * 2.75,
+        freqStart: midiToHz(midi),
+        wave: 'sine',
+        gain: 0.115,
+        harmonic2: 0.18,
+        harmonic3: 0.04,
+        attackSec: 0.04,
+        releaseSec: 0.65,
+        tremoloHz: 2.6,
+        tremoloDepth: 0.14,
+      });
+      addWrappedTone(b, {
+        startSec: barStart + beatSec * 2.5 + idx * 0.025,
+        durationSec: beatSec * 1.6,
+        freqStart: midiToHz(midi),
+        wave: 'sine',
+        gain: 0.085,
+        harmonic2: 0.15,
+        attackSec: 0.035,
+        releaseSec: 0.5,
+      });
+    });
+
+    // Warm upright lo-fi bass
+    addWrappedTone(b, {
+      startSec: barStart,
+      durationSec: beatSec * 2.1,
+      freqStart: midiToHz(chord.bass),
+      wave: 'sine',
+      gain: 0.23,
+      harmonic2: 0.08,
+      attackSec: 0.022,
+      releaseSec: 0.4,
+    });
+    addWrappedTone(b, {
+      startSec: barStart + beatSec * 2.5,
+      durationSec: beatSec * 1.3,
+      freqStart: midiToHz(chord.bass + 7),
+      wave: 'sine',
+      gain: 0.16,
+      attackSec: 0.02,
+      releaseSec: 0.32,
+    });
+
+    // Soft cafe brush on beats 2 & 4 + warm kick on 1
+    addWrappedSoftKick(b, barStart, 0.13);
+    addWrappedNoise(b, {
+      startSec: barStart + beatSec,
+      durationSec: 0.085,
+      gain: 0.034,
+      cutoffHz: 2100,
+      attackSec: 0.012,
+      releaseSec: 0.06,
+      seed: 3000 + bar * 4,
+    });
+    addWrappedNoise(b, {
+      startSec: barStart + beatSec * 3,
+      durationSec: 0.085,
+      gain: 0.036,
+      cutoffHz: 2100,
+      attackSec: 0.012,
+      releaseSec: 0.06,
+      seed: 3001 + bar * 4,
+    });
+  }
+
+  for (const [bar, beatOffset, midi, durBeats] of marimba) {
+    addWrappedTone(b, {
+      startSec: bar * barSec + beatOffset * beatSec,
+      durationSec: durBeats * beatSec,
+      freqStart: midiToHz(midi),
+      wave: 'sine',
+      gain: 0.11,
+      harmonic3: 0.14,
+      attackSec: 0.008,
+      releaseSec: durBeats * beatSec * 0.8,
+    });
+  }
+
+  applyCircularLowPass(b, 2350);
+  removeDcOffset(b);
+  return normalizeAndEncode(b, 0.48);
+}
+
+const BGM_TRACKS = [
+  {
+    id: 'studio-focus',
+    title: 'Studio Focus',
+    mood: 'Chill 16-bit Tech Lo-Fi',
+    bpm: 96,
+    bars: 8,
+    durationSec: 20.0,
+    file: 'studio-focus.wav',
+    build: buildStudioFocusBgm,
+  },
+  {
+    id: 'neon-nightshift',
+    title: 'Neon Nightshift',
+    mood: 'Smooth Synthwave Night',
+    bpm: 100,
+    bars: 8,
+    durationSec: 19.2,
+    file: 'neon-nightshift.wav',
+    build: buildNeonNightshiftBgm,
+  },
+  {
+    id: 'warm-coffee-loft',
+    title: 'Warm Coffee Loft',
+    mood: 'Cozy Warm Lo-Fi',
+    bpm: 84,
+    bars: 8,
+    durationSec: 22.86,
+    file: 'warm-coffee-loft.wav',
+    build: buildWarmCoffeeLoftBgm,
+  },
+];
+
+// ============================================================================
 // GLOBAL UI SOUNDS (Shared Across Themes)
 // ============================================================================
 function buildGlobalUiAudio() {
@@ -537,9 +1050,9 @@ function writeAudioFile(relativePath, buffer) {
 }
 
 function buildAudioReadmeMarkdown() {
-  return `# Poh-company Multi-Theme Pixel Audio Assets
+  return `# Poh-company Multi-Theme Pixel Audio & BGM Assets
 
-โฟลเดอร์นี้เก็บไฟล์เสียง **16-bit Mono PCM \`.wav\` (22050 Hz)** ที่สังเคราะห์ภายในโปรเจกต์ทั้งหมดด้วย Pure Node.js โดยจัดโครงสร้างแยกตามธีมฐานเหมือนฝั่งรูปภาพ (\`public/assets/office/\`) เพื่อให้หาง่าย, เปลี่ยนไฟล์ทับเองได้ทันที และรองรับการเพิ่มธีมเสียงใหม่ในอนาคต
+โฟลเดอร์นี้เก็บไฟล์เสียง **16-bit Mono PCM \`.wav\` (22050 Hz)** ที่สังเคราะห์ภายในโปรเจกต์ทั้งหมดด้วย Pure Node.js โดยจัดโครงสร้างแยกชัดเจนระหว่าง **เพลงประกอบ (BGM)**, **SFX แยกตามธีมฐาน** และ **UI SFX** เพื่อให้หาง่าย, เปลี่ยนไฟล์ทับเองได้ทันที และเพิ่มเพลงหรือธีมใหม่ได้ในอนาคต
 
 ---
 
@@ -548,10 +1061,15 @@ function buildAudioReadmeMarkdown() {
 \`\`\`text
 apps/web/public/assets/audio/
 ├── README.md
+├── bgm/                             # เพลงประกอบแบบ Bar-Aligned Seamless Loop
+│   ├── bgm.manifest.json
+│   ├── studio-focus.wav             # Studio Focus — Chill 16-bit Tech Lo-Fi (96 BPM)
+│   ├── neon-nightshift.wav          # Neon Nightshift — Smooth Synthwave Night (100 BPM)
+│   └── warm-coffee-loft.wav         # Warm Coffee Loft — Cozy Warm Lo-Fi (84 BPM)
 ├── themes/
-│   ├── software-house/        # โทน Clean Tech Studio (ค่าเริ่มต้น)
-│   ├── cyberpunk-lab/         # โทน Synthwave Neon Sci-Fi
-│   └── cozy-loft/             # โทน Warm Lo-Fi Rhodes / Marimba
+│   ├── software-house/              # โทน Clean Tech Studio (ค่าเริ่มต้น)
+│   ├── cyberpunk-lab/               # โทน Synthwave Neon Sci-Fi
+│   └── cozy-loft/                   # โทน Warm Lo-Fi Rhodes / Marimba
 │       ├── audio.manifest.json
 │       ├── intro/
 │       │   └── startup-intro.wav
@@ -576,7 +1094,20 @@ apps/web/public/assets/audio/
 
 ---
 
-## รายการ Sound Cue ทั้งหมด
+## เพลงประกอบ (Background Music / BGM)
+
+| Track ID | Title | Mood | BPM | Loop Length | File |
+| --- | --- | --- | --- | --- | --- |
+| \`studio-focus\` | Studio Focus | Chill 16-bit Tech Lo-Fi | 96 | 20.0s (8 bars) | \`bgm/studio-focus.wav\` |
+| \`neon-nightshift\` | Neon Nightshift | Smooth Synthwave Night | 100 | 19.2s (8 bars) | \`bgm/neon-nightshift.wav\` |
+| \`warm-coffee-loft\` | Warm Coffee Loft | Cozy Warm Lo-Fi | 84 | 22.86s (8 bars) | \`bgm/warm-coffee-loft.wav\` |
+
+- เล่นวนต่อเนื่องแบบ **Gapless Loop** ข้ามทุกหน้า (\`Dashboard\`, \`CompanyRoom\`, \`Settings\`) ผ่าน Web Audio API
+- เลือกเปลี่ยนเพลง, เปิด/ปิด BGM และปรับระดับเสียงแยกจาก SFX ได้ที่หน้า \`Settings\` (และปิดเสียงรวมทั้งหมดได้จากปุ่มลำโพงบน Topbar)
+
+---
+
+## รายการ Sound Cue (SFX) ทั้งหมด
 
 | Cue Key | Relative Path | จังหวะที่เล่น |
 | --- | --- | --- |
@@ -597,10 +1128,12 @@ apps/web/public/assets/audio/
 
 ---
 
-## วิธีเปลี่ยนไฟล์เสียงเอง & เพิ่มธีมเสียงใหม่
-1. **เปลี่ยนเสียงเอง (Drop-in):** นำไฟล์ \`.wav\` (แนะนำ 16-bit PCM, 22050 Hz หรือ 44100 Hz) มาวางทับชื่อไฟล์เดิมได้เลย เช่น เปลี่ยนเสียงอินโทรของธีมหลักที่ \`themes/software-house/intro/startup-intro.wav\` แล้วรีเฟรชหน้าเว็บ
-2. **รีเจนชุดเสียงมาตรฐานกลับมา:** รัน \`pnpm --filter @poh-company/web assets:audio\`
-3. **เพิ่มธีมเสียงใหม่ในอนาคต:** คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\` ให้ชื่อตรงกับ \`OfficeThemeId\` ใน \`office-theme-registry.ts\` ระบบจะโหลดเสียงของธีมใหม่อัตโนมัติทันที
+## วิธีเปลี่ยนไฟล์เสียง/เพลงเอง & เพิ่มรายการใหม่
+1. **เปลี่ยนไฟล์เพลง BGM เอง (Drop-in):** นำไฟล์ \`.wav\` (แนะนำแบบ Seamless Loop 16-bit PCM) มาวางทับไฟล์เดิมใน \`bgm/\` เช่น \`bgm/studio-focus.wav\` แล้วรีเฟรชหน้าเว็บ
+2. **เพิ่มเพลง BGM ใหม่:** วางไฟล์ \`.wav\` ใหม่ใน \`bgm/\` แล้วเพิ่มเมทาดาตาใน \`apps/web/src/features/sound-fx/bgm-registry.ts\` (และอัปเดต \`bgm/bgm.manifest.json\`)
+3. **เปลี่ยนเสียง SFX เอง (Drop-in):** นำไฟล์ \`.wav\` มาวางทับชื่อไฟล์เดิมใน \`themes/<theme-id>/...\` แล้วรีเฟรชหน้าเว็บ
+4. **รีเจนชุดเสียงและเพลงมาตรฐานกลับมา:** รัน \`pnpm --filter @poh-company/web assets:audio\`
+5. **เพิ่มธีมเสียง SFX ใหม่ในอนาคต:** คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\` ให้ชื่อตรงกับ \`OfficeThemeId\` ใน \`office-theme-registry.ts\` ระบบจะโหลดเสียงของธีมใหม่อัตโนมัติทันที
 `;
 }
 
@@ -633,10 +1166,35 @@ function main() {
     wavCount += 1;
   }
 
+  let bgmCount = 0;
+  for (const track of BGM_TRACKS) {
+    writeAudioFile(`bgm/${track.file}`, track.build());
+    bgmCount += 1;
+    wavCount += 1;
+  }
+
+  const bgmManifest = {
+    version: 1,
+    sampleRate: SAMPLE_RATE,
+    tracks: BGM_TRACKS.map(({ id, title, mood, bpm, bars, durationSec, file }) => ({
+      id,
+      title,
+      mood,
+      bpm,
+      bars,
+      durationSec,
+      file,
+    })),
+  };
+  writeAudioFile(
+    'bgm/bgm.manifest.json',
+    Buffer.from(`${JSON.stringify(bgmManifest, null, 2)}\n`, 'utf8'),
+  );
+
   writeAudioFile('README.md', Buffer.from(buildAudioReadmeMarkdown(), 'utf8'));
 
   console.log(
-    `[assets:audio] Generated ${wavCount} PCM WAV files across ${AUDIO_THEMES.length} themes + ui/ + manifests + README.md in ${OUTPUT_ROOT}`,
+    `[assets:audio] Generated ${wavCount} PCM WAV files (${AUDIO_THEMES.length} themes + ui/ + ${bgmCount} BGM loops) + manifests + README.md in ${OUTPUT_ROOT}`,
   );
 }
 

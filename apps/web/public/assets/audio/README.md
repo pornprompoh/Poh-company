@@ -1,6 +1,6 @@
-# Poh-company Multi-Theme Pixel Audio Assets
+# Poh-company Multi-Theme Pixel Audio & BGM Assets
 
-โฟลเดอร์นี้เก็บไฟล์เสียง **16-bit Mono PCM `.wav` (22050 Hz)** ที่สังเคราะห์ภายในโปรเจกต์ทั้งหมดด้วย Pure Node.js โดยจัดโครงสร้างแยกตามธีมฐานเหมือนฝั่งรูปภาพ (`public/assets/office/`) เพื่อให้หาง่าย, เปลี่ยนไฟล์ทับเองได้ทันที และรองรับการเพิ่มธีมเสียงใหม่ในอนาคต
+โฟลเดอร์นี้เก็บไฟล์เสียง **16-bit Mono PCM `.wav` (22050 Hz)** ที่สังเคราะห์ภายในโปรเจกต์ทั้งหมดด้วย Pure Node.js โดยจัดโครงสร้างแยกชัดเจนระหว่าง **เพลงประกอบ (BGM)**, **SFX แยกตามธีมฐาน** และ **UI SFX** เพื่อให้หาง่าย, เปลี่ยนไฟล์ทับเองได้ทันที และเพิ่มเพลงหรือธีมใหม่ได้ในอนาคต
 
 ---
 
@@ -9,10 +9,15 @@
 ```text
 apps/web/public/assets/audio/
 ├── README.md
+├── bgm/                             # เพลงประกอบแบบ Bar-Aligned Seamless Loop
+│   ├── bgm.manifest.json
+│   ├── studio-focus.wav             # Studio Focus — Chill 16-bit Tech Lo-Fi (96 BPM)
+│   ├── neon-nightshift.wav          # Neon Nightshift — Smooth Synthwave Night (100 BPM)
+│   └── warm-coffee-loft.wav         # Warm Coffee Loft — Cozy Warm Lo-Fi (84 BPM)
 ├── themes/
-│   ├── software-house/        # โทน Clean Tech Studio (ค่าเริ่มต้น)
-│   ├── cyberpunk-lab/         # โทน Synthwave Neon Sci-Fi
-│   └── cozy-loft/             # โทน Warm Lo-Fi Rhodes / Marimba
+│   ├── software-house/              # โทน Clean Tech Studio (ค่าเริ่มต้น)
+│   ├── cyberpunk-lab/               # โทน Synthwave Neon Sci-Fi
+│   └── cozy-loft/                   # โทน Warm Lo-Fi Rhodes / Marimba
 │       ├── audio.manifest.json
 │       ├── intro/
 │       │   └── startup-intro.wav
@@ -37,7 +42,20 @@ apps/web/public/assets/audio/
 
 ---
 
-## รายการ Sound Cue ทั้งหมด
+## เพลงประกอบ (Background Music / BGM)
+
+| Track ID | Title | Mood | BPM | Loop Length | File |
+| --- | --- | --- | --- | --- | --- |
+| `studio-focus` | Studio Focus | Chill 16-bit Tech Lo-Fi | 96 | 20.0s (8 bars) | `bgm/studio-focus.wav` |
+| `neon-nightshift` | Neon Nightshift | Smooth Synthwave Night | 100 | 19.2s (8 bars) | `bgm/neon-nightshift.wav` |
+| `warm-coffee-loft` | Warm Coffee Loft | Cozy Warm Lo-Fi | 84 | 22.86s (8 bars) | `bgm/warm-coffee-loft.wav` |
+
+- เล่นวนต่อเนื่องแบบ **Gapless Loop** ข้ามทุกหน้า (`Dashboard`, `CompanyRoom`, `Settings`) ผ่าน Web Audio API
+- เลือกเปลี่ยนเพลง, เปิด/ปิด BGM และปรับระดับเสียงแยกจาก SFX ได้ที่หน้า `Settings` (และปิดเสียงรวมทั้งหมดได้จากปุ่มลำโพงบน Topbar)
+
+---
+
+## รายการ Sound Cue (SFX) ทั้งหมด
 
 | Cue Key | Relative Path | จังหวะที่เล่น |
 | --- | --- | --- |
@@ -58,7 +76,9 @@ apps/web/public/assets/audio/
 
 ---
 
-## วิธีเปลี่ยนไฟล์เสียงเอง & เพิ่มธีมเสียงใหม่
-1. **เปลี่ยนเสียงเอง (Drop-in):** นำไฟล์ `.wav` (แนะนำ 16-bit PCM, 22050 Hz หรือ 44100 Hz) มาวางทับชื่อไฟล์เดิมได้เลย เช่น เปลี่ยนเสียงอินโทรของธีมหลักที่ `themes/software-house/intro/startup-intro.wav` แล้วรีเฟรชหน้าเว็บ
-2. **รีเจนชุดเสียงมาตรฐานกลับมา:** รัน `pnpm --filter @poh-company/web assets:audio`
-3. **เพิ่มธีมเสียงใหม่ในอนาคต:** คัดลอกโฟลเดอร์ `themes/software-house/` เป็น `themes/<new-theme-id>/` ให้ชื่อตรงกับ `OfficeThemeId` ใน `office-theme-registry.ts` ระบบจะโหลดเสียงของธีมใหม่อัตโนมัติทันที
+## วิธีเปลี่ยนไฟล์เสียง/เพลงเอง & เพิ่มรายการใหม่
+1. **เปลี่ยนไฟล์เพลง BGM เอง (Drop-in):** นำไฟล์ `.wav` (แนะนำแบบ Seamless Loop 16-bit PCM) มาวางทับไฟล์เดิมใน `bgm/` เช่น `bgm/studio-focus.wav` แล้วรีเฟรชหน้าเว็บ
+2. **เพิ่มเพลง BGM ใหม่:** วางไฟล์ `.wav` ใหม่ใน `bgm/` แล้วเพิ่มเมทาดาตาใน `apps/web/src/features/sound-fx/bgm-registry.ts` (และอัปเดต `bgm/bgm.manifest.json`)
+3. **เปลี่ยนเสียง SFX เอง (Drop-in):** นำไฟล์ `.wav` มาวางทับชื่อไฟล์เดิมใน `themes/<theme-id>/...` แล้วรีเฟรชหน้าเว็บ
+4. **รีเจนชุดเสียงและเพลงมาตรฐานกลับมา:** รัน `pnpm --filter @poh-company/web assets:audio`
+5. **เพิ่มธีมเสียง SFX ใหม่ในอนาคต:** คัดลอกโฟลเดอร์ `themes/software-house/` เป็น `themes/<new-theme-id>/` ให้ชื่อตรงกับ `OfficeThemeId` ใน `office-theme-registry.ts` ระบบจะโหลดเสียงของธีมใหม่อัตโนมัติทันที

@@ -1,4 +1,9 @@
 import { useSyncExternalStore } from 'react';
+import {
+  DEFAULT_BGM_TRACK_ID,
+  resolveBgmTrackId,
+  type BgmTrackId,
+} from '@/features/sound-fx/bgm-registry';
 
 export const SOUND_PREFS_STORAGE_KEY = 'poh-company:sound-prefs';
 export const SOUND_FX_STORAGE_KEY = 'poh-company:sound-fx-enabled';
@@ -7,17 +12,23 @@ export interface SoundPreferences {
   readonly enabled: boolean;
   readonly introEnabled: boolean;
   readonly volume: number;
+  readonly bgmEnabled: boolean;
+  readonly bgmVolume: number;
+  readonly bgmTrackId: BgmTrackId;
 }
 
 const DEFAULT_SOUND_PREFERENCES: SoundPreferences = {
   enabled: true,
   introEnabled: true,
   volume: 0.65,
+  bgmEnabled: true,
+  bgmVolume: 0.35,
+  bgmTrackId: DEFAULT_BGM_TRACK_ID,
 };
 
-function clampVolume(value: number): number {
+function clampVolume(value: number, fallback: number): number {
   if (!Number.isFinite(value)) {
-    return DEFAULT_SOUND_PREFERENCES.volume;
+    return fallback;
   }
   return Math.max(0, Math.min(1, Math.round(value * 100) / 100));
 }
@@ -42,8 +53,20 @@ function readStoredPreferences(): SoundPreferences {
               : DEFAULT_SOUND_PREFERENCES.introEnabled,
           volume:
             typeof rec.volume === 'number'
-              ? clampVolume(rec.volume)
+              ? clampVolume(rec.volume, DEFAULT_SOUND_PREFERENCES.volume)
               : DEFAULT_SOUND_PREFERENCES.volume,
+          bgmEnabled:
+            typeof rec.bgmEnabled === 'boolean'
+              ? rec.bgmEnabled
+              : DEFAULT_SOUND_PREFERENCES.bgmEnabled,
+          bgmVolume:
+            typeof rec.bgmVolume === 'number'
+              ? clampVolume(rec.bgmVolume, DEFAULT_SOUND_PREFERENCES.bgmVolume)
+              : DEFAULT_SOUND_PREFERENCES.bgmVolume,
+          bgmTrackId:
+            typeof rec.bgmTrackId === 'string'
+              ? resolveBgmTrackId(rec.bgmTrackId)
+              : DEFAULT_SOUND_PREFERENCES.bgmTrackId,
         };
       }
     }
@@ -80,13 +103,28 @@ export function updateSoundPreferences(patch: Partial<SoundPreferences>): SoundP
   const next: SoundPreferences = {
     enabled: patch.enabled ?? currentPreferences.enabled,
     introEnabled: patch.introEnabled ?? currentPreferences.introEnabled,
-    volume: patch.volume !== undefined ? clampVolume(patch.volume) : currentPreferences.volume,
+    volume:
+      patch.volume !== undefined
+        ? clampVolume(patch.volume, currentPreferences.volume)
+        : currentPreferences.volume,
+    bgmEnabled: patch.bgmEnabled ?? currentPreferences.bgmEnabled,
+    bgmVolume:
+      patch.bgmVolume !== undefined
+        ? clampVolume(patch.bgmVolume, currentPreferences.bgmVolume)
+        : currentPreferences.bgmVolume,
+    bgmTrackId:
+      patch.bgmTrackId !== undefined
+        ? resolveBgmTrackId(patch.bgmTrackId)
+        : currentPreferences.bgmTrackId,
   };
 
   if (
     next.enabled === currentPreferences.enabled &&
     next.introEnabled === currentPreferences.introEnabled &&
-    next.volume === currentPreferences.volume
+    next.volume === currentPreferences.volume &&
+    next.bgmEnabled === currentPreferences.bgmEnabled &&
+    next.bgmVolume === currentPreferences.bgmVolume &&
+    next.bgmTrackId === currentPreferences.bgmTrackId
   ) {
     return currentPreferences;
   }
