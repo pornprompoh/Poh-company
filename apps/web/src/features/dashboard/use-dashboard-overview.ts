@@ -41,19 +41,10 @@ export interface RecentProjectSummary {
   readonly companyName: string;
 }
 
-export interface DashboardTotals {
-  readonly totalCompanies: number;
-  readonly totalAgentsInPool: number;
-  readonly totalProjects: number;
-  readonly runningProjects: number;
-  readonly queuedProjects: number;
-  readonly doneProjects: number;
-}
-
 export interface UseDashboardOverviewResult {
   readonly companySummaries: readonly CompanyOverviewSummary[];
   readonly recentProjects: readonly RecentProjectSummary[];
-  readonly totals: DashboardTotals;
+  readonly totalProjectsCount: number;
   readonly loading: boolean;
   readonly error: string | null;
 }
@@ -389,35 +380,10 @@ export function useDashboardOverview(): UseDashboardOverviewResult {
     });
   }, [companies, projects]);
 
-  const totals = useMemo<DashboardTotals>(() => {
-    let runningProjects = 0;
-    let queuedProjects = 0;
-    let doneProjects = 0;
-
-    for (const project of projects) {
-      if (project.status === 'running') {
-        runningProjects += 1;
-      } else if (project.status === 'queued') {
-        queuedProjects += 1;
-      } else if (project.status === 'done') {
-        doneProjects += 1;
-      }
-    }
-
-    return {
-      totalCompanies: companies.length,
-      totalAgentsInPool: agents.length,
-      totalProjects: projects.length,
-      runningProjects,
-      queuedProjects,
-      doneProjects,
-    };
-  }, [companies.length, agents.length, projects]);
-
   return {
     companySummaries,
     recentProjects,
-    totals,
+    totalProjectsCount: projects.length,
     loading,
     error,
   };

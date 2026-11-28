@@ -4,7 +4,6 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import {
   CompanyOverviewCard,
-  DashboardStatsStrip,
   RecentProjectsCard,
   useDashboardOverview,
 } from '@/features/dashboard';
@@ -17,7 +16,7 @@ export function Dashboard() {
   const {
     companySummaries,
     recentProjects,
-    totals,
+    totalProjectsCount,
     loading: overviewLoading,
     error: overviewError,
   } = useDashboardOverview();
@@ -30,15 +29,7 @@ export function Dashboard() {
       <AppTopbar />
 
       <main className="h-[calc(100dvh-3.5rem)] w-full overflow-y-auto scrollbar-none">
-        <div className="mx-auto w-full max-w-6xl space-y-6 px-4 py-6 sm:px-6">
-          {/* Top KPI Summary Strip */}
-          <DashboardStatsStrip
-            onlineWorkers={onlineCount}
-            totalWorkers={workers.length}
-            totals={totals}
-            loading={overviewLoading}
-          />
-
+        <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6">
           {/* Balanced 2-Column Command Center Grid */}
           <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
             {/* Left Column: Companies + Recent Projects */}
@@ -93,7 +84,7 @@ export function Dashboard() {
                   <span className="font-mono text-[11px] text-zinc-500">
                     {overviewLoading
                       ? '—'
-                      : `Latest ${recentProjects.length}${totals.totalProjects > recentProjects.length ? ` of ${totals.totalProjects}` : ''}`}
+                      : `Latest ${recentProjects.length}${totalProjectsCount > recentProjects.length ? ` of ${totalProjectsCount}` : ''}`}
                   </span>
                 </div>
 
