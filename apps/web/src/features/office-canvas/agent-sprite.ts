@@ -110,6 +110,10 @@ export class AgentSprite {
   private facingDir: 1 | -1 = 1;
   private isHovered = false;
   private isSelected = false;
+  private manualControlActive = false;
+  private manualMoving = false;
+  private pendingVisualState: { readonly state: AgentVisualState; readonly message?: string } | null =
+    null;
 
   private handoffPhase: HandoffPhase = 'none';
   private forwardWaypoints: DeskPosition[] = [];
@@ -202,6 +206,84 @@ export class AgentSprite {
 
   public getCurrentGridPosition(): DeskPosition {
     return { ...this.currentGridPos };
+  }
+
+  public getDeskGridPosition(): DeskPosition {
+    return { ...this.homePosition };
+  }
+
+  public isUnderManualControl(): boolean {
+    return this.manualControlActive;
+  }
+
+  public setManualControlActive(active: boolean): void {
+    if (this.manualControlActive === active) {
+      return;
+    }
+    this.manualControlActive = active;
+    this.manualMoving = false;
+
+    if (active) {
+      // Cancel any in-progress AI walk animation cleanly while keeping current position
+      this.handoffPhase = 'none';
+      this.forwardWaypoints = [];
+      this.returnWaypoints = [];
+      this.activeWaypointIndex = 0;
+      this.onHandoffDelivered = null;
+      this.packetLayer.visible = false;
+    }
+
+    this.redrawLabelPillBg();
+    this.syncCharacterPoseTexture();
+    this.redrawStatusVisuals();
+  }
+
+  public setManualPosition(
+    gridX: number,
+    gridY: number,
+    facingDir: 1 | -1,
+    isMoving: boolean,
+  ): void {
+    this.currentGridPos = { x: gridX, y: gridY };
+    if (this.facingDir !== facingDir) {
+      this.facingDir = facingDir;
+      this.applyFacingScale();
+    }
+    if (this.manualMoving !== isMoving) {
+      this.manualMoving = isMoving;
+      this.syncCharacterPoseTexture();
+    }
+    this.syncScreenPosition(18);
+  }
+
+  public setPendingVisualState(state: AgentVisualState, message?: string): void {
+    this.pendingVisualState = { state, ...(message !== undefined ? { message } : {}) };
+    if (message !== undefined) {
+      this.lastMessage = message;
+    }
+  }
+
+  public finishManualReturnToDesk(): void {
+    this.manualControlActive = false;
+    this.manualMoving = false;
+    this.facingDir = 1;
+    this.applyFacingScale();
+    this.currentGridPos = { ...this.homePosition };
+    this.bodyLayer.x = 0;
+    this.bodyLayer.y = 0;
+    this.statusBubbleLayer.y = 0;
+
+    const pending = this.pendingVisualState;
+    this.pendingVisualState = null;
+
+    if (pending !== null) {
+      this.setState(pending.state, pending.message);
+    } else {
+      this.syncScreenPosition(14);
+      this.syncCharacterPoseTexture();
+      this.redrawLabelPillBg();
+      this.redrawStatusVisuals();
+    }
   }
 
   public getWorldFocusPoint(): { readonly x: number; readonly y: number } {
@@ -313,6 +395,22 @@ export class AgentSprite {
 
   public tick(deltaSec: number): void {
     this.elapsedSec += deltaSec;
+
+    if (this.manualControlActive) {
+      if (this.manualMoving) {
+        const walkBounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 3.8;
+        this.bodyLayer.x = 0;
+        this.bodyLayer.y = walkBounce;
+        this.statusBubbleLayer.y = walkBounce;
+      } else {
+        const idleBob = Math.sin(this.elapsedSec * 2.6) * 1.0;
+        this.bodyLayer.x = 0;
+        this.bodyLayer.y = idleBob;
+        this.statusBubbleLayer.y = idleBob;
+      }
+      this.redrawStatusVisuals();
+      return;
+    }
 
     if (this.celebrateTimerSec > 0) {
       this.celebrateTimerSec = Math.max(0, this.celebrateTimerSec - deltaSec);
@@ -490,6 +588,16 @@ export class AgentSprite {
     const h = this.labelPillHeight;
     this.labelPillBg.clear();
 
+    if (this.manualControlActive) {
+      this.labelPillBg
+        .roundRect(-w / 2 - 1.5, -h / 2 - 1.5, w + 3, h + 3, 5)
+        .stroke({ color: 0x34d399, width: 1.5, alpha: 0.55 })
+        .roundRect(-w / 2, -h / 2, w, h, 4)
+        .fill({ color: 0x0f1f1a, alpha: 0.98 })
+        .stroke({ color: 0x34d399, width: 1.8, alpha: 1 });
+      return;
+    }
+
     if (this.isSelected) {
       this.labelPillBg
         .roundRect(-w / 2 - 1.5, -h / 2 - 1.5, w + 3, h + 3, 5)
@@ -520,7 +628,11 @@ export class AgentSprite {
     }
 
     let nextTexture: Texture | null = this.characterTextures.idle;
-    if (this.state === 'working') {
+    if (this.manualControlActive) {
+      nextTexture = this.manualMoving
+        ? (this.characterTextures.walk ?? this.characterTextures.idle)
+        : this.characterTextures.idle;
+    } else if (this.state === 'working') {
       nextTexture = this.characterTextures.working ?? this.characterTextures.idle;
     } else if (this.state === 'alert') {
       nextTexture = this.characterTextures.alert ?? this.characterTextures.idle;
@@ -558,8 +670,16 @@ export class AgentSprite {
 
     this.ringLayer.clear();
 
-    // Hover & Selected Foot Highlight Rings
-    if (this.isSelected) {
+    // Controlled / Hover / Selected Foot Highlight Rings
+    if (this.manualControlActive) {
+      this.ringLayer
+        .ellipse(0, -1, 24 + selectPulse * 2.5, 12 + selectPulse * 1.2)
+        .fill({ color: 0x34d399, alpha: 0.16 + selectPulse * 0.08 })
+        .stroke({ color: 0x34d399, width: 2.2, alpha: 0.85 + selectPulse * 0.15 });
+      this.ringLayer
+        .ellipse(0, -1, 17, 8.5)
+        .stroke({ color: 0xffffff, width: 1.1, alpha: 0.65 });
+    } else if (this.isSelected) {
       this.ringLayer
         .ellipse(0, -1, 23 + selectPulse * 2.5, 11.5 + selectPulse * 1.2)
         .fill({ color: this.accentColor, alpha: 0.14 + selectPulse * 0.08 })
@@ -741,7 +861,7 @@ export class AgentSprite {
 
   private syncScreenPosition(depthOffset: number): void {
     const iso = gridToIso(this.currentGridPos.x, this.currentGridPos.y);
-    const isAtDesk = this.state !== 'walk_handoff';
+    const isAtDesk = !this.manualControlActive && this.state !== 'walk_handoff';
     const posX = iso.x + (isAtDesk ? 12 : 0);
     const posY = iso.y + (isAtDesk ? 10 : 6);
     const zIndex = computeIsoDepth(this.currentGridPos.x, this.currentGridPos.y, depthOffset);
@@ -749,7 +869,7 @@ export class AgentSprite {
     this.container.position.set(posX, posY);
     this.container.zIndex = zIndex;
 
-    this.labelContainer.position.set(iso.x, iso.y + 26);
+    this.labelContainer.position.set(isAtDesk ? iso.x : posX, isAtDesk ? iso.y + 26 : posY + 20);
     this.labelContainer.zIndex = zIndex;
   }
 }

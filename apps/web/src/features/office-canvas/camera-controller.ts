@@ -7,6 +7,8 @@ const WHEEL_ZOOM_FACTOR = 0.0014;
 const BUTTON_ZOOM_STEP = 1.2;
 const DRAG_THRESHOLD_PX = 5;
 const FOCUS_ANIMATION_DURATION_SEC = 0.36;
+const OVERVIEW_ANIMATION_DURATION_SEC = 0.45;
+const FOLLOW_LERP_RATE = 8.5;
 
 export interface CameraControllerOptions {
   readonly hostElement: HTMLElement;
@@ -20,6 +22,10 @@ export interface CameraFocusOptions {
   readonly offsetY?: number;
 }
 
+export interface CameraFollowOptions {
+  readonly targetScale?: number;
+}
+
 interface FocusAnimationState {
   readonly startX: number;
   readonly startY: number;
@@ -29,6 +35,12 @@ interface FocusAnimationState {
   readonly targetScale: number;
   readonly durationSec: number;
   elapsedSec: number;
+}
+
+interface FollowTargetState {
+  x: number;
+  y: number;
+  targetScale: number;
 }
 
 function clampScale(value: number): number {
@@ -58,6 +70,7 @@ export class CameraController {
   private lastViewportHeight = 0;
   private lastWorldBounds: WorldScreenBounds | null = null;
   private focusAnim: FocusAnimationState | null = null;
+  private followTarget: FollowTargetState | null = null;
 
   public constructor(options: CameraControllerOptions) {
     this.host = options.hostElement;
@@ -89,20 +102,74 @@ export class CameraController {
     }
 
     this.focusAnim = null;
+    this.followTarget = null;
     this.lastViewportWidth = viewportWidth;
     this.lastViewportHeight = viewportHeight;
     this.lastWorldBounds = worldBounds;
 
-    const paddingRatio = 0.88;
-    const scaleX = (viewportWidth * paddingRatio) / worldBounds.width;
-    const scaleY = (viewportHeight * paddingRatio) / worldBounds.height;
-    const targetScale = clampScale(Math.min(scaleX, scaleY, 1.25));
+    const { targetScale, targetX, targetY } = this.computeOverviewTransform(
+      viewportWidth,
+      viewportHeight,
+      worldBounds,
+    );
 
     this.world.scale.set(targetScale);
-    this.world.position.set(
-      viewportWidth / 2 - worldBounds.centerX * targetScale,
-      viewportHeight / 2 - worldBounds.centerY * targetScale,
+    this.world.position.set(targetX, targetY);
+  }
+
+  public animateToOverview(): void {
+    this.followTarget = null;
+    if (this.lastWorldBounds === null) {
+      return;
+    }
+
+    const viewportWidth = this.host.clientWidth || this.lastViewportWidth;
+    const viewportHeight = this.host.clientHeight || this.lastViewportHeight;
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      return;
+    }
+
+    const { targetScale, targetX, targetY } = this.computeOverviewTransform(
+      viewportWidth,
+      viewportHeight,
+      this.lastWorldBounds,
     );
+
+    this.focusAnim = {
+      startX: this.world.position.x,
+      startY: this.world.position.y,
+      startScale: this.world.scale.x,
+      targetX,
+      targetY,
+      targetScale,
+      durationSec: OVERVIEW_ANIMATION_DURATION_SEC,
+      elapsedSec: 0,
+    };
+  }
+
+  public setFollowTarget(
+    worldX: number,
+    worldY: number,
+    options?: CameraFollowOptions,
+  ): void {
+    this.focusAnim = null;
+    if (this.followTarget === null) {
+      const initialScale = clampScale(
+        options?.targetScale ?? Math.max(this.world.scale.x, 1.18),
+      );
+      this.followTarget = { x: worldX, y: worldY, targetScale: initialScale };
+      return;
+    }
+
+    this.followTarget.x = worldX;
+    this.followTarget.y = worldY;
+    if (options?.targetScale !== undefined) {
+      this.followTarget.targetScale = clampScale(options.targetScale);
+    }
+  }
+
+  public clearFollowTarget(): void {
+    this.followTarget = null;
   }
 
   public focusOnPoint(
@@ -116,6 +183,7 @@ export class CameraController {
       return;
     }
 
+    this.followTarget = null;
     const startScale = this.world.scale.x;
     const targetScale = clampScale(options.targetScale ?? Math.max(startScale, 1.15));
     const offsetX = options.offsetX ?? 0;
@@ -137,6 +205,27 @@ export class CameraController {
   }
 
   public tick(deltaSec: number): void {
+    if (this.followTarget !== null) {
+      const viewportWidth = this.host.clientWidth || this.lastViewportWidth;
+      const viewportHeight = this.host.clientHeight || this.lastViewportHeight;
+      if (viewportWidth <= 0 || viewportHeight <= 0) {
+        return;
+      }
+
+      const alpha = 1 - Math.exp(-FOLLOW_LERP_RATE * deltaSec);
+      const currentScale = this.world.scale.x;
+      const nextScale = currentScale + (this.followTarget.targetScale - currentScale) * alpha;
+      const desiredX = viewportWidth / 2 - this.followTarget.x * nextScale;
+      const desiredY = viewportHeight / 2 - this.followTarget.y * nextScale;
+
+      const nextX = this.world.position.x + (desiredX - this.world.position.x) * alpha;
+      const nextY = this.world.position.y + (desiredY - this.world.position.y) * alpha;
+
+      this.world.scale.set(nextScale);
+      this.world.position.set(nextX, nextY);
+      return;
+    }
+
     if (this.focusAnim === null) {
       return;
     }
@@ -173,6 +262,12 @@ export class CameraController {
   }
 
   public zoomIn(): void {
+    if (this.followTarget !== null) {
+      this.followTarget.targetScale = clampScale(
+        this.followTarget.targetScale * BUTTON_ZOOM_STEP,
+      );
+      return;
+    }
     this.focusAnim = null;
     this.zoomAtViewportPoint(
       this.host.clientWidth / 2,
@@ -182,6 +277,12 @@ export class CameraController {
   }
 
   public zoomOut(): void {
+    if (this.followTarget !== null) {
+      this.followTarget.targetScale = clampScale(
+        this.followTarget.targetScale / BUTTON_ZOOM_STEP,
+      );
+      return;
+    }
     this.focusAnim = null;
     this.zoomAtViewportPoint(
       this.host.clientWidth / 2,
@@ -192,12 +293,29 @@ export class CameraController {
 
   public destroy(): void {
     this.focusAnim = null;
+    this.followTarget = null;
     this.host.removeEventListener('pointerdown', this.handlePointerDown);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('pointercancel', this.handlePointerUp);
     this.host.removeEventListener('wheel', this.handleWheel);
     this.host.style.cursor = '';
+  }
+
+  private computeOverviewTransform(
+    viewportWidth: number,
+    viewportHeight: number,
+    worldBounds: WorldScreenBounds,
+  ): { readonly targetScale: number; readonly targetX: number; readonly targetY: number } {
+    const paddingRatio = 0.88;
+    const scaleX = (viewportWidth * paddingRatio) / worldBounds.width;
+    const scaleY = (viewportHeight * paddingRatio) / worldBounds.height;
+    const targetScale = clampScale(Math.min(scaleX, scaleY, 1.25));
+    return {
+      targetScale,
+      targetX: viewportWidth / 2 - worldBounds.centerX * targetScale,
+      targetY: viewportHeight / 2 - worldBounds.centerY * targetScale,
+    };
   }
 
   private zoomAtViewportPoint(clientX: number, clientY: number, rawNextScale: number): void {
@@ -245,10 +363,12 @@ export class CameraController {
     if (!this.isDragging && this.dragDistancePx > DRAG_THRESHOLD_PX) {
       this.isDragging = true;
       this.lastPointerWasDrag = true;
-      this.host.style.cursor = 'grabbing';
+      if (this.followTarget === null) {
+        this.host.style.cursor = 'grabbing';
+      }
     }
 
-    if (this.isDragging) {
+    if (this.isDragging && this.followTarget === null) {
       this.world.position.set(this.worldStartX + dx, this.worldStartY + dy);
     }
   };
@@ -263,17 +383,22 @@ export class CameraController {
     this.isPointerDown = false;
     this.isDragging = false;
     this.activePointerId = null;
-    this.host.style.cursor = 'grab';
+    this.host.style.cursor = this.followTarget !== null ? 'default' : 'grab';
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {
     event.preventDefault();
+    const factor = Math.exp(-event.deltaY * WHEEL_ZOOM_FACTOR);
+
+    if (this.followTarget !== null) {
+      this.followTarget.targetScale = clampScale(this.followTarget.targetScale * factor);
+      return;
+    }
+
     this.focusAnim = null;
     const rect = this.host.getBoundingClientRect();
     const localX = event.clientX - rect.left;
     const localY = event.clientY - rect.top;
-
-    const factor = Math.exp(-event.deltaY * WHEEL_ZOOM_FACTOR);
     this.zoomAtViewportPoint(localX, localY, this.world.scale.x * factor);
   };
 }

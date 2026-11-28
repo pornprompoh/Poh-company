@@ -10,6 +10,8 @@ import { Button } from '@/components/ui/button';
 import type { RealtimeBridgeStatus } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { AgentInspectorPanel } from '@/features/office-canvas/agent-inspector-panel';
+import type { ControlSessionSnapshot } from '@/features/office-canvas/agent-player-controller';
+import { ControlModeHud } from '@/features/office-canvas/control-mode-hud';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
 import {
   getStoredCompanyThemeId,
@@ -77,6 +79,11 @@ export function OfficeCanvas({
 
   const { entities, loading, error, refetch } = useCompanyAgents(companyId);
   const [selectedAgent, setSelectedAgent] = useState<SelectedAgentInfo | null>(null);
+  const [controlSession, setControlSession] = useState<ControlSessionSnapshot>({
+    mode: 'inactive',
+    agent: null,
+    recallReason: null,
+  });
 
   // Refetch company agents whenever an external edit completes
   useEffect(() => {
@@ -104,6 +111,9 @@ export function OfficeCanvas({
         }
         prevSelectedIdRef.current = nextId;
         setSelectedAgent(info);
+      },
+      onControlStateChange: (snapshot) => {
+        setControlSession(snapshot);
       },
       onDoorSound: (action) => {
         onDoorSoundRef.current?.(action);
@@ -152,16 +162,17 @@ export function OfficeCanvas({
     sceneRef.current?.setEntities(entities);
   }, [entities]);
 
-  // Auto-close Inspector when Workflow NodeEditorOverlay opens
+  // Auto-close Inspector & Control Mode when Workflow NodeEditorOverlay opens
   useEffect(() => {
     if (overlayOpen) {
       sceneRef.current?.selectAgent(null);
+      sceneRef.current?.forceExitControlMode();
     }
   }, [overlayOpen]);
 
-  // Press Esc to deselect & close Inspector (ignored while a modal dialog/drawer is open)
+  // Press Esc to deselect & close Inspector (ignored while in Control Mode or while a modal dialog/drawer is open)
   useEffect(() => {
-    if (selectedAgent === null || overlayOpen) {
+    if (selectedAgent === null || overlayOpen || controlSession.mode !== 'inactive') {
       return;
     }
 
@@ -179,7 +190,7 @@ export function OfficeCanvas({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [selectedAgent, overlayOpen]);
+  }, [selectedAgent, overlayOpen, controlSession.mode]);
 
   // Keep selected inspector card's state fresh when broadcast events arrive
   useEffect(() => {
@@ -236,6 +247,16 @@ export function OfficeCanvas({
     onSelectSoundRef.current?.();
     sceneRef.current?.focusAgent(selectedAgent.agent.id, { inspectorOpen: true });
   }, [selectedAgent]);
+
+  const handleStartControlAgent = useCallback((agent: Agent): void => {
+    onSelectSoundRef.current?.();
+    sceneRef.current?.startControlAgent(agent.id);
+  }, []);
+
+  const handleExitControlMode = useCallback((): void => {
+    onSelectSoundRef.current?.();
+    sceneRef.current?.exitControlMode();
+  }, []);
 
   const handleStepAgent = useCallback(
     (delta: -1 | 1): void => {
@@ -307,8 +328,8 @@ export function OfficeCanvas({
         </div>
       )}
 
-      {/* Interactive Agent Inspector Panel (Bottom-Left) */}
-      {selectedAgent !== null && !overlayOpen && (
+      {/* Interactive Agent Inspector Panel (Bottom-Left; hidden while in Control Mode) */}
+      {selectedAgent !== null && !overlayOpen && controlSession.mode === 'inactive' && (
         <AgentInspectorPanel
           agent={selectedAgent.agent}
           visualState={selectedAgent.state}
@@ -317,11 +338,17 @@ export function OfficeCanvas({
           currentIndex={Math.max(0, selectedEntityIndex)}
           totalAgents={entities.length}
           onFocus={handleFocusSelected}
+          onControl={handleStartControlAgent}
           onEdit={onEditAgent}
           onClose={handleCloseInspector}
           onSelectPrev={() => handleStepAgent(-1)}
           onSelectNext={() => handleStepAgent(1)}
         />
+      )}
+
+      {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent) */}
+      {!overlayOpen && controlSession.mode !== 'inactive' && (
+        <ControlModeHud session={controlSession} onRequestExit={handleExitControlMode} />
       )}
 
       {/* Minimal Camera Controls HUD (Bottom-Right) */}

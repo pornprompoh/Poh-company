@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronUp,
   Crosshair,
+  Gamepad2,
   Pencil,
   X,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ export interface AgentInspectorPanelProps {
   readonly currentIndex: number;
   readonly totalAgents: number;
   readonly onFocus: () => void;
+  readonly onControl?: (agent: Agent) => void;
   readonly onEdit?: (agent: Agent) => void;
   readonly onClose: () => void;
   readonly onSelectPrev: () => void;
@@ -79,6 +81,7 @@ export function AgentInspectorPanel({
   currentIndex,
   totalAgents,
   onFocus,
+  onControl,
   onEdit,
   onClose,
   onSelectPrev,
@@ -160,6 +163,19 @@ export function AgentInspectorPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {onControl !== undefined && (
+            <button
+              type="button"
+              onClick={() => onControl(agent)}
+              title="Control character (WASD / Click floor)"
+              aria-label={`Control ${agent.name}`}
+              className="mr-0.5 inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 font-mono text-[10px] font-medium text-emerald-300 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20 hover:text-emerald-200 cursor-pointer"
+            >
+              <Gamepad2 className="h-3 w-3" />
+              <span>Control</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onFocus}

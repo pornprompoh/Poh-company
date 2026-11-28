@@ -13,10 +13,16 @@ import {
   Sprite,
   Text,
   TextStyle,
+  type FederatedPointerEvent,
+  type PointData,
   type Texture,
   type Ticker,
 } from 'pixi.js';
 import type { ClientEventBus } from '@/core/event-bus';
+import {
+  AgentPlayerController,
+  type ControlSessionSnapshot,
+} from '@/features/office-canvas/agent-player-controller';
 import { AgentSprite } from '@/features/office-canvas/agent-sprite';
 import { CameraController } from '@/features/office-canvas/camera-controller';
 import { DoorSprite, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
@@ -26,6 +32,7 @@ import {
   computeIsoDepth,
   computeWorldScreenBounds,
   gridToIso,
+  isoToGrid,
   type GridBounds,
   type WorldScreenBounds,
 } from '@/features/office-canvas/isometric-math';
@@ -44,6 +51,10 @@ import {
   parseCssHexToNumber,
   type OfficeThemeId,
 } from '@/features/office-canvas/office-theme-registry';
+import {
+  OfficeWalkability,
+  type DeskObstacle,
+} from '@/features/office-canvas/office-walkability';
 import {
   loadOfficeAssetBundle,
   loadThemeAssetsOnly,
@@ -64,6 +75,7 @@ export interface OfficeSceneOptions {
   readonly themeId?: OfficeThemeId;
   readonly floorplan?: OfficeFloorplan;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
 }
@@ -99,8 +111,10 @@ export class OfficeScene {
   private readonly eventBus: ClientEventBus;
   private readonly floorplan: OfficeFloorplan;
   private readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  private readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
   private readonly onDoorSound?: (action: 'open' | 'close') => void;
   private readonly onHandoffReceiveSound?: () => void;
+  private readonly playerController: AgentPlayerController;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
@@ -113,6 +127,12 @@ export class OfficeScene {
 
   private camera: CameraController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private walkability: OfficeWalkability;
+  private pendingControlledHandoff: {
+    readonly senderAgentId: string;
+    readonly targetAgentId: string;
+    readonly message?: string;
+  } | null = null;
 
   private readonly spritesById = new Map<string, AgentSprite>();
   private readonly spritesByRoleKey = new Map<string, AgentSprite>();
@@ -141,8 +161,30 @@ export class OfficeScene {
     this.floorplan = options.floorplan ?? ZONED_OFFICE_FLOORPLAN;
     this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
+    this.onControlStateChange = options.onControlStateChange;
     this.onDoorSound = options.onDoorSound;
     this.onHandoffReceiveSound = options.onHandoffReceiveSound;
+    this.walkability = new OfficeWalkability(this.floorplan);
+    this.playerController = new AgentPlayerController({
+      resolveTarget: (agentId) => this.spritesById.get(agentId),
+      getWalkability: () => this.walkability,
+      onSessionChange: (snapshot) => {
+        this.onControlStateChange?.(snapshot);
+      },
+      onControlCompleted: (agentId) => {
+        this.camera?.clearFollowTarget();
+        this.camera?.animateToOverview();
+        const queuedHandoff = this.pendingControlledHandoff;
+        if (queuedHandoff !== null && queuedHandoff.senderAgentId === agentId) {
+          this.pendingControlledHandoff = null;
+          this.executeHandoffWalk(
+            queuedHandoff.senderAgentId,
+            queuedHandoff.targetAgentId,
+            queuedHandoff.message,
+          );
+        }
+      },
+    });
   }
 
   public async init(): Promise<void> {
@@ -191,8 +233,15 @@ export class OfficeScene {
     app.stage.addChild(this.worldContainer);
     app.stage.eventMode = 'static';
     app.stage.hitArea = app.screen;
-    app.stage.on('pointertap', () => {
+    app.stage.on('pointertap', (event: FederatedPointerEvent) => {
       if (this.camera?.wasDragging()) {
+        return;
+      }
+      if (this.playerController.getMode() === 'manual') {
+        this.handleManualFloorClick(event.global);
+        return;
+      }
+      if (this.playerController.isControlling()) {
         return;
       }
       this.selectAgent(null);
@@ -275,6 +324,59 @@ export class OfficeScene {
       offsetX,
       offsetY: -12,
     });
+  }
+
+  public startControlAgent(agentId: string): boolean {
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined) {
+      return false;
+    }
+
+    this.pendingControlledHandoff = null;
+    this.selectAgent(null);
+
+    const started = this.playerController.startControl(agentId);
+    if (started && this.camera !== null) {
+      const target = sprite.getWorldFocusPoint();
+      this.camera.setFollowTarget(target.x, target.y, {
+        targetScale: Math.max(this.camera.getScale(), 1.18),
+      });
+    }
+    return started;
+  }
+
+  public exitControlMode(): void {
+    this.playerController.requestManualExit();
+  }
+
+  public forceExitControlMode(): void {
+    this.pendingControlledHandoff = null;
+    const wasControlling = this.playerController.isControlling();
+    this.playerController.forceReset();
+    if (wasControlling) {
+      this.camera?.clearFollowTarget();
+      this.camera?.animateToOverview();
+    }
+  }
+
+  private handleManualFloorClick(globalPoint: PointData): void {
+    if (this.worldContainer === null || this.playerController.getMode() !== 'manual') {
+      return;
+    }
+    const worldPt = this.worldContainer.toLocal(globalPoint);
+    const gridPt = isoToGrid(worldPt.x, worldPt.y);
+    const clamped = this.walkability.clampToBounds(gridPt);
+    const moved = this.playerController.moveToGridPoint(clamped);
+    if (moved) {
+      const iso = gridToIso(clamped.x, clamped.y);
+      this.ripples.push({
+        x: iso.x,
+        y: iso.y + 4,
+        color: 0x34d399,
+        ageSec: 0,
+        durationSec: 0.45,
+      });
+    }
   }
 
   private setHoveredAgent(agentId: string | null): void {
@@ -378,6 +480,7 @@ export class OfficeScene {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
 
+    this.playerController.destroy();
     this.camera?.destroy();
     this.camera = null;
 
@@ -475,6 +578,12 @@ export class OfficeScene {
       return;
     }
 
+    const controlledIdBeforeRebuild = this.playerController.getControlledAgentId();
+    const preservedControlledPos =
+      controlledIdBeforeRebuild !== null
+        ? this.spritesById.get(controlledIdBeforeRebuild)?.getCurrentGridPosition()
+        : undefined;
+
     this.clearEntities();
 
     const bounds = this.floorplan.bounds;
@@ -519,6 +628,7 @@ export class OfficeScene {
     const assets = this.loadedAssets;
     const charAnchor = assets?.theme.manifest.anchors.character;
     let overflowCounter = 0;
+    const deskObstacles: DeskObstacle[] = [];
 
     for (const entity of entities) {
       const isStandardZone = this.floorplan.zones.some(
@@ -530,6 +640,7 @@ export class OfficeScene {
         this.floorplan,
       );
       this.seatsByAgentId.set(entity.agent.id, seat);
+      deskObstacles.push({ agentId: entity.agent.id, position: seat.deskPosition });
 
       const deskVisual = this.createDeskVisual(
         entity.agent.id,
@@ -546,7 +657,7 @@ export class OfficeScene {
         fxTextures: assets?.fx ?? null,
         characterAnchor: charAnchor,
         onSelect: (agent) => {
-          if (this.camera?.wasDragging()) {
+          if (this.camera?.wasDragging() || this.playerController.isControlling()) {
             return;
           }
           this.selectAgent(agent.id);
@@ -564,6 +675,9 @@ export class OfficeScene {
       this.spritesById.set(entity.agent.id, sprite);
       this.spritesByRoleKey.set(entity.agent.role_key, sprite);
     }
+
+    this.walkability = new OfficeWalkability(this.floorplan, deskObstacles);
+    this.playerController.syncAfterRebuild(preservedControlledPos);
 
     if (!this.hasFittedCameraOnce) {
       this.hasFittedCameraOnce = true;
@@ -876,10 +990,18 @@ export class OfficeScene {
       }
     });
     container.on('pointertap', (event) => {
-      event.stopPropagation();
       if (this.camera?.wasDragging()) {
         return;
       }
+      if (this.playerController.getMode() === 'manual') {
+        event.stopPropagation();
+        this.handleManualFloorClick(event.global);
+        return;
+      }
+      if (this.playerController.isControlling()) {
+        return;
+      }
+      event.stopPropagation();
       this.selectAgent(agentId);
     });
 
@@ -986,9 +1108,54 @@ export class OfficeScene {
     return this.spritesById.get(agentIdOrRoleKey) ?? this.spritesByRoleKey.get(agentIdOrRoleKey);
   }
 
+  private executeHandoffWalk(
+    senderIdOrRole: string,
+    targetIdOrRole: string,
+    message?: string,
+  ): void {
+    const sprite = this.resolveSprite(senderIdOrRole);
+    const targetSprite = this.resolveSprite(targetIdOrRole);
+    if (sprite === undefined) {
+      return;
+    }
+
+    if (targetSprite !== undefined && targetSprite !== sprite) {
+      const fromSeat = this.seatsByAgentId.get(sprite.agent.id);
+      const toSeat = this.seatsByAgentId.get(targetSprite.agent.id);
+      const corridorPath =
+        fromSeat !== undefined && toSeat !== undefined
+          ? computeCorridorWaypoints(fromSeat, toSeat, this.floorplan)
+          : targetSprite.homePosition;
+
+      sprite.startWalkHandoff(corridorPath, message, () => {
+        this.onHandoffReceiveSound?.();
+        const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
+        this.ripples.push({
+          x: targetIso.x,
+          y: targetIso.y + 4,
+          color: 0x22d3ee,
+          ageSec: 0,
+          durationSec: 0.7,
+        });
+        if (targetSprite.isUnderManualControl()) {
+          targetSprite.setPendingVisualState('working', message);
+          this.playerController.recallForWork('Incoming handoff');
+        } else if (targetSprite.getState() === 'idle') {
+          targetSprite.setState('working', message);
+        }
+      });
+    } else {
+      sprite.setState('idle', message);
+    }
+  }
+
   private handleBusEvent(event: ClientEventType, payload: AgentRealtimeBroadcastPayload): void {
     if (event === 'task:done') {
       for (const sprite of this.spritesById.values()) {
+        if (sprite.isUnderManualControl()) {
+          sprite.setPendingVisualState('idle', 'Task completed');
+          continue;
+        }
         sprite.triggerCelebrate();
         const pos = sprite.getCurrentGridPosition();
         const iso = gridToIso(pos.x, pos.y);
@@ -1009,17 +1176,25 @@ export class OfficeScene {
     }
 
     if (event === 'agent:idle') {
+      if (sprite.isUnderManualControl()) {
+        sprite.setPendingVisualState('idle', payload.message);
+        return;
+      }
       sprite.setState('idle', payload.message);
       return;
     }
 
     if (event === 'agent:working') {
+      if (sprite.isUnderManualControl()) {
+        sprite.setPendingVisualState('working', payload.message);
+        this.playerController.recallForWork('Incoming task');
+        return;
+      }
       sprite.setState('working', payload.message);
       return;
     }
 
     if (event === 'agent:alert') {
-      sprite.setState('alert', payload.message);
       const iso = gridToIso(sprite.homePosition.x, sprite.homePosition.y);
       this.ripples.push({
         x: iso.x,
@@ -1028,6 +1203,12 @@ export class OfficeScene {
         ageSec: 0,
         durationSec: 0.9,
       });
+      if (sprite.isUnderManualControl()) {
+        sprite.setPendingVisualState('alert', payload.message);
+        this.playerController.recallForWork('Agent alert');
+        return;
+      }
+      sprite.setState('alert', payload.message);
       return;
     }
 
@@ -1037,28 +1218,30 @@ export class OfficeScene {
           ? this.resolveSprite(payload.target_agent_id)
           : undefined;
 
-      if (targetSprite !== undefined && targetSprite !== sprite) {
-        const fromSeat = this.seatsByAgentId.get(sprite.agent.id);
-        const toSeat = this.seatsByAgentId.get(targetSprite.agent.id);
-        const corridorPath =
-          fromSeat !== undefined && toSeat !== undefined
-            ? computeCorridorWaypoints(fromSeat, toSeat, this.floorplan)
-            : targetSprite.homePosition;
+      // If the receiver is currently walking around under player control, recall them to desk immediately
+      if (targetSprite !== undefined && targetSprite.isUnderManualControl()) {
+        targetSprite.setPendingVisualState('working', payload.message);
+        this.playerController.recallForWork('Incoming handoff');
+      }
 
-        sprite.startWalkHandoff(corridorPath, payload.message, () => {
-          this.onHandoffReceiveSound?.();
-          const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
-          this.ripples.push({
-            x: targetIso.x,
-            y: targetIso.y + 4,
-            color: 0x22d3ee,
-            ageSec: 0,
-            durationSec: 0.7,
-          });
-          if (targetSprite.getState() === 'idle') {
-            targetSprite.setState('working', payload.message);
-          }
-        });
+      // If the sender is currently walking around under player control, recall first then deliver
+      if (sprite.isUnderManualControl()) {
+        if (targetSprite !== undefined && targetSprite !== sprite) {
+          this.pendingControlledHandoff = {
+            senderAgentId: sprite.agent.id,
+            targetAgentId: targetSprite.agent.id,
+            ...(payload.message !== undefined ? { message: payload.message } : {}),
+          };
+          this.playerController.recallForWork('Outgoing handoff');
+        } else {
+          sprite.setPendingVisualState('idle', payload.message);
+          this.playerController.recallForWork('Incoming task');
+        }
+        return;
+      }
+
+      if (targetSprite !== undefined && targetSprite !== sprite) {
+        this.executeHandoffWalk(sprite.agent.id, targetSprite.agent.id, payload.message);
       } else {
         sprite.setState('idle', payload.message);
       }
@@ -1067,12 +1250,23 @@ export class OfficeScene {
 
   private readonly handleTick = (ticker: Ticker): void => {
     const deltaSec = Math.min(ticker.deltaMS / 1_000, 0.05);
+    this.playerController.tick(deltaSec);
+
+    const controlledId = this.playerController.getControlledAgentId();
+    if (controlledId !== null) {
+      const controlledSprite = this.spritesById.get(controlledId);
+      if (controlledSprite !== undefined) {
+        const focusPt = controlledSprite.getWorldFocusPoint();
+        this.camera?.setFollowTarget(focusPt.x, focusPt.y);
+      }
+    }
+
     this.camera?.tick(deltaSec);
     const walkingPositions: DeskPosition[] = [];
 
     for (const sprite of this.spritesById.values()) {
       sprite.tick(deltaSec);
-      if (sprite.getState() === 'walk_handoff') {
+      if (sprite.getState() === 'walk_handoff' || sprite.isUnderManualControl()) {
         walkingPositions.push(sprite.getCurrentGridPosition());
       }
       const desk = this.desksById.get(sprite.agent.id);
