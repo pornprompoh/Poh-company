@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 /**
- * Deterministic 16-bit/32-bit Isometric Pixel Art Asset Generator
+ * Deterministic 16-bit/32-bit Isometric Pixel Art Asset Generator (Multi-Theme)
  * Zero native dependencies (uses Node.js built-in zlib/fs/path only).
- * Outputs crisp RGBA PNG files into apps/web/public/assets/office/.
+ * Outputs crisp RGBA PNG files into apps/web/public/assets/office/ for:
+ *   - themes/software-house/  (Dark tech studio)
+ *   - themes/cyberpunk-lab/   (Neon cyber grid)
+ *   - themes/cozy-loft/       (Warm wood loft)
+ *   - characters/<9 roles + default>/
+ *   - fx/
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +17,6 @@ import zlib from 'node:zlib';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const OUTPUT_ROOT = path.resolve(__dirname, '../public/assets/office');
-const THEME_ID = 'software-house';
 
 // ============================================================================
 // Minimal Zero-Dependency RGBA PNG Encoder (CRC32 + IHDR + IDAT + IEND)
@@ -59,7 +63,7 @@ function encodeRgbaPng(width, height, rgba) {
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y += 1) {
     const rowStart = y * (stride + 1);
-    raw[rowStart] = 0; // filter: None
+    raw[rowStart] = 0;
     rgba.copy(raw, rowStart + 1, y * stride, y * stride + stride);
   }
 
@@ -221,10 +225,6 @@ class PixelCanvas {
     }
   }
 
-  /**
-   * Draws an isometric rectangular prism (box) centered at (cx, topY)
-   * where top diamond spans [-halfW..+halfW] horizontally and [0..+halfH*2] vertically.
-   */
   isoBox(cx, topY, halfW, halfH, height, colors) {
     const top = [
       [cx, topY],
@@ -264,9 +264,6 @@ class PixelCanvas {
     }
   }
 
-  /**
-   * Adds a crisp 1px dark outline around non-transparent pixels.
-   */
   addOutline(outlineColor = '#141824', minAlpha = 140) {
     const copy = Buffer.from(this.data);
     const [or, og, ob, oa] = parseColor(outlineColor);
@@ -298,6 +295,15 @@ class PixelCanvas {
           this.data[idx + 2] = ob;
           this.data[idx + 3] = oa;
         }
+      }
+    }
+  }
+
+  compositeFrom(other) {
+    for (let y = 0; y < other.height; y += 1) {
+      for (let x = 0; x < other.width; x += 1) {
+        const p = other.getPixel(x, y);
+        if (p[3] > 0) this.px(x, y, p);
       }
     }
   }
@@ -339,51 +345,40 @@ function writeAssetFile(relativePath, buffer) {
 }
 
 // ============================================================================
-// 1. BASE TILES & WALLS (Theme: software-house, Dark Tech Studio palette)
+// THEME 1: SOFTWARE-HOUSE (Dark Tech Studio — Default)
 // ============================================================================
-function createFloorTile(isAlt) {
-  // Logical 52x26 -> upscaled 2x = 104x52 exact TILE_WIDTH x TILE_HEIGHT
+function createSoftwareHouseFloor(isAlt) {
   const c = new PixelCanvas(52, 26);
   const base = isAlt ? '#272f40' : '#2e374a';
   const grain = isAlt ? '#232a39' : '#343f54';
   const bevelLight = isAlt ? '#384359' : '#414e68';
   const bevelDark = '#1a202c';
 
-  const diamond = [
-    [26, 0],
-    [52, 13],
-    [26, 26],
-    [0, 13],
-  ];
-  c.fillPolygon(diamond, base);
-
-  // Subtle pixel floor texture / micro-grid
+  c.fillPolygon(
+    [
+      [26, 0],
+      [52, 13],
+      [26, 26],
+      [0, 13],
+    ],
+    base,
+  );
   for (let y = 1; y < 25; y += 1) {
     for (let x = 2; x < 50; x += 1) {
       const [, , , a] = c.getPixel(x, y);
-      if (a === 0) continue;
-      if ((x + y * 2) % 7 === 0) {
-        c.px(x, y, grain);
-      }
+      if (a > 0 && (x + y * 2) % 7 === 0) c.px(x, y, grain);
     }
   }
-
-  // Subtle floor seam highlights (top-left & top-right) and dark shadow seams (bottom)
   c.line(26, 0, 51, 12, bevelLight);
   c.line(26, 0, 1, 12, bevelLight);
   c.line(1, 13, 25, 25, bevelDark);
   c.line(51, 13, 26, 25, bevelDark);
-
-  // Subtle corner floor stud
   c.px(26, 2, '#4c5b78');
   c.px(26, 23, '#151a24');
-
   return c.upscale(2).toPngBuffer();
 }
 
-function createWallSegment(side) {
-  // Logical 28x48 -> upscaled 2x = 56x96
-  // Slopes follow exact 2:1 isometric edge (dx = 26, dy = 13)
+function createSoftwareHouseWall(side) {
   const c = new PixelCanvas(28, 48);
   const wallFace = side === 'left' ? '#363f52' : '#2d3546';
   const wallTrim = side === 'left' ? '#56637d' : '#4a566e';
@@ -397,7 +392,6 @@ function createWallSegment(side) {
   const yTopStart = side === 'left' ? 16 : 3;
   const yTopEnd = side === 'left' ? 3 : 16;
 
-  // Main wall polygon
   c.fillPolygon(
     [
       [xStart, yTopStart],
@@ -407,8 +401,6 @@ function createWallSegment(side) {
     ],
     wallFace,
   );
-
-  // Top metallic wall cap (thickness 3px)
   c.fillPolygon(
     [
       [xStart, yTopStart - 2],
@@ -418,8 +410,6 @@ function createWallSegment(side) {
     ],
     wallTrim,
   );
-
-  // Dark baseboard along floor seam
   c.fillPolygon(
     [
       [xStart, yTopStart + wallH - 4],
@@ -429,20 +419,14 @@ function createWallSegment(side) {
     ],
     baseboard,
   );
-
-  // Subtle accent floor-guide LED line above baseboard (like the reference studio)
-  const accentColor = side === 'left' ? '#38bdf8' : '#22d3ee';
-  c.line(xStart + 1, yTopStart + wallH - 5, xEnd - 1, yTopEnd + wallH - 5, accentColor, 130);
+  c.line(xStart + 1, yTopStart + wallH - 5, xEnd - 1, yTopEnd + wallH - 5, side === 'left' ? '#38bdf8' : '#22d3ee', 130);
 
   if (side === 'left') {
-    // Architectural office glass window pane with dark mullions & sky/city glint
     const wx0 = 5;
     const wx1 = 23;
     const wyTop0 = yTopStart - Math.round(((wx0 - xStart) / 26) * 13) + 5;
     const wyTop1 = yTopStart - Math.round(((wx1 - xStart) / 26) * 13) + 5;
     const winH = 16;
-
-    // Outer frame
     c.fillPolygon(
       [
         [wx0 - 1, wyTop0 - 1],
@@ -452,8 +436,6 @@ function createWallSegment(side) {
       ],
       wallDark,
     );
-
-    // Glass backdrop (dark twilight blue-slate)
     c.fillPolygon(
       [
         [wx0, wyTop0],
@@ -463,8 +445,6 @@ function createWallSegment(side) {
       ],
       '#243850',
     );
-
-    // Upper twilight reflection band + subtle city skyline silhouettes
     c.fillPolygon(
       [
         [wx0, wyTop0],
@@ -474,32 +454,22 @@ function createWallSegment(side) {
       ],
       '#395778',
     );
-
-    // Subtle skyline building rectangles inside window
     for (let bx = wx0 + 2; bx < wx1 - 2; bx += 4) {
       const baseY = wyTop0 - Math.round(((bx - wx0) / (wx1 - wx0)) * (wyTop0 - wyTop1)) + winH;
       const bh = 4 + ((bx * 3) % 5);
       c.rect(bx, baseY - bh, 3, bh, '#1b283b');
       c.px(bx + 1, baseY - bh + 1, '#60a5fa', 160);
     }
-
-    // Glass diagonal sheen
     c.line(wx0 + 2, wyTop0 + 6, wx0 + 7, wyTop0 + 1, '#93c5fd', 110);
-    c.line(wx0 + 10, wyTop0 + 4, wx0 + 15, wyTop0 - 1, '#93c5fd', 90);
-
-    // Center mullion
     const midX = Math.floor((wx0 + wx1) / 2);
     const midTopY = Math.floor((wyTop0 + wyTop1) / 2);
     c.line(midX, midTopY, midX, midTopY + winH, wallDark);
   } else {
-    // Right wall: dark studio panel + wall-mounted tech status screen / neon light bar
     const px0 = 5;
     const px1 = 23;
     const pyTop0 = yTopStart + Math.round(((px0 - xStart) / 26) * 13) + 6;
     const pyTop1 = yTopStart + Math.round(((px1 - xStart) / 26) * 13) + 6;
     const panelH = 14;
-
-    // Frame
     c.fillPolygon(
       [
         [px0 - 1, pyTop0 - 1],
@@ -509,7 +479,6 @@ function createWallSegment(side) {
       ],
       wallDark,
     );
-    // Screen / dark architecture board
     c.fillPolygon(
       [
         [px0, pyTop0],
@@ -519,7 +488,6 @@ function createWallSegment(side) {
       ],
       '#151c28',
     );
-    // Glowing cyan neon bar & diagram nodes on board
     c.line(px0 + 2, pyTop0 + 3, px1 - 2, pyTop1 + 3, '#38bdf8', 220);
     c.line(px0 + 3, pyTop0 + 7, px1 - 5, pyTop1 + 7, '#22c55e', 180);
     c.line(px0 + 2, pyTop0 + 10, px1 - 3, pyTop1 + 10, '#818cf8', 180);
@@ -527,33 +495,20 @@ function createWallSegment(side) {
     c.px(px0 + 11, pyTop0 + 10, '#38bdf8');
   }
 
-  // Outer crisp outlines
   c.line(xStart, yTopStart - 2, xEnd, yTopEnd - 2, outline);
   c.line(xStart, yTopStart + wallH, xEnd, yTopEnd + wallH, outline);
   c.line(xStart, yTopStart - 2, xStart, yTopStart + wallH, outline, 180);
   c.line(xEnd, yTopEnd - 2, xEnd, yTopEnd + wallH, outline, 180);
-
   return c.upscale(2).toPngBuffer();
 }
 
-// ============================================================================
-// 2. FURNITURE — ISOMETRIC DESKS (3 STATES: idle, working, alert)
-// ============================================================================
-function createDesk(state) {
-  // Logical 48x40 -> upscaled 2x = 96x80
+function createSoftwareHouseDesk(state) {
   const c = new PixelCanvas(48, 40);
-
-  // Contact shadow
   c.ellipse(24, 31, 18, 8, '#090b10', 110);
+  c.rect(10, 22, 2, 10, '#252b38');
+  c.rect(23, 28, 2, 9, '#151922');
+  c.rect(36, 22, 2, 10, '#151922');
 
-  // Dark steel desk legs (4 legs)
-  const legColor = '#252b38';
-  const legDark = '#151922';
-  c.rect(10, 22, 2, 10, legColor);
-  c.rect(23, 28, 2, 9, legDark);
-  c.rect(36, 22, 2, 10, legDark);
-
-  // Under-desk PC tower on right leg side
   c.isoBox(33, 20, 4, 2, 8, {
     top: '#323a4c',
     left: '#232938',
@@ -563,7 +518,6 @@ function createDesk(state) {
   c.px(31, 25, state === 'alert' ? '#ef4444' : state === 'working' ? '#22c55e' : '#38bdf8');
   c.px(31, 27, '#475569');
 
-  // Warm wooden tabletop (inspired by reference image's warm oak desks!)
   c.isoBox(24, 10, 17, 8, 3, {
     top: '#a9825c',
     left: '#85603e',
@@ -571,12 +525,9 @@ function createDesk(state) {
     highlight: '#c59e78',
     outline: '#161922',
   });
-
-  // Subtle wood grain pixels on tabletop
   c.line(15, 17, 25, 12, '#997350', 140);
   c.line(19, 21, 31, 15, '#997350', 140);
 
-  // Desk mat (dark charcoal pad)
   c.fillPolygon(
     [
       [23, 15],
@@ -586,58 +537,42 @@ function createDesk(state) {
     ],
     '#202634',
   );
-
-  // Keyboard & mouse on desk mat
   c.line(18, 19, 25, 22, '#64748b');
   c.line(19, 18, 26, 21, '#94a3b8');
   c.rect(28, 20, 2, 2, '#94a3b8');
-
-  // Coffee mug on left corner of desk
   c.rect(11, 15, 3, 3, '#e2e8f0');
   c.px(12, 15, '#78350f');
-  c.px(11, 18, '#64748b');
-
-  // Monitor stand (back-center of desk)
   c.rect(22, 12, 4, 3, '#1e2430');
   c.rect(20, 14, 7, 2, '#334155');
 
-  // Wide Monitor Bezel (angled slightly isometric-front)
   const monX = 14;
   const monY = 2;
   const monW = 20;
   const monH = 11;
   c.rect(monX, monY, monW, monH, '#1b202c');
   c.rect(monX + 1, monY + 1, monW - 2, monH - 2, '#0f141e');
-  // Bezel top highlight
   c.line(monX, monY, monX + monW - 1, monY, '#475569');
 
-  // Monitor screen contents by state
   if (state === 'idle') {
     c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#1e293b');
-    // Subtle standby code bars
     c.line(monX + 4, monY + 4, monX + 10, monY + 4, '#475569');
     c.line(monX + 4, monY + 6, monX + 13, monY + 6, '#334155');
     c.px(monX + monW - 3, monY + monH - 2, '#38bdf8');
   } else if (state === 'working') {
     c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#0c2338');
-    // Bright syntax-highlighted code lines
     c.line(monX + 3, monY + 3, monX + 9, monY + 3, '#38bdf8');
     c.line(monX + 11, monY + 3, monX + 15, monY + 3, '#34d399');
     c.line(monX + 4, monY + 5, monX + 14, monY + 5, '#7dd3fc');
     c.line(monX + 3, monY + 7, monX + 11, monY + 7, '#a78bfa');
     c.line(monX + 13, monY + 7, monX + 16, monY + 7, '#fbbf24');
-    // Screen glow cast onto desk mat & top
     c.ellipse(24, 17, 9, 4, '#38bdf8', 48);
     c.px(monX + monW - 3, monY + monH - 2, '#22c55e');
   } else {
-    // alert state
     c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#3b1118');
-    // Red/Amber hazard frame + exclamation mark
     c.rect(monX + 3, monY + 3, monW - 6, 1, '#ef4444');
     c.rect(monX + 3, monY + monH - 4, monW - 6, 1, '#ef4444');
     c.rect(monX + 9, monY + 3, 2, 4, '#fbbf24');
     c.rect(monX + 9, monY + 8, 2, 1, '#fbbf24');
-    // Warm red glow cast onto desk
     c.ellipse(24, 17, 10, 4, '#ef4444', 58);
     c.px(monX + monW - 3, monY + monH - 2, '#ef4444');
   }
@@ -645,15 +580,9 @@ function createDesk(state) {
   return c.upscale(2).toPngBuffer();
 }
 
-// ============================================================================
-// 3. PROPS (server-rack, plant, coffee-station)
-// ============================================================================
-function createServerRack() {
-  // Logical 32x44 -> upscaled 2x = 64x88
+function createSoftwareHouseServerRack() {
   const c = new PixelCanvas(32, 44);
   c.ellipse(16, 37, 11, 5, '#090b10', 110);
-
-  // Tall dark server cabinet
   c.isoBox(16, 4, 10, 5, 24, {
     top: '#444e63',
     left: '#2b3242',
@@ -661,8 +590,6 @@ function createServerRack() {
     highlight: '#63718d',
     outline: '#12151e',
   });
-
-  // Rack bays on front-left face + glowing status LEDs
   const ledColors = ['#22c55e', '#38bdf8', '#22c55e', '#f59e0b', '#22c55e', '#38bdf8'];
   for (let i = 0; i < 6; i += 1) {
     const by = 12 + i * 4;
@@ -671,34 +598,26 @@ function createServerRack() {
     c.px(9, by + 1, ledColors[i]);
     c.px(11, by + 2, i % 2 === 0 ? '#38bdf8' : '#22c55e');
   }
-
-  // Side ventilation grille on front-right face
   for (let i = 0; i < 5; i += 1) {
     const by = 13 + i * 4;
     c.line(18, by + 3, 24, by, '#141821');
   }
-
   return c.upscale(2).toPngBuffer();
 }
 
-function createPlant() {
-  // Logical 24x32 -> upscaled 2x = 48x64
+function createSoftwareHousePlant() {
   const c = new PixelCanvas(24, 32);
   c.ellipse(12, 27, 7, 3, '#090b10', 110);
-
-  // Isometric ceramic pot
   c.isoBox(12, 16, 6, 3, 6, {
-    top: '#523a29', // dark potting soil
+    top: '#523a29',
     left: '#cbd5e1',
     right: '#94a3b8',
     highlight: '#e2e8f0',
     outline: '#151922',
   });
-  // Pot rim
   c.line(6, 19, 12, 22, '#f1f5f9');
   c.line(12, 22, 18, 19, '#cbd5e1');
 
-  // Layered lush pixel foliage
   const leaves = new PixelCanvas(24, 32);
   leaves.ellipse(12, 12, 6, 5, '#15803d');
   leaves.ellipse(8, 13, 4, 3, '#16a34a');
@@ -709,24 +628,13 @@ function createPlant() {
   leaves.px(11, 7, '#86efac');
   leaves.px(13, 9, '#86efac');
   leaves.addOutline('#102117', 160);
-
-  // Composite leaves onto pot canvas
-  for (let y = 0; y < 32; y += 1) {
-    for (let x = 0; x < 24; x += 1) {
-      const p = leaves.getPixel(x, y);
-      if (p[3] > 0) c.px(x, y, p);
-    }
-  }
-
+  c.compositeFrom(leaves);
   return c.upscale(2).toPngBuffer();
 }
 
-function createCoffeeStation() {
-  // Logical 32x38 -> upscaled 2x = 64x76
+function createSoftwareHouseCoffeeStation() {
   const c = new PixelCanvas(32, 38);
   c.ellipse(16, 32, 12, 5, '#090b10', 110);
-
-  // Office counter cabinet
   c.isoBox(16, 15, 11, 5, 11, {
     top: '#cbd5e1',
     left: '#64748b',
@@ -734,8 +642,6 @@ function createCoffeeStation() {
     highlight: '#f1f5f9',
     outline: '#141822',
   });
-
-  // Water cooler jug on right side of counter (iconic nod to reference image!)
   c.rect(20, 6, 6, 9, '#38bdf8');
   c.rect(21, 7, 2, 7, '#7dd3fc');
   c.rect(24, 7, 1, 7, '#0284c7');
@@ -743,25 +649,680 @@ function createCoffeeStation() {
   c.rect(20, 15, 6, 3, '#e2e8f0');
   c.px(22, 16, '#ef4444');
   c.px(24, 16, '#3b82f6');
-
-  // Compact dark espresso maker on left side
   c.rect(9, 10, 7, 8, '#1e293b');
   c.rect(10, 11, 5, 2, '#475569');
   c.px(14, 11, '#22c55e');
-  // Coffee mug underneath
   c.rect(11, 15, 3, 3, '#f8fafc');
   c.px(12, 15, '#92400e');
-
-  // Steam pixels
   c.px(12, 8, '#e2e8f0', 160);
   c.px(13, 6, '#e2e8f0', 110);
-
   return c.upscale(2).toPngBuffer();
 }
 
 // ============================================================================
-// 4. CHARACTERS (9 ROLES + DEFAULT x 4 STATES = 40 PNGs)
-// Logical 24x32 -> upscaled 2x = 48x64 (Anchor: x=0.5, y=0.85)
+// THEME 2: CYBERPUNK-LAB (Neon Cyber Grid — Cyan / Magenta / Dark Violet)
+// ============================================================================
+function createCyberpunkFloor(isAlt) {
+  const c = new PixelCanvas(52, 26);
+  const base = isAlt ? '#191229' : '#120d1d';
+  const trace = isAlt ? '#24193b' : '#1b1330';
+  const neonEdge = isAlt ? '#e879f9' : '#22d3ee';
+
+  c.fillPolygon(
+    [
+      [26, 0],
+      [52, 13],
+      [26, 26],
+      [0, 13],
+    ],
+    base,
+  );
+
+  // Inner circuit grid diamond
+  c.line(26, 5, 41, 13, trace);
+  c.line(41, 13, 26, 21, trace);
+  c.line(26, 21, 11, 13, trace);
+  c.line(11, 13, 26, 5, trace);
+  c.line(18, 13, 34, 13, '#2d1e4a');
+
+  // Neon cyan & magenta circuit accents along tile edges
+  c.line(26, 0, 51, 12, '#22d3ee', 150);
+  c.line(26, 0, 1, 12, '#e879f9', 130);
+  c.line(1, 13, 25, 25, '#0b0813');
+  c.line(51, 13, 26, 25, '#0b0813');
+
+  // Glowing cyber nodes at center/corners
+  c.px(26, 13, neonEdge, 210);
+  c.px(26, 2, '#22d3ee', 190);
+  c.px(14, 13, '#e879f9', 140);
+  c.px(38, 13, '#22d3ee', 140);
+
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCyberpunkWall(side) {
+  const c = new PixelCanvas(28, 48);
+  const wallFace = side === 'left' ? '#1c142e' : '#160f26';
+  const wallTrim = side === 'left' ? '#3a275c' : '#2f1f4c';
+  const baseboard = '#0d0917';
+  const outline = '#090611';
+
+  const wallH = 31;
+  const xStart = 1;
+  const xEnd = 27;
+  const yTopStart = side === 'left' ? 16 : 3;
+  const yTopEnd = side === 'left' ? 3 : 16;
+
+  c.fillPolygon(
+    [
+      [xStart, yTopStart],
+      [xEnd, yTopEnd],
+      [xEnd, yTopEnd + wallH],
+      [xStart, yTopStart + wallH],
+    ],
+    wallFace,
+  );
+  c.fillPolygon(
+    [
+      [xStart, yTopStart - 2],
+      [xEnd, yTopEnd - 2],
+      [xEnd, yTopEnd + 1],
+      [xStart, yTopStart + 1],
+    ],
+    wallTrim,
+  );
+  c.fillPolygon(
+    [
+      [xStart, yTopStart + wallH - 4],
+      [xEnd, yTopEnd + wallH - 4],
+      [xEnd, yTopEnd + wallH],
+      [xStart, yTopStart + wallH],
+    ],
+    baseboard,
+  );
+
+  // Dual horizontal neon LED strips (cyan top trim + magenta bottom trim)
+  c.line(xStart + 1, yTopStart + 2, xEnd - 1, yTopEnd + 2, '#22d3ee', 210);
+  c.line(xStart + 1, yTopStart + wallH - 5, xEnd - 1, yTopEnd + wallH - 5, '#e879f9', 220);
+
+  if (side === 'left') {
+    // Cyber rain-lit window with neon towers
+    const wx0 = 5;
+    const wx1 = 23;
+    const wyTop0 = yTopStart - Math.round(((wx0 - xStart) / 26) * 13) + 6;
+    const wyTop1 = yTopStart - Math.round(((wx1 - xStart) / 26) * 13) + 6;
+    const winH = 15;
+    c.fillPolygon(
+      [
+        [wx0 - 1, wyTop0 - 1],
+        [wx1 + 1, wyTop1 - 1],
+        [wx1 + 1, wyTop1 + winH + 1],
+        [wx0 - 1, wyTop0 + winH + 1],
+      ],
+      '#0b0714',
+    );
+    c.fillPolygon(
+      [
+        [wx0, wyTop0],
+        [wx1, wyTop1],
+        [wx1, wyTop1 + winH],
+        [wx0, wyTop0 + winH],
+      ],
+      '#150b29',
+    );
+    c.fillPolygon(
+      [
+        [wx0, wyTop0],
+        [wx1, wyTop1],
+        [wx1, wyTop1 + 5],
+        [wx0, wyTop0 + 5],
+      ],
+      '#3b1557',
+    );
+    for (let bx = wx0 + 2; bx < wx1 - 2; bx += 4) {
+      const baseY = wyTop0 - Math.round(((bx - wx0) / (wx1 - wx0)) * (wyTop0 - wyTop1)) + winH;
+      const bh = 5 + ((bx * 5) % 6);
+      c.rect(bx, baseY - bh, 3, bh, '#0d0718');
+      c.px(bx + 1, baseY - bh + 1, bx % 8 === 3 ? '#e879f9' : '#22d3ee');
+      c.px(bx + 1, baseY - bh + 3, '#f472b6', 180);
+    }
+  } else {
+    // Right wall: Glowing holographic telemetry screen
+    const px0 = 5;
+    const px1 = 23;
+    const pyTop0 = yTopStart + Math.round(((px0 - xStart) / 26) * 13) + 6;
+    const pyTop1 = yTopStart + Math.round(((px1 - xStart) / 26) * 13) + 6;
+    const panelH = 14;
+    c.fillPolygon(
+      [
+        [px0 - 1, pyTop0 - 1],
+        [px1 + 1, pyTop1 - 1],
+        [px1 + 1, pyTop1 + panelH + 1],
+        [px0 - 1, pyTop0 + panelH + 1],
+      ],
+      '#22d3ee',
+      160,
+    );
+    c.fillPolygon(
+      [
+        [px0, pyTop0],
+        [px1, pyTop1],
+        [px1, pyTop1 + panelH],
+        [px0, pyTop0 + panelH],
+      ],
+      '#0b1326',
+    );
+    c.line(px0 + 2, pyTop0 + 3, px1 - 2, pyTop1 + 3, '#22d3ee');
+    c.line(px0 + 3, pyTop0 + 7, px1 - 4, pyTop1 + 7, '#e879f9');
+    c.line(px0 + 2, pyTop0 + 11, px1 - 3, pyTop1 + 11, '#38bdf8');
+    c.px(px0 + 7, pyTop0 + 5, '#f0abfc');
+    c.px(px0 + 13, pyTop0 + 9, '#67e8f9');
+  }
+
+  c.line(xStart, yTopStart - 2, xEnd, yTopEnd - 2, outline);
+  c.line(xStart, yTopStart + wallH, xEnd, yTopEnd + wallH, outline);
+  c.line(xStart, yTopStart - 2, xStart, yTopStart + wallH, outline, 180);
+  c.line(xEnd, yTopEnd - 2, xEnd, yTopEnd + wallH, outline, 180);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCyberpunkDesk(state) {
+  const c = new PixelCanvas(48, 40);
+  c.ellipse(24, 31, 18, 8, '#080510', 130);
+
+  // Dark metallic cyber legs with cyan edge strip
+  c.rect(10, 22, 2, 10, '#2a2042');
+  c.rect(23, 28, 2, 9, '#19132a');
+  c.rect(36, 22, 2, 10, '#19132a');
+
+  // Neon mini-core PC under desk
+  c.isoBox(33, 20, 4, 2, 8, {
+    top: '#322552',
+    left: '#211838',
+    right: '#171029',
+    outline: '#0d0917',
+  });
+  c.line(31, 24, 31, 28, state === 'alert' ? '#ff3b5c' : '#22d3ee');
+
+  // Dark carbon-metallic cyber desk top
+  c.isoBox(24, 10, 17, 8, 3, {
+    top: '#2e2445',
+    left: '#211836',
+    right: '#181129',
+    highlight: '#52407a',
+    outline: '#0d0917',
+  });
+  // Neon cyan/magenta under-edge trim along front-left and front-right desk edges
+  const trimColor = state === 'alert' ? '#ff3b5c' : state === 'working' ? '#22d3ee' : '#a855f7';
+  c.line(8, 21, 24, 29, trimColor, 220);
+  c.line(24, 29, 40, 21, state === 'alert' ? '#fb923c' : '#e879f9', 220);
+
+  // Glowing holo desk mat & backlit keyboard
+  c.fillPolygon(
+    [
+      [23, 15],
+      [33, 20],
+      [24, 24],
+      [14, 19],
+    ],
+    '#140f24',
+  );
+  c.line(18, 19, 25, 22, '#e879f9');
+  c.line(19, 18, 26, 21, '#22d3ee');
+  c.rect(28, 20, 2, 2, '#67e8f9');
+
+  // Energy drink can on left
+  c.rect(11, 14, 3, 4, '#22d3ee');
+  c.rect(11, 16, 3, 1, '#e879f9');
+
+  // Holo Monitor Stand & Frameless Bezel
+  c.rect(22, 12, 4, 3, '#1a132b');
+  c.rect(20, 14, 7, 2, '#3b2b63');
+
+  const monX = 14;
+  const monY = 2;
+  const monW = 20;
+  const monH = 11;
+  c.rect(monX, monY, monW, monH, '#161026');
+  c.rect(monX + 1, monY + 1, monW - 2, monH - 2, '#0c0817');
+  c.line(monX, monY, monX + monW - 1, monY, trimColor);
+
+  if (state === 'idle') {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#1f1338');
+    c.line(monX + 4, monY + 5, monX + 15, monY + 5, '#a855f7');
+    c.px(monX + monW - 3, monY + monH - 2, '#e879f9');
+  } else if (state === 'working') {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#0c1f3a');
+    c.line(monX + 3, monY + 3, monX + 10, monY + 3, '#22d3ee');
+    c.line(monX + 12, monY + 3, monX + 16, monY + 3, '#e879f9');
+    c.line(monX + 4, monY + 5, monX + 15, monY + 5, '#67e8f9');
+    c.line(monX + 3, monY + 7, monX + 11, monY + 7, '#f0abfc');
+    c.line(monX + 13, monY + 7, monX + 16, monY + 7, '#22d3ee');
+    c.ellipse(24, 17, 10, 4, '#22d3ee', 62);
+    c.ellipse(24, 18, 6, 2.5, '#e879f9', 36);
+    c.px(monX + monW - 3, monY + monH - 2, '#22d3ee');
+  } else {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#420d1d');
+    c.rect(monX + 3, monY + 3, monW - 6, 1, '#ff3b5c');
+    c.rect(monX + 3, monY + monH - 4, monW - 6, 1, '#ff3b5c');
+    c.rect(monX + 9, monY + 3, 2, 4, '#fb923c');
+    c.rect(monX + 9, monY + 8, 2, 1, '#fb923c');
+    c.ellipse(24, 17, 10, 4, '#ff3b5c', 70);
+    c.px(monX + monW - 3, monY + monH - 2, '#ff3b5c');
+  }
+
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCyberpunkNeonCore() {
+  // server-rack.png -> Neon Core Monolith (64x88)
+  const c = new PixelCanvas(32, 44);
+  c.ellipse(16, 37, 11, 5, '#090612', 130);
+  c.isoBox(16, 4, 10, 5, 24, {
+    top: '#322352',
+    left: '#1c1330',
+    right: '#130c22',
+    highlight: '#22d3ee',
+    outline: '#090611',
+  });
+  // Vertical glowing cyan & magenta plasma conduits
+  c.line(10, 12, 10, 32, '#22d3ee');
+  c.line(13, 14, 13, 34, '#e879f9');
+  for (let i = 0; i < 6; i += 1) {
+    const by = 13 + i * 4;
+    c.px(10, by, '#ecfeff');
+    c.px(13, by + 1, '#fdf4ff');
+    c.line(18, by + 2, 24, by - 1, i % 2 === 0 ? '#22d3ee' : '#a855f7', 160);
+  }
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCyberpunkBonsai() {
+  // plant.png -> Cyber Bonsai (48x64)
+  const c = new PixelCanvas(24, 32);
+  c.ellipse(12, 27, 7, 3, '#090612', 120);
+  c.isoBox(12, 17, 6, 3, 5, {
+    top: '#24183b',
+    left: '#2f204d',
+    right: '#1e1433',
+    highlight: '#22d3ee',
+    outline: '#0b0714',
+  });
+  c.line(6, 20, 12, 23, '#22d3ee');
+  c.line(12, 23, 18, 20, '#e879f9');
+
+  const tree = new PixelCanvas(24, 32);
+  // Dark curved bonsai trunk
+  tree.rect(11, 12, 2, 7, '#3f2e5e');
+  tree.rect(9, 13, 3, 2, '#3f2e5e');
+  // Neon cyan & magenta foliage pads
+  tree.ellipse(8, 11, 4, 2.5, '#0891b2');
+  tree.ellipse(8, 10, 3, 1.5, '#22d3ee');
+  tree.ellipse(15, 10, 4, 2.5, '#a21caf');
+  tree.ellipse(15, 9, 3, 1.5, '#e879f9');
+  tree.ellipse(12, 7, 3.5, 2.2, '#06b6d4');
+  tree.px(11, 6, '#67e8f9');
+  tree.px(15, 8, '#f5d0fe');
+  tree.addOutline('#0d0818', 160);
+  c.compositeFrom(tree);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCyberpunkSynthDispenser() {
+  // coffee-station.png -> Synth Dispenser (64x76)
+  const c = new PixelCanvas(32, 38);
+  c.ellipse(16, 32, 12, 5, '#090612', 125);
+  c.isoBox(16, 14, 11, 5, 12, {
+    top: '#322352',
+    left: '#1e1536',
+    right: '#150e26',
+    highlight: '#e879f9',
+    outline: '#0a0612',
+  });
+  // Glowing neon synth tubes
+  c.rect(9, 6, 5, 10, '#22d3ee');
+  c.rect(10, 7, 2, 8, '#a5f3fc');
+  c.rect(15, 7, 5, 9, '#e879f9');
+  c.rect(16, 8, 2, 7, '#f5d0fe');
+  c.rect(21, 9, 4, 7, '#a855f7');
+  // Dispenser bay LEDs
+  c.line(8, 22, 14, 25, '#22d3ee');
+  c.px(10, 26, '#e879f9');
+  c.px(12, 27, '#22d3ee');
+  return c.upscale(2).toPngBuffer();
+}
+
+// ============================================================================
+// THEME 3: COZY-LOFT (Warm Wood Loft — Dark Walnut / Oak / Amber Lamp)
+// ============================================================================
+function createCozyLoftFloor(isAlt) {
+  const c = new PixelCanvas(52, 26);
+  const base = isAlt ? '#362820' : '#2c211b';
+  const plankAlt = isAlt ? '#3e2e24' : '#33261f';
+  const seam = '#1d1511';
+  const highlight = isAlt ? '#4d3a2e' : '#403026';
+
+  c.fillPolygon(
+    [
+      [26, 0],
+      [52, 13],
+      [26, 26],
+      [0, 13],
+    ],
+    base,
+  );
+
+  // Subtle diagonal parquet wood plank bands inside tile
+  for (let y = 1; y < 25; y += 1) {
+    for (let x = 2; x < 50; x += 1) {
+      const [, , , a] = c.getPixel(x, y);
+      if (a === 0) continue;
+      const band = Math.floor((isAlt ? x - y * 2 + 60 : x + y * 2) / 8);
+      if (band % 2 === 0) {
+        c.px(x, y, plankAlt);
+      }
+      if ((isAlt ? x - y * 2 + 60 : x + y * 2) % 8 === 0) {
+        c.px(x, y, seam, 140);
+      }
+    }
+  }
+
+  c.line(26, 0, 51, 12, highlight);
+  c.line(26, 0, 1, 12, highlight);
+  c.line(1, 13, 25, 25, seam);
+  c.line(51, 13, 26, 25, seam);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCozyLoftWall(side) {
+  const c = new PixelCanvas(28, 48);
+  const wallFace = side === 'left' ? '#3d2c24' : '#33241d';
+  const wallTrim = side === 'left' ? '#634738' : '#573e30';
+  const baseboard = '#211712';
+  const outline = '#140e0b';
+
+  const wallH = 31;
+  const xStart = 1;
+  const xEnd = 27;
+  const yTopStart = side === 'left' ? 16 : 3;
+  const yTopEnd = side === 'left' ? 3 : 16;
+
+  c.fillPolygon(
+    [
+      [xStart, yTopStart],
+      [xEnd, yTopEnd],
+      [xEnd, yTopEnd + wallH],
+      [xStart, yTopStart + wallH],
+    ],
+    wallFace,
+  );
+  c.fillPolygon(
+    [
+      [xStart, yTopStart - 2],
+      [xEnd, yTopEnd - 2],
+      [xEnd, yTopEnd + 1],
+      [xStart, yTopStart + 1],
+    ],
+    wallTrim,
+  );
+  c.fillPolygon(
+    [
+      [xStart, yTopStart + wallH - 4],
+      [xEnd, yTopEnd + wallH - 4],
+      [xEnd, yTopEnd + wallH],
+      [xStart, yTopStart + wallH],
+    ],
+    baseboard,
+  );
+
+  // Warm amber architectural accent strip
+  c.line(xStart + 1, yTopStart + wallH - 5, xEnd - 1, yTopEnd + wallH - 5, '#f59e0b', 140);
+
+  if (side === 'left') {
+    // Cozy warm loft window with golden dusk twilight
+    const wx0 = 5;
+    const wx1 = 23;
+    const wyTop0 = yTopStart - Math.round(((wx0 - xStart) / 26) * 13) + 5;
+    const wyTop1 = yTopStart - Math.round(((wx1 - xStart) / 26) * 13) + 5;
+    const winH = 16;
+    c.fillPolygon(
+      [
+        [wx0 - 1, wyTop0 - 1],
+        [wx1 + 1, wyTop1 - 1],
+        [wx1 + 1, wyTop1 + winH + 1],
+        [wx0 - 1, wyTop0 + winH + 1],
+      ],
+      '#241812',
+    );
+    c.fillPolygon(
+      [
+        [wx0, wyTop0],
+        [wx1, wyTop1],
+        [wx1, wyTop1 + winH],
+        [wx0, wyTop0 + winH],
+      ],
+      '#3a2a38',
+    );
+    // Warm sunset amber horizon band
+    c.fillPolygon(
+      [
+        [wx0, wyTop0 + 9],
+        [wx1, wyTop1 + 9],
+        [wx1, wyTop1 + winH],
+        [wx0, wyTop0 + winH],
+      ],
+      '#b45309',
+    );
+    c.fillPolygon(
+      [
+        [wx0, wyTop0 + 12],
+        [wx1, wyTop1 + 12],
+        [wx1, wyTop1 + winH],
+        [wx0, wyTop0 + winH],
+      ],
+      '#f59e0b',
+      170,
+    );
+    const midX = Math.floor((wx0 + wx1) / 2);
+    const midTopY = Math.floor((wyTop0 + wyTop1) / 2);
+    c.line(midX, midTopY, midX, midTopY + winH, '#241812');
+    c.line(wx0, wyTop0 + 8, wx1, wyTop1 + 8, '#241812');
+  } else {
+    // Right wall: Wood acoustic slats + warm amber wall sconce lamp
+    for (let sx = 4; sx <= 24; sx += 3) {
+      const syTop = yTopStart + Math.round(((sx - xStart) / 26) * 13) + 3;
+      c.line(sx, syTop, sx, syTop + wallH - 9, '#261a14', 180);
+    }
+    // Warm amber wall sconce glow in center
+    const lx = 14;
+    const ly = yTopStart + 14;
+    c.ellipse(lx, ly + 1, 6, 5, '#f59e0b', 55);
+    c.rect(lx - 1, ly - 1, 3, 4, '#fbbf24');
+    c.px(lx, ly, '#fef3c7');
+  }
+
+  c.line(xStart, yTopStart - 2, xEnd, yTopEnd - 2, outline);
+  c.line(xStart, yTopStart + wallH, xEnd, yTopEnd + wallH, outline);
+  c.line(xStart, yTopStart - 2, xStart, yTopStart + wallH, outline, 180);
+  c.line(xEnd, yTopEnd - 2, xEnd, yTopEnd + wallH, outline, 180);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCozyLoftDesk(state) {
+  const c = new PixelCanvas(48, 40);
+  c.ellipse(24, 31, 18, 8, '#0c0806', 115);
+
+  // Matte black iron loft legs
+  c.rect(10, 22, 2, 10, '#1f1a18');
+  c.rect(23, 28, 2, 9, '#171311');
+  c.rect(36, 22, 2, 10, '#171311');
+
+  // Warm wooden side drawer unit under right side
+  c.isoBox(33, 20, 4, 2, 8, {
+    top: '#8c623d',
+    left: '#704d2e',
+    right: '#593b22',
+    outline: '#160f0b',
+  });
+  c.px(31, 25, '#fbbf24');
+  c.px(31, 28, '#fbbf24');
+
+  // Honey-oak tabletop
+  c.isoBox(24, 10, 17, 8, 3, {
+    top: '#ba8c5e',
+    left: '#966b43',
+    right: '#785332',
+    highlight: '#d4a87a',
+    outline: '#1c140e',
+  });
+  c.line(15, 17, 25, 12, '#a87b4f', 150);
+  c.line(19, 21, 31, 15, '#a87b4f', 150);
+
+  // Felt warm-charcoal desk mat + keyboard
+  c.fillPolygon(
+    [
+      [23, 15],
+      [33, 20],
+      [24, 24],
+      [14, 19],
+    ],
+    '#29221e',
+  );
+  c.line(18, 19, 25, 22, '#a8a29e');
+  c.line(19, 18, 26, 21, '#e7e5e4');
+  c.rect(28, 20, 2, 2, '#d6d3d1');
+
+  // Brass amber desk lamp on left corner!
+  c.rect(9, 15, 3, 2, '#b45309');
+  c.line(10, 15, 11, 10, '#d97706');
+  c.rect(10, 9, 4, 2, '#f59e0b');
+  if (state === 'working') {
+    c.ellipse(13, 16, 6, 3.5, '#fbbf24', 72);
+    c.px(12, 11, '#fef3c7');
+  } else if (state === 'idle') {
+    c.ellipse(13, 16, 4, 2, '#f59e0b', 34);
+  }
+
+  // Monitor
+  c.rect(22, 12, 4, 3, '#292524');
+  c.rect(20, 14, 7, 2, '#44403c');
+  const monX = 14;
+  const monY = 2;
+  const monW = 20;
+  const monH = 11;
+  c.rect(monX, monY, monW, monH, '#29221e');
+  c.rect(monX + 1, monY + 1, monW - 2, monH - 2, '#171210');
+  c.line(monX, monY, monX + monW - 1, monY, '#78716c');
+
+  if (state === 'idle') {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#29201b');
+    c.line(monX + 4, monY + 5, monX + 12, monY + 5, '#78716c');
+    c.px(monX + monW - 3, monY + monH - 2, '#f59e0b');
+  } else if (state === 'working') {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#261c14');
+    c.line(monX + 3, monY + 3, monX + 9, monY + 3, '#fbbf24');
+    c.line(monX + 11, monY + 3, monX + 15, monY + 3, '#34d399');
+    c.line(monX + 4, monY + 5, monX + 15, monY + 5, '#fde68a');
+    c.line(monX + 3, monY + 7, monX + 12, monY + 7, '#fb923c');
+    c.ellipse(24, 17, 9, 4, '#fbbf24', 52);
+    c.px(monX + monW - 3, monY + monH - 2, '#22c55e');
+  } else {
+    c.rect(monX + 2, monY + 2, monW - 4, monH - 4, '#451212');
+    c.rect(monX + 3, monY + 3, monW - 6, 1, '#ef4444');
+    c.rect(monX + 3, monY + monH - 4, monW - 6, 1, '#ef4444');
+    c.rect(monX + 9, monY + 3, 2, 4, '#fbbf24');
+    c.rect(monX + 9, monY + 8, 2, 1, '#fbbf24');
+    c.ellipse(24, 17, 10, 4, '#f97316', 62);
+    c.px(monX + monW - 3, monY + monH - 2, '#ef4444');
+  }
+
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCozyLoftBookshelf() {
+  // server-rack.png -> Warm Studio Bookshelf (64x88)
+  const c = new PixelCanvas(32, 44);
+  c.ellipse(16, 37, 11, 5, '#0c0806', 115);
+  c.isoBox(16, 4, 10, 5, 24, {
+    top: '#8c623d',
+    left: '#5c3d24',
+    right: '#452d1a',
+    highlight: '#b07f53',
+    outline: '#1a110b',
+  });
+  // Bookshelf tiers with colorful books on front-left face
+  const bookColors = ['#f59e0b', '#14b8a6', '#e7e5e4', '#ef4444', '#38bdf8', '#fb923c'];
+  for (let row = 0; row < 5; row += 1) {
+    const by = 12 + row * 4;
+    c.line(7, by + 1, 15, by + 5, '#2b1b10');
+    c.rect(8, by, 2, 2, bookColors[(row * 2) % bookColors.length]);
+    c.rect(10, by + 1, 2, 2, bookColors[(row * 2 + 1) % bookColors.length]);
+    c.rect(12, by + 2, 2, 2, bookColors[(row * 2 + 3) % bookColors.length]);
+  }
+  // Small warm amber lamp on top of bookshelf
+  c.rect(15, 5, 3, 2, '#fbbf24');
+  c.ellipse(16, 6, 4, 2, '#f59e0b', 55);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCozyLoftMonstera() {
+  // plant.png -> Warm Terracotta Monstera (48x64)
+  const c = new PixelCanvas(24, 32);
+  c.ellipse(12, 27, 7, 3, '#0c0806', 115);
+  c.isoBox(12, 16, 6, 3, 6, {
+    top: '#473021',
+    left: '#c25930',
+    right: '#994120',
+    highlight: '#df784c',
+    outline: '#1c110b',
+  });
+
+  const leaves = new PixelCanvas(24, 32);
+  leaves.ellipse(12, 11, 7, 5, '#14532d');
+  leaves.ellipse(7, 12, 4, 3.5, '#15803d');
+  leaves.ellipse(17, 12, 4, 3.5, '#166534');
+  leaves.ellipse(12, 7, 4.5, 3.5, '#16a34a');
+  leaves.ellipse(9, 9, 3, 2, '#4ade80');
+  leaves.px(11, 7, '#86efac');
+  leaves.px(15, 9, '#22c55e');
+  // Monstera leaf slits
+  leaves.px(8, 12, '#14532d');
+  leaves.px(16, 11, '#14532d');
+  leaves.addOutline('#0e1f13', 160);
+  c.compositeFrom(leaves);
+  return c.upscale(2).toPngBuffer();
+}
+
+function createCozyLoftEspressoBar() {
+  // coffee-station.png -> Warm Espresso Bar (64x76)
+  const c = new PixelCanvas(32, 38);
+  c.ellipse(16, 32, 12, 5, '#0c0806', 115);
+  c.isoBox(16, 15, 11, 5, 11, {
+    top: '#b8895a',
+    left: '#7a5230',
+    right: '#5c3c22',
+    highlight: '#d6a97a',
+    outline: '#1a110b',
+  });
+  // Copper / Brass Espresso Machine
+  c.rect(9, 8, 9, 9, '#b45309');
+  c.rect(10, 9, 7, 3, '#d97706');
+  c.rect(11, 13, 5, 4, '#292524');
+  c.px(15, 10, '#22c55e');
+  // Two ceramic latte mugs on counter
+  c.rect(12, 15, 3, 2, '#fef3c7');
+  c.rect(20, 14, 3, 3, '#f5f5f4');
+  c.px(21, 14, '#78350f');
+  c.rect(24, 15, 3, 2, '#fde68a');
+  // Rising cozy steam
+  c.px(13, 6, '#fef3c7', 170);
+  c.px(21, 11, '#fef3c7', 150);
+  c.px(22, 9, '#fef3c7', 100);
+  return c.upscale(2).toPngBuffer();
+}
+
+// ============================================================================
+// CHARACTERS (9 ROLES + DEFAULT x 4 STATES = 40 PNGs — Shared Across Themes)
 // ============================================================================
 const CHARACTER_SPECS = [
   {
@@ -867,7 +1428,6 @@ const CHARACTER_SPECS = [
 ];
 
 function createCharacterSprite(spec, pose) {
-  // Logical 24x32 -> upscaled 2x = 48x64
   const c = new PixelCanvas(24, 32);
   const topHi = shadeHex(spec.top, 26);
   const topLo = shadeHex(spec.top, -28);
@@ -875,13 +1435,10 @@ function createCharacterSprite(spec, pose) {
   const skinLo = shadeHex(spec.skin, -22);
   const shoe = '#111827';
 
-  // Vertical bob offset by pose
-  const headY = pose === 'working' ? 6 : pose === 'alert' ? 4 : pose === 'walk' ? 5 : 5;
+  const headY = pose === 'working' ? 6 : pose === 'alert' ? 4 : 5;
   const torsoY = headY + 8;
 
-  // --- LEGS & SHOES ---
   if (pose === 'walk') {
-    // Mid-stride isometric walking legs
     c.rect(8, torsoY + 7, 3, 5, spec.pants);
     c.rect(7, torsoY + 12, 4, 2, shoe);
     c.rect(13, torsoY + 6, 3, 5, shadeHex(spec.pants, -12));
@@ -893,46 +1450,37 @@ function createCharacterSprite(spec, pose) {
     c.rect(12, torsoY + 12, 4, 2, shoe);
   }
 
-  // --- TORSO / OUTFIT ---
   c.rect(8, torsoY, 8, 8, spec.top);
   c.rect(8, torsoY, 3, 7, topHi);
   c.rect(14, torsoY + 1, 2, 7, topLo);
-  // Collar / Shirt V
   c.rect(11, torsoY, 2, 2, '#f8fafc');
-  // Belt line
   c.rect(8, torsoY + 7, 8, 1, '#1e293b');
 
-  // --- ARMS BY POSE ---
   if (pose === 'working') {
-    // Both arms angled forward typing
     c.rect(6, torsoY + 1, 2, 4, topHi);
     c.rect(6, torsoY + 5, 3, 2, spec.skin);
     c.rect(16, torsoY + 1, 2, 4, topLo);
     c.rect(15, torsoY + 5, 3, 2, spec.skin);
   } else if (pose === 'alert') {
-    // Arms raised up in alert!
     c.rect(6, torsoY - 3, 2, 5, topHi);
     c.rect(6, torsoY - 4, 2, 2, spec.skin);
     c.rect(16, torsoY - 3, 2, 5, topLo);
     c.rect(16, torsoY - 4, 2, 2, spec.skin);
   } else if (pose === 'walk') {
-    // Swinging arms while walking
     c.rect(6, torsoY + 1, 2, 5, topHi);
     c.rect(6, torsoY + 6, 2, 2, spec.skin);
     c.rect(16, torsoY, 2, 5, topLo);
     c.rect(16, torsoY + 5, 2, 2, spec.skin);
   } else {
-    // Calm idle arms
     c.rect(6, torsoY + 1, 2, 5, topHi);
     c.rect(6, torsoY + 6, 2, 2, spec.skin);
     c.rect(16, torsoY + 1, 2, 5, topLo);
     c.rect(16, torsoY + 6, 2, 2, spec.skin);
   }
 
-  // --- ROLE ACCESSORIES ON TORSO / HANDS ---
   if (spec.accessory === 'tie_gold') {
     c.rect(11, torsoY + 1, 2, 5, spec.accent);
-    c.px(9, torsoY + 2, '#fde047'); // gold lapel pin
+    c.px(9, torsoY + 2, '#fde047');
   } else if (spec.accessory === 'clipboard') {
     c.rect(15, torsoY + 3, 4, 5, '#e2e8f0');
     c.rect(16, torsoY + 2, 2, 1, '#94a3b8');
@@ -943,7 +1491,7 @@ function createCharacterSprite(spec, pose) {
   } else if (spec.accessory === 'hoodie') {
     c.px(10, torsoY + 2, spec.accent);
     c.px(13, torsoY + 2, spec.accent);
-    c.rect(9, torsoY + 4, 6, 2, topLo); // hoodie kangaroo pocket
+    c.rect(9, torsoY + 4, 6, 2, topLo);
   } else if (spec.accessory === 'badge_terminal') {
     c.rect(13, torsoY + 2, 2, 3, '#0f172a');
     c.px(13, torsoY + 3, '#2dd4bf');
@@ -955,30 +1503,25 @@ function createCharacterSprite(spec, pose) {
     c.px(11, torsoY + 5, '#f8fafc');
   }
 
-  // --- HEAD ---
   c.rect(8, headY, 8, 8, spec.skin);
-  c.rect(14, headY + 1, 2, 6, skinLo); // right cheek shade
+  c.rect(14, headY + 1, 2, 6, skinLo);
 
-  // Eyes & Expression
   if (pose === 'alert') {
-    // Wide alert eyes + open mouth
     c.rect(9, headY + 4, 2, 2, '#ffffff');
     c.px(10, headY + 4, '#111827');
     c.rect(13, headY + 4, 2, 2, '#ffffff');
     c.px(14, headY + 4, '#111827');
     c.px(11, headY + 6, '#991b1b');
   } else if (pose === 'working') {
-    // Focused eyes looking slightly forward-down
     c.px(10, headY + 4, '#0f172a');
     c.px(14, headY + 4, '#0f172a');
-    c.px(9, headY + 4, '#38bdf8', 110); // monitor glint in eyes!
+    c.px(9, headY + 4, '#38bdf8', 110);
     c.px(13, headY + 4, '#38bdf8', 110);
   } else {
     c.px(10, headY + 4, '#0f172a');
     c.px(14, headY + 4, '#0f172a');
   }
 
-  // Glasses for architect & visual_reviewer
   if (spec.accessory === 'glasses_blueprint' || spec.accessory === 'glasses_lens') {
     const rim = spec.accessory === 'glasses_lens' ? '#c084fc' : '#1e293b';
     c.rect(9, headY + 3, 3, 3, rim, 180);
@@ -988,11 +1531,10 @@ function createCharacterSprite(spec, pose) {
     c.px(12, headY + 4, rim);
   }
 
-  // --- HAIR & HEADGEAR ---
   if (spec.hairStyle === 'cap') {
     c.rect(7, headY - 1, 10, 3, '#1e293b');
     c.rect(8, headY - 2, 8, 2, spec.top);
-    c.rect(13, headY + 1, 5, 1, spec.accent); // cap visor
+    c.rect(13, headY + 1, 5, 1, spec.accent);
   } else {
     c.rect(8, headY - 1, 8, 3, spec.hair);
     c.rect(9, headY - 1, 4, 1, hairHi);
@@ -1006,14 +1548,13 @@ function createCharacterSprite(spec, pose) {
       c.rect(7, headY, 1, 3, spec.hair);
     } else if (spec.hairStyle === 'swept') {
       c.rect(7, headY, 2, 2, spec.hair);
-      c.px(14, headY, '#94a3b8'); // executive silver temple highlight
+      c.px(14, headY, '#94a3b8');
     } else {
       c.rect(7, headY, 1, 3, spec.hair);
       c.rect(16, headY, 1, 3, spec.hair);
     }
   }
 
-  // Studio headphones for UI Designer
   if (spec.accessory === 'headphones') {
     c.line(8, headY - 2, 15, headY - 2, '#f472b6');
     c.rect(6, headY + 2, 2, 4, '#f472b6');
@@ -1021,10 +1562,8 @@ function createCharacterSprite(spec, pose) {
     c.px(6, headY + 3, '#fdf2f8');
   }
 
-  // Crisp 1px pixel-art dark outline around whole silhouette
   c.addOutline('#141824', 180);
 
-  // Subtle alert rim pulse tint
   if (pose === 'alert') {
     c.px(7, headY - 2, '#ef4444', 180);
     c.px(16, headY - 2, '#ef4444', 180);
@@ -1034,10 +1573,9 @@ function createCharacterSprite(spec, pose) {
 }
 
 // ============================================================================
-// 5. FX SPRITES (shadow, handoff-package, bubble-working, bubble-alert, bubble-done)
+// FX SPRITES (Shared Across Themes)
 // ============================================================================
 function createShadowFx() {
-  // Logical 20x10 -> upscaled 2x = 40x20
   const c = new PixelCanvas(20, 10);
   c.ellipse(10, 5, 8.5, 4, '#05070b', 95);
   c.ellipse(10, 5, 6, 2.6, '#05070b', 110);
@@ -1045,29 +1583,25 @@ function createShadowFx() {
 }
 
 function createHandoffPackageFx() {
-  // Logical 12x12 -> upscaled 2x = 24x24
   const c = new PixelCanvas(12, 12);
   c.rect(2, 3, 8, 6, '#fde047');
   c.rect(2, 3, 8, 2, '#fef08a');
   c.line(2, 4, 5, 6, '#b45309');
   c.line(9, 4, 6, 6, '#b45309');
-  c.rect(5, 5, 2, 2, '#06b6d4'); // glowing cyan data seal
+  c.rect(5, 5, 2, 2, '#06b6d4');
   c.addOutline('#18181b', 160);
   return c.upscale(2).toPngBuffer();
 }
 
 function createBubbleWorkingFx() {
-  // Logical 16x12 -> upscaled 2x = 32x24
   const c = new PixelCanvas(16, 12);
   c.rect(2, 2, 12, 7, '#0f172a');
   c.rect(3, 1, 10, 1, '#38bdf8');
   c.rect(3, 9, 10, 1, '#38bdf8');
   c.rect(1, 2, 1, 7, '#38bdf8');
   c.rect(14, 2, 1, 7, '#38bdf8');
-  // Tail
   c.rect(7, 10, 2, 1, '#38bdf8');
   c.px(7, 11, '#38bdf8');
-  // 3 glowing code dots
   c.rect(4, 4, 2, 2, '#7dd3fc');
   c.rect(7, 4, 2, 2, '#38bdf8');
   c.rect(10, 4, 2, 2, '#34d399');
@@ -1075,13 +1609,11 @@ function createBubbleWorkingFx() {
 }
 
 function createBubbleAlertFx() {
-  // Logical 14x14 -> upscaled 2x = 28x28
   const c = new PixelCanvas(14, 14);
   c.ellipse(7, 6, 5.2, 5.2, '#ef4444');
   c.ellipse(7, 6, 4.2, 4.2, '#dc2626');
   c.px(7, 11, '#ef4444');
   c.px(7, 12, '#ef4444');
-  // Crisp white exclamation mark
   c.rect(6, 3, 2, 4, '#ffffff');
   c.rect(6, 8, 2, 2, '#ffffff');
   c.addOutline('#18181b', 160);
@@ -1089,13 +1621,11 @@ function createBubbleAlertFx() {
 }
 
 function createBubbleDoneFx() {
-  // Logical 14x14 -> upscaled 2x = 28x28
   const c = new PixelCanvas(14, 14);
   c.ellipse(7, 6, 5.2, 5.2, '#22c55e');
   c.ellipse(7, 6, 4.2, 4.2, '#16a34a');
   c.px(7, 11, '#22c55e');
   c.px(7, 12, '#22c55e');
-  // Crisp white checkmark
   c.line(4, 6, 6, 8, '#ffffff');
   c.line(6, 8, 10, 4, '#ffffff');
   c.line(4, 7, 6, 9, '#ffffff');
@@ -1105,23 +1635,50 @@ function createBubbleDoneFx() {
 }
 
 // ============================================================================
-// 6. THEME MANIFEST & README WRITER
+// THEME DEFINITIONS + MANIFEST & README BUILDERS
 // ============================================================================
-function buildThemeManifest() {
-  return {
-    id: THEME_ID,
+const SHARED_ANCHORS = {
+  floor: { x: 0.5, y: 0.5 },
+  wallLeft: { x: 0.5, y: 0.86 },
+  wallRight: { x: 0.5, y: 0.86 },
+  desk: { x: 0.5, y: 0.68 },
+  prop: { x: 0.5, y: 0.8 },
+  character: { x: 0.5, y: 0.85 },
+};
+
+const SHARED_THEME_ASSETS = {
+  base: {
+    floorTile: 'base/floor-tile.png',
+    floorTileAlt: 'base/floor-tile-alt.png',
+    wallLeft: 'base/wall-left.png',
+    wallRight: 'base/wall-right.png',
+  },
+  furniture: {
+    deskIdle: 'furniture/desk-idle.png',
+    deskWorking: 'furniture/desk-working.png',
+    deskAlert: 'furniture/desk-alert.png',
+  },
+  props: {
+    serverRack: 'props/server-rack.png',
+    plant: 'props/plant.png',
+    coffeeStation: 'props/coffee-station.png',
+  },
+};
+
+const SHARED_DECOR_PLACEMENTS = [
+  { prop: 'plant', edge: 'top-left', offsetX: 0, offsetY: 0 },
+  { prop: 'coffeeStation', edge: 'back-left', offsetX: 0, offsetY: 2 },
+  { prop: 'plant', edge: 'back-left', offsetX: 0, offsetY: 6 },
+  { prop: 'serverRack', edge: 'back-right', offsetX: 5, offsetY: 0 },
+  { prop: 'serverRack', edge: 'back-right', offsetX: 6, offsetY: 0 },
+  { prop: 'serverRack', edge: 'back-right', offsetX: 7, offsetY: 0 },
+  { prop: 'plant', edge: 'top-right', offsetX: 8, offsetY: 0 },
+];
+
+const THEME_GENERATORS = [
+  {
+    id: 'software-house',
     name: 'Software House Studio',
-    version: '1.0.0',
-    tileWidth: 104,
-    tileHeight: 52,
-    anchors: {
-      floor: { x: 0.5, y: 0.5 },
-      wallLeft: { x: 0.5, y: 0.86 },
-      wallRight: { x: 0.5, y: 0.86 },
-      desk: { x: 0.5, y: 0.68 },
-      prop: { x: 0.5, y: 0.8 },
-      character: { x: 0.5, y: 0.85 },
-    },
     palette: {
       background: '#09090b',
       slabLeft: '#0f131c',
@@ -1131,40 +1688,99 @@ function buildThemeManifest() {
       screenAlertGlow: '#ef4444',
       handoffLine: '#22d3ee',
     },
-    assets: {
-      base: {
-        floorTile: 'base/floor-tile.png',
-        floorTileAlt: 'base/floor-tile-alt.png',
-        wallLeft: 'base/wall-left.png',
-        wallRight: 'base/wall-right.png',
-      },
-      furniture: {
-        deskIdle: 'furniture/desk-idle.png',
-        deskWorking: 'furniture/desk-working.png',
-        deskAlert: 'furniture/desk-alert.png',
-      },
-      props: {
-        serverRack: 'props/server-rack.png',
-        plant: 'props/plant.png',
-        coffeeStation: 'props/coffee-station.png',
-      },
+    render: {
+      floor: () => createSoftwareHouseFloor(false),
+      floorAlt: () => createSoftwareHouseFloor(true),
+      wallLeft: () => createSoftwareHouseWall('left'),
+      wallRight: () => createSoftwareHouseWall('right'),
+      deskIdle: () => createSoftwareHouseDesk('idle'),
+      deskWorking: () => createSoftwareHouseDesk('working'),
+      deskAlert: () => createSoftwareHouseDesk('alert'),
+      serverRack: () => createSoftwareHouseServerRack(),
+      plant: () => createSoftwareHousePlant(),
+      coffeeStation: () => createSoftwareHouseCoffeeStation(),
     },
-    decorPlacements: [
-      { prop: 'plant', edge: 'top-left', offsetX: 0, offsetY: 0 },
-      { prop: 'coffeeStation', edge: 'back-left', offsetX: 0, offsetY: 2 },
-      { prop: 'plant', edge: 'back-left', offsetX: 0, offsetY: 6 },
-      { prop: 'serverRack', edge: 'back-right', offsetX: 5, offsetY: 0 },
-      { prop: 'serverRack', edge: 'back-right', offsetX: 6, offsetY: 0 },
-      { prop: 'serverRack', edge: 'back-right', offsetX: 7, offsetY: 0 },
-      { prop: 'plant', edge: 'top-right', offsetX: 8, offsetY: 0 },
-    ],
+  },
+  {
+    id: 'cyberpunk-lab',
+    name: 'Cyberpunk Neon Lab',
+    palette: {
+      background: '#080510',
+      slabLeft: '#0e081a',
+      slabRight: '#1a0f2e',
+      rimBorder: '#22d3ee',
+      screenWorkingGlow: '#22d3ee',
+      screenAlertGlow: '#ff3b5c',
+      handoffLine: '#e879f9',
+    },
+    render: {
+      floor: () => createCyberpunkFloor(false),
+      floorAlt: () => createCyberpunkFloor(true),
+      wallLeft: () => createCyberpunkWall('left'),
+      wallRight: () => createCyberpunkWall('right'),
+      deskIdle: () => createCyberpunkDesk('idle'),
+      deskWorking: () => createCyberpunkDesk('working'),
+      deskAlert: () => createCyberpunkDesk('alert'),
+      serverRack: () => createCyberpunkNeonCore(),
+      plant: () => createCyberpunkBonsai(),
+      coffeeStation: () => createCyberpunkSynthDispenser(),
+    },
+  },
+  {
+    id: 'cozy-loft',
+    name: 'Cozy Warm Loft',
+    palette: {
+      background: '#0c0907',
+      slabLeft: '#16100c',
+      slabRight: '#241a13',
+      rimBorder: '#8c623d',
+      screenWorkingGlow: '#fbbf24',
+      screenAlertGlow: '#f97316',
+      handoffLine: '#fbbf24',
+    },
+    render: {
+      floor: () => createCozyLoftFloor(false),
+      floorAlt: () => createCozyLoftFloor(true),
+      wallLeft: () => createCozyLoftWall('left'),
+      wallRight: () => createCozyLoftWall('right'),
+      deskIdle: () => createCozyLoftDesk('idle'),
+      deskWorking: () => createCozyLoftDesk('working'),
+      deskAlert: () => createCozyLoftDesk('alert'),
+      serverRack: () => createCozyLoftBookshelf(),
+      plant: () => createCozyLoftMonstera(),
+      coffeeStation: () => createCozyLoftEspressoBar(),
+    },
+  },
+];
+
+function buildThemeManifest(themeDef) {
+  return {
+    id: themeDef.id,
+    name: themeDef.name,
+    version: '1.0.0',
+    tileWidth: 104,
+    tileHeight: 52,
+    anchors: SHARED_ANCHORS,
+    palette: themeDef.palette,
+    assets: SHARED_THEME_ASSETS,
+    decorPlacements: SHARED_DECOR_PLACEMENTS,
   };
 }
 
 function buildReadmeMarkdown() {
   return `# Poh-company Isometric Pixel Art Assets
 
-โฟลเดอร์นี้เก็บไฟล์ภาพ **16-bit/32-bit Isometric Pixel Art** แบบแยกเลเยอร์สำหรับฉากห้องทำงาน PixiJS (\`apps/web/src/features/office-canvas/\`) โดยออกแบบให้เปลี่ยนภาพทับได้ทันทีโดยไม่ต้องแก้โค้ด และรองรับการเพิ่มธีมฐานใหม่ในอนาคต (Multi-Theme)
+โฟลเดอร์นี้เก็บไฟล์ภาพ **16-bit/32-bit Isometric Pixel Art** แบบแยกเลเยอร์สำหรับฉากห้องทำงาน PixiJS (\`apps/web/src/features/office-canvas/\`) รองรับระบบ **Multi-Theme Live Swapping** และสามารถนำภาพที่วาดเองมาวางทับได้ทันทีโดยไม่ต้องแก้โค้ด
+
+---
+
+## ธีมฐานที่ติดตั้งไว้ (Installed Base Themes)
+
+| Theme ID | ชื่อธีม | สไตล์ | รายละเอียดพร็อพ (\`props/\`) |
+| --- | --- | --- | --- |
+| \`software-house\` | **Software House Studio** | Dark Tech Studio (ค่าเริ่มต้น) | ตู้เซิร์ฟเวอร์, ต้นไม้กระถางขาว, มุมกาแฟ + ตู้น้ำ |
+| \`cyberpunk-lab\` | **Cyberpunk Neon Lab** | Dark Neon Cyan / Magenta Grid + จอ Holo | Neon Core Monolith, Cyber Bonsai, Synth Dispenser |
+| \`cozy-loft\` | **Cozy Warm Loft** | พื้นไม้ปาร์เกต์วอลนัตเข้ม + ไฟวอร์มอำพัน | ชั้นหนังสือไม้สตูดิโอ, มอนสเตอร่ากระถางดินเผา, บาร์เอสเปรสโซ |
 
 ---
 
@@ -1174,22 +1790,10 @@ function buildReadmeMarkdown() {
 apps/web/public/assets/office/
 ├── README.md
 ├── themes/
-│   └── software-house/              # ธีมฐานหลัก (Poh Software House)
-│       ├── theme.manifest.json      # เมทาดาตาธีม: tileSize, anchors, palette, decorPlacements
-│       ├── base/
-│       │   ├── floor-tile.png
-│       │   ├── floor-tile-alt.png
-│       │   ├── wall-left.png
-│       │   └── wall-right.png
-│       ├── furniture/
-│       │   ├── desk-idle.png
-│       │   ├── desk-working.png
-│       │   └── desk-alert.png
-│       └── props/
-│           ├── server-rack.png
-│           ├── plant.png
-│           └── coffee-station.png
-├── characters/                      # แยก 1 โฟลเดอร์ต่อ 1 ตำแหน่ง
+│   ├── software-house/              # theme.manifest.json + base/ + furniture/ + props/
+│   ├── cyberpunk-lab/               # theme.manifest.json + base/ + furniture/ + props/
+│   └── cozy-loft/                   # theme.manifest.json + base/ + furniture/ + props/
+├── characters/                      # แยก 1 โฟลเดอร์ต่อ 1 ตำแหน่ง (แชร์ข้ามทุกธีม)
 │   ├── ceo_manager/                 # idle.png, working.png, alert.png, walk.png
 │   ├── pm_ba/
 │   ├── architect/
@@ -1210,44 +1814,39 @@ apps/web/public/assets/office/
 
 ---
 
-## ขนาดพิกเซลและจุด Anchor มาตรฐาน
+## ขนาดพิกเซลและจุด Anchor มาตรฐาน (เหมือนกันทุกธีม)
 
 | หมวด | ไฟล์ | ขนาด (Width × Height) | Anchor (x, y) | หมายเหตุ |
 | --- | --- | :---: | :---: | --- |
 | **Base (พื้น)** | \`floor-tile.png\`, \`floor-tile-alt.png\` | \`104 × 52\` px | \`(0.5, 0.5)\` | อัตราส่วน Isometric 2:1 ตรงกับ \`TILE_WIDTH\`/\`TILE_HEIGHT\` |
 | **Base (ผนัง)** | \`wall-left.png\`, \`wall-right.png\` | \`56 × 96\` px | \`(0.5, 0.86)\` | ผนังชิดขอบบนซ้าย-บนขวาของห้อง |
 | **Furniture** | \`desk-idle.png\`, \`desk-working.png\`, \`desk-alert.png\` | \`96 × 80\` px | \`(0.5, 0.68)\` | โต๊ะทำงาน + จอคอมพิวเตอร์ 3 สถานะ |
-| **Props** | \`server-rack.png\` | \`64 × 88\` px | \`(0.5, 0.80)\` | ตู้เซิร์ฟเวอร์มีไฟสถานะ |
-| **Props** | \`plant.png\` | \`48 × 64\` px | \`(0.5, 0.82)\` | กระถางต้นไม้ประดับห้อง |
-| **Props** | \`coffee-station.png\` | \`64 × 76\` px | \`(0.5, 0.80)\` | มุมกาแฟและตู้น้ำ |
+| **Props** | \`server-rack.png\` | \`64 × 88\` px | \`(0.5, 0.80)\` | พร็อพแนวตั้งหลัก (Server / Neon Core / Bookshelf) |
+| **Props** | \`plant.png\` | \`48 × 64\` px | \`(0.5, 0.82)\` | ต้นไม้ประดับห้องตามธีม |
+| **Props** | \`coffee-station.png\` | \`64 × 76\` px | \`(0.5, 0.80)\` | มุมเครื่องดื่มตามธีม |
 | **Characters** | \`idle.png\`, \`working.png\`, \`alert.png\`, \`walk.png\` | \`48 × 64\` px | \`(0.5, 0.85)\` | พื้นหลังโปร่งใส (RGBA PNG) วางเท้าตรงกลางล่าง |
 | **FX** | \`shadow.png\` | \`40 × 20\` px | \`(0.5, 0.5)\` | เงาใต้เท้า |
 | **FX** | \`handoff-package.png\` | \`24 × 24\` px | \`(0.5, 0.5)\` | ซอง/แพ็กเกจตอนเดิน Handoff |
 | **FX** | \`bubble-working.png\` | \`32 × 24\` px | \`(0.5, 1.0)\` | ไอคอนกำลังทำงานเหนือหัว |
 | **FX** | \`bubble-alert.png\`, \`bubble-done.png\` | \`28 × 28\` px | \`(0.5, 1.0)\` | ไอคอนแจ้งเตือนและสำเร็จ |
 
-> ทุก Texture ถูกบังคับโหลดด้วย \`scaleMode = 'nearest'\` ใน PixiJS เพื่อให้คมชัดระดับ Pixel-Perfect เมื่อซูมเข้า-ออก
+> ทุก Texture ถูกบังคับโหลดด้วย \`scaleMode = 'nearest'\` ใน PixiJS เพื่อให้คมชัดระดับ Pixel-Perfect เมื่อซูมเข้า-ออก และสลับธีมสดๆ ได้โดยไม่รีเซ็ตกล้องหรือแอนิเมชัน
 
 ---
 
 ## วิธีเปลี่ยนภาพเอง (Drop-in Replacement)
 
-1. เตรียมภาพ Pixel Art แบบพื้นหลังโปร่งใส (\`.png\`) ให้มีขนาดและตำแหน่ง Anchor ใกล้เคียงตารางด้านบน
-2. นำไปวางทับชื่อไฟล์เดิมได้เลย เช่น ต้องการเปลี่ยนตัวละคร Frontend Dev ให้วางทับใน:
-   \`apps/web/public/assets/office/characters/frontend_dev/{idle,working,alert,walk}.png\`
-3. รีเฟรชหน้าเว็บ ภาพใหม่จะถูกโหลดอัตโนมัติโดยไม่ต้องแก้โค้ด (หากไฟล์ใดหายไป ระบบจะ Fallback ไปใช้ตัวละคร \`default/\` หรือ Placeholder อย่างปลอดภัยไม่พัง)
-4. หากต้องการรีเจนภาพมาตรฐานชุดเดิมทั้งหมดกลับมา สามารถรันคำสั่ง:
-   \`\`\`bash
-   pnpm --filter @poh-company/web assets:pixel
-   \`\`\`
+1. เตรียมภาพ Pixel Art แบบพื้นหลังโปร่งใส (\`.png\`) ให้มีขนาดและตำแหน่ง Anchor ตามตารางด้านบน
+2. นำไปวางทับชื่อไฟล์เดิมได้เลย เช่น เปลี่ยนโต๊ะในธีม Cyberpunk Lab ที่ \`themes/cyberpunk-lab/furniture/desk-working.png\` หรือเปลี่ยนตัวละครที่ \`characters/frontend_dev/{idle,working,alert,walk}.png\`
+3. รีเฟรชหน้าเว็บ ภาพใหม่จะแสดงอัตโนมัติ (หากต้องการรีเจนภาพมาตรฐานทั้ง 3 ธีมกลับมา ให้รัน \`pnpm --filter @poh-company/web assets:pixel\`)
 
 ---
 
-## วิธีเพิ่มธีมฐานใหม่ในอนาคต (Multi-Theme)
+## วิธีเพิ่มธีมฐานใหม่ในอนาคต (ธีมที่ 4, 5, ...)
 
-1. คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\` (เช่น \`themes/content-agency/\`)
-2. เปลี่ยนไฟล์ภาพใน \`base/\`, \`furniture/\`, \`props/\` และปรับ \`id\`, \`name\`, \`palette\`, \`decorPlacements\` ใน \`themes/<new-theme-id>/theme.manifest.json\`
-3. เพิ่มการแมป \`domain_type\` หรือ \`slug\` → \`<new-theme-id>\` ใน \`apps/web/src/features/office-canvas/office-theme-registry.ts\` เพียงจุดเดียว
+1. คัดลอกโฟลเดอร์ \`themes/software-house/\` เป็น \`themes/<new-theme-id>/\`
+2. เปลี่ยนไฟล์ภาพใน \`base/\`, \`furniture/\`, \`props/\` และแก้ \`id\`, \`name\`, \`palette\` ใน \`theme.manifest.json\`
+3. เพิ่มรายการธีมใหม่ลงใน \`OFFICE_THEMES\` ใน \`apps/web/src/features/office-canvas/office-theme-registry.ts\` — ปุ่มเปลี่ยนธีมบนหน้าเว็บ (\`ThemeSwitcher\`) จะโชว์ธีมใหม่ให้อัตโนมัติทันที
 `;
 }
 
@@ -1257,27 +1856,27 @@ apps/web/public/assets/office/
 function main() {
   let fileCount = 0;
 
-  // 1. Theme base
-  const themeBase = `themes/${THEME_ID}`;
-  writeAssetFile(`${themeBase}/base/floor-tile.png`, createFloorTile(false));
-  writeAssetFile(`${themeBase}/base/floor-tile-alt.png`, createFloorTile(true));
-  writeAssetFile(`${themeBase}/base/wall-left.png`, createWallSegment('left'));
-  writeAssetFile(`${themeBase}/base/wall-right.png`, createWallSegment('right'));
-  fileCount += 4;
+  // 1. All Themes (software-house, cyberpunk-lab, cozy-loft)
+  for (const themeDef of THEME_GENERATORS) {
+    const themeBase = `themes/${themeDef.id}`;
+    writeAssetFile(`${themeBase}/base/floor-tile.png`, themeDef.render.floor());
+    writeAssetFile(`${themeBase}/base/floor-tile-alt.png`, themeDef.render.floorAlt());
+    writeAssetFile(`${themeBase}/base/wall-left.png`, themeDef.render.wallLeft());
+    writeAssetFile(`${themeBase}/base/wall-right.png`, themeDef.render.wallRight());
+    writeAssetFile(`${themeBase}/furniture/desk-idle.png`, themeDef.render.deskIdle());
+    writeAssetFile(`${themeBase}/furniture/desk-working.png`, themeDef.render.deskWorking());
+    writeAssetFile(`${themeBase}/furniture/desk-alert.png`, themeDef.render.deskAlert());
+    writeAssetFile(`${themeBase}/props/server-rack.png`, themeDef.render.serverRack());
+    writeAssetFile(`${themeBase}/props/plant.png`, themeDef.render.plant());
+    writeAssetFile(`${themeBase}/props/coffee-station.png`, themeDef.render.coffeeStation());
+    writeAssetFile(
+      `${themeBase}/theme.manifest.json`,
+      Buffer.from(`${JSON.stringify(buildThemeManifest(themeDef), null, 2)}\n`, 'utf8'),
+    );
+    fileCount += 10;
+  }
 
-  // 2. Theme furniture
-  writeAssetFile(`${themeBase}/furniture/desk-idle.png`, createDesk('idle'));
-  writeAssetFile(`${themeBase}/furniture/desk-working.png`, createDesk('working'));
-  writeAssetFile(`${themeBase}/furniture/desk-alert.png`, createDesk('alert'));
-  fileCount += 3;
-
-  // 3. Theme props
-  writeAssetFile(`${themeBase}/props/server-rack.png`, createServerRack());
-  writeAssetFile(`${themeBase}/props/plant.png`, createPlant());
-  writeAssetFile(`${themeBase}/props/coffee-station.png`, createCoffeeStation());
-  fileCount += 3;
-
-  // 4. Characters (9 roles + default, 4 poses each)
+  // 2. Characters (9 roles + default, 4 poses each)
   const poses = ['idle', 'working', 'alert', 'walk'];
   for (const spec of CHARACTER_SPECS) {
     for (const pose of poses) {
@@ -1286,7 +1885,7 @@ function main() {
     }
   }
 
-  // 5. FX
+  // 3. FX
   writeAssetFile('fx/shadow.png', createShadowFx());
   writeAssetFile('fx/handoff-package.png', createHandoffPackageFx());
   writeAssetFile('fx/bubble-working.png', createBubbleWorkingFx());
@@ -1294,15 +1893,11 @@ function main() {
   writeAssetFile('fx/bubble-done.png', createBubbleDoneFx());
   fileCount += 5;
 
-  // 6. Manifest + README
-  writeAssetFile(
-    `${themeBase}/theme.manifest.json`,
-    Buffer.from(`${JSON.stringify(buildThemeManifest(), null, 2)}\n`, 'utf8'),
-  );
+  // 4. README
   writeAssetFile('README.md', Buffer.from(buildReadmeMarkdown(), 'utf8'));
 
   console.log(
-    `[assets:pixel] Generated ${fileCount} PNG pixel art assets + theme.manifest.json + README.md in ${OUTPUT_ROOT}`,
+    `[assets:pixel] Generated ${fileCount} PNG pixel art assets across ${THEME_GENERATORS.length} themes + manifests + README.md in ${OUTPUT_ROOT}`,
   );
 }
 

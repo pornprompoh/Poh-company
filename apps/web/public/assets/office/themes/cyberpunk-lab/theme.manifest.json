@@ -1,0 +1,104 @@
+{
+  "id": "cyberpunk-lab",
+  "name": "Cyberpunk Neon Lab",
+  "version": "1.0.0",
+  "tileWidth": 104,
+  "tileHeight": 52,
+  "anchors": {
+    "floor": {
+      "x": 0.5,
+      "y": 0.5
+    },
+    "wallLeft": {
+      "x": 0.5,
+      "y": 0.86
+    },
+    "wallRight": {
+      "x": 0.5,
+      "y": 0.86
+    },
+    "desk": {
+      "x": 0.5,
+      "y": 0.68
+    },
+    "prop": {
+      "x": 0.5,
+      "y": 0.8
+    },
+    "character": {
+      "x": 0.5,
+      "y": 0.85
+    }
+  },
+  "palette": {
+    "background": "#080510",
+    "slabLeft": "#0e081a",
+    "slabRight": "#1a0f2e",
+    "rimBorder": "#22d3ee",
+    "screenWorkingGlow": "#22d3ee",
+    "screenAlertGlow": "#ff3b5c",
+    "handoffLine": "#e879f9"
+  },
+  "assets": {
+    "base": {
+      "floorTile": "base/floor-tile.png",
+      "floorTileAlt": "base/floor-tile-alt.png",
+      "wallLeft": "base/wall-left.png",
+      "wallRight": "base/wall-right.png"
+    },
+    "furniture": {
+      "deskIdle": "furniture/desk-idle.png",
+      "deskWorking": "furniture/desk-working.png",
+      "deskAlert": "furniture/desk-alert.png"
+    },
+    "props": {
+      "serverRack": "props/server-rack.png",
+      "plant": "props/plant.png",
+      "coffeeStation": "props/coffee-station.png"
+    }
+  },
+  "decorPlacements": [
+    {
+      "prop": "plant",
+      "edge": "top-left",
+      "offsetX": 0,
+      "offsetY": 0
+    },
+    {
+      "prop": "coffeeStation",
+      "edge": "back-left",
+      "offsetX": 0,
+      "offsetY": 2
+    },
+    {
+      "prop": "plant",
+      "edge": "back-left",
+      "offsetX": 0,
+      "offsetY": 6
+    },
+    {
+      "prop": "serverRack",
+      "edge": "back-right",
+      "offsetX": 5,
+      "offsetY": 0
+    },
+    {
+      "prop": "serverRack",
+      "edge": "back-right",
+      "offsetX": 6,
+      "offsetY": 0
+    },
+    {
+      "prop": "serverRack",
+      "edge": "back-right",
+      "offsetX": 7,
+      "offsetY": 0
+    },
+    {
+      "prop": "plant",
+      "edge": "top-right",
+      "offsetX": 8,
+      "offsetY": 0
+    }
+  ]
+}

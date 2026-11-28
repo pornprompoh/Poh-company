@@ -26,6 +26,7 @@ import {
 } from '@/features/office-canvas/office-theme-registry';
 import {
   loadOfficeAssetBundle,
+  loadThemeAssetsOnly,
   type LoadedOfficeAssetBundle,
 } from '@/features/office-canvas/pixel-asset-loader';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
@@ -87,10 +88,13 @@ export class OfficeScene {
 
   private unsubscribeBus: (() => void) | null = null;
   private worldBounds: WorldScreenBounds | null = null;
+  private lastGridBounds: GridBounds | null = null;
+  private lastDeskPositions: readonly DeskPosition[] = [];
   private pendingEntities: readonly OfficeAgentEntity[] = [];
   private activeThemeId: OfficeThemeId;
   private loadedAssets: LoadedOfficeAssetBundle | null = null;
   private assetLoadGeneration = 0;
+  private themeSwapRequestId = 0;
   private isInitialized = false;
   private isDestroyed = false;
 
@@ -183,13 +187,50 @@ export class OfficeScene {
     }
   }
 
-  public setTheme(themeId: OfficeThemeId): void {
+  public async setTheme(themeId: OfficeThemeId): Promise<void> {
     if (this.activeThemeId === themeId) {
       return;
     }
     this.activeThemeId = themeId;
-    if (this.isInitialized && !this.isDestroyed) {
-      void this.loadAssetsAndRebuild();
+
+    if (!this.isInitialized || this.isDestroyed) {
+      return;
+    }
+
+    // If initial scene assets haven't mounted yet, trigger a full asset load for the new theme.
+    if (this.loadedAssets === null || this.lastGridBounds === null) {
+      await this.loadAssetsAndRebuild();
+      return;
+    }
+
+    // Live Theme Swap with Race Condition Guard:
+    // Preserves camera Pan/Zoom, active AgentSprite states/walk_handoff, and overlayLabelLayer.
+    const swapId = ++this.themeSwapRequestId;
+    const nextTheme = await loadThemeAssetsOnly(themeId);
+
+    if (
+      this.isDestroyed ||
+      swapId !== this.themeSwapRequestId ||
+      this.loadedAssets === null ||
+      this.lastGridBounds === null
+    ) {
+      return;
+    }
+
+    this.loadedAssets = {
+      ...this.loadedAssets,
+      themeId,
+      theme: nextTheme,
+    };
+
+    this.clearEnvironmentLayers();
+    this.drawFloorGrid(this.lastGridBounds);
+    this.drawBackWalls(this.lastGridBounds);
+    this.drawThemeProps(this.lastGridBounds, this.lastDeskPositions);
+
+    for (const desk of this.desksById.values()) {
+      const liveState = this.spritesById.get(desk.agentId)?.getState() ?? 'idle';
+      this.syncDeskVisualState(desk, liveState, true);
     }
   }
 
@@ -211,6 +252,7 @@ export class OfficeScene {
     }
     this.isDestroyed = true;
     this.assetLoadGeneration += 1;
+    this.themeSwapRequestId += 1;
 
     this.unsubscribeBus?.();
     this.unsubscribeBus = null;

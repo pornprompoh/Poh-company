@@ -1,13 +1,42 @@
 import type { Agent } from '@poh-company/shared';
 
-export type OfficeThemeId = 'software-house' | (string & {});
+export type OfficeThemeId = 'software-house' | 'cyberpunk-lab' | 'cozy-loft' | (string & {});
 
 export const DEFAULT_OFFICE_THEME_ID: OfficeThemeId = 'software-house';
 export const OFFICE_ASSETS_BASE_URL = '/assets/office';
+export const OFFICE_THEME_STORAGE_PREFIX = 'poh-company:office-theme:';
 
 export type CharacterPoseKey = 'idle' | 'working' | 'alert' | 'walk';
 export type OfficePropKey = 'serverRack' | 'plant' | 'coffeeStation';
 export type OfficeDecorEdge = 'top-left' | 'top-right' | 'back-left' | 'back-right';
+
+export interface OfficeThemeCatalogItem {
+  readonly id: OfficeThemeId;
+  readonly name: string;
+  readonly tagline: string;
+  readonly previewSwatches: readonly [string, string, string, string];
+}
+
+export const OFFICE_THEMES: readonly OfficeThemeCatalogItem[] = [
+  {
+    id: 'software-house',
+    name: 'Software House',
+    tagline: 'Dark tech studio',
+    previewSwatches: ['#2e374a', '#a9825c', '#38bdf8', '#22c55e'],
+  },
+  {
+    id: 'cyberpunk-lab',
+    name: 'Cyberpunk Lab',
+    tagline: 'Neon cyber grid',
+    previewSwatches: ['#191229', '#22d3ee', '#e879f9', '#3b1c5a'],
+  },
+  {
+    id: 'cozy-loft',
+    name: 'Cozy Loft',
+    tagline: 'Warm wood loft',
+    previewSwatches: ['#362820', '#b8895a', '#f59e0b', '#15803d'],
+  },
+] as const;
 
 export interface OfficeAnchor {
   readonly x: number;
@@ -83,16 +112,21 @@ export interface CompanyThemeHint {
   readonly theme_id?: OfficeThemeId | null;
 }
 
+const REGISTERED_THEME_IDS: ReadonlySet<string> = new Set<string>(
+  OFFICE_THEMES.map((item) => item.id),
+);
+
 /**
  * Registry mapping company domain_type / slug values to installed theme folders.
- * Future themes (e.g. content-agency, ecommerce-lab) can be registered here in one place.
  */
 const REGISTERED_THEME_ALIASES: Readonly<Record<string, OfficeThemeId>> = {
   software_house: 'software-house',
   'software-house': 'software-house',
+  cyberpunk_lab: 'cyberpunk-lab',
+  'cyberpunk-lab': 'cyberpunk-lab',
+  cozy_loft: 'cozy-loft',
+  'cozy-loft': 'cozy-loft',
 };
-
-const REGISTERED_THEME_IDS: ReadonlySet<string> = new Set<string>(['software-house']);
 
 export const DEFAULT_SOFTWARE_HOUSE_MANIFEST: OfficeThemeManifest = {
   id: 'software-house',
@@ -208,6 +242,51 @@ function parseDecorPlacements(
   return parsed.length > 0 ? parsed : fallback;
 }
 
+export function isRegisteredOfficeThemeId(themeId: string): themeId is OfficeThemeId {
+  return REGISTERED_THEME_IDS.has(themeId);
+}
+
+export function getOfficeThemeCatalogItem(themeId: OfficeThemeId): OfficeThemeCatalogItem {
+  return (
+    OFFICE_THEMES.find((item) => item.id === themeId) ??
+    OFFICE_THEMES[0] ?? {
+      id: DEFAULT_OFFICE_THEME_ID,
+      name: 'Software House',
+      tagline: 'Dark tech studio',
+      previewSwatches: ['#2e374a', '#a9825c', '#38bdf8', '#22c55e'],
+    }
+  );
+}
+
+export function getStoredCompanyThemeId(companyKey: string | null | undefined): OfficeThemeId | null {
+  if (typeof companyKey !== 'string' || companyKey.trim().length === 0) {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(`${OFFICE_THEME_STORAGE_PREFIX}${companyKey.trim()}`);
+    if (raw !== null && isRegisteredOfficeThemeId(raw)) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredCompanyThemeId(
+  companyKey: string | null | undefined,
+  themeId: OfficeThemeId,
+): void {
+  if (typeof companyKey !== 'string' || companyKey.trim().length === 0) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(`${OFFICE_THEME_STORAGE_PREFIX}${companyKey.trim()}`, themeId);
+  } catch {
+    // Ignore storage quota or private-mode access errors.
+  }
+}
+
 export function resolveCompanyThemeId(company?: CompanyThemeHint | null): OfficeThemeId {
   if (company === undefined || company === null) {
     return DEFAULT_OFFICE_THEME_ID;
@@ -320,13 +399,6 @@ function sanitizeCharacterFolder(raw: string): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-/**
- * Resolves candidate character folder names in priority order:
- * 1. sprite_config.spriteSheetKey (normalized without leading `agent_` prefix used in seed.sql)
- * 2. sprite_config.spriteSheetKey (raw sanitized, if different)
- * 3. agent.role_key
- * 4. 'default' (guaranteed fallback for Custom Agents from Agent Pool)
- */
 export function resolveCharacterCandidateKeys(
   agent: Pick<Agent, 'role_key' | 'sprite_config'>,
 ): readonly string[] {

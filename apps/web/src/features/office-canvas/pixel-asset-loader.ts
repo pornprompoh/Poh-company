@@ -58,6 +58,7 @@ export interface LoadedOfficeAssetBundle {
 const textureCache = new Map<string, Texture | null>();
 const inflightLoads = new Map<string, Promise<Texture | null>>();
 const manifestCache = new Map<OfficeThemeId, OfficeThemeManifest>();
+const themeBundleCache = new Map<OfficeThemeId, LoadedThemeAssets>();
 
 function enforceNearestScaleMode(texture: Texture): Texture {
   texture.source.scaleMode = 'nearest';
@@ -137,7 +138,12 @@ export async function loadThemeManifest(themeId: OfficeThemeId): Promise<OfficeT
   }
 }
 
-async function loadThemeAssets(themeId: OfficeThemeId): Promise<LoadedThemeAssets> {
+export async function loadThemeAssetsOnly(themeId: OfficeThemeId): Promise<LoadedThemeAssets> {
+  const cached = themeBundleCache.get(themeId);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const manifest = await loadThemeManifest(themeId);
 
   const [
@@ -164,12 +170,14 @@ async function loadThemeAssets(themeId: OfficeThemeId): Promise<LoadedThemeAsset
     loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.coffeeStation)),
   ]);
 
-  return {
+  const loaded: LoadedThemeAssets = {
     manifest,
     base: { floorTile, floorTileAlt, wallLeft, wallRight },
     furniture: { deskIdle, deskWorking, deskAlert },
     props: { serverRack, plant, coffeeStation },
   };
+  themeBundleCache.set(themeId, loaded);
+  return loaded;
 }
 
 async function loadFxAssets(): Promise<LoadedFxAssets> {
@@ -240,7 +248,7 @@ export async function loadOfficeAssetBundle(
   const defaultTexturesPromise = loadCharacterFolder('default');
 
   const [theme, fx, characterResults] = await Promise.all([
-    loadThemeAssets(themeId),
+    loadThemeAssetsOnly(themeId),
     loadFxAssets(),
     Promise.allSettled(
       agents.map(async (agent) => ({
