@@ -7,8 +7,8 @@ import type {
   WorkflowNode,
 } from '@poh-company/shared';
 import { Workflow } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { SplitScreenShell } from '@/components/layout/split-screen-shell';
 import { Button } from '@/components/ui/button';
@@ -104,6 +104,9 @@ function parseWorkflowGraph(raw: unknown): WorkflowGraph {
 
 export function CompanyRoom() {
   const { slug = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const requestedProjectId = searchParams.get('project');
+  const consumedQueryProjectIdRef = useRef<string | null>(null);
   const { user } = useAuth();
 
   const [company, setCompany] = useState<Company | null>(null);
@@ -205,18 +208,29 @@ export function CompanyRoom() {
     };
   }, [slug]);
 
-  // Keep selectedProjectId valid and auto-select the most recent project
+  // Keep selectedProjectId valid, honoring optional ?project=<id> deep-link first
   useEffect(() => {
     if (projects.length === 0) {
       setSelectedProjectId(null);
       return;
     }
+
+    if (
+      requestedProjectId !== null &&
+      consumedQueryProjectIdRef.current !== requestedProjectId &&
+      projects.some((item) => item.id === requestedProjectId)
+    ) {
+      consumedQueryProjectIdRef.current = requestedProjectId;
+      setSelectedProjectId(requestedProjectId);
+      return;
+    }
+
     setSelectedProjectId((current) =>
       current !== null && projects.some((item) => item.id === current)
         ? current
         : (projects[0]?.id ?? null),
     );
-  }, [projects]);
+  }, [projects, requestedProjectId]);
 
   const agentMap = useMemo<ReadonlyMap<string, Agent>>(() => {
     const map = new Map<string, Agent>();
