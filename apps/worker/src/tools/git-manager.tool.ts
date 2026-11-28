@@ -52,6 +52,7 @@ export interface GitCommitLogEntry {
 export interface PushBranchOptions {
   readonly projectRoot: string;
   readonly branchName: string;
+  readonly baseBranch?: string;
   readonly remoteUrl: string;
   readonly token: string;
 }
@@ -291,6 +292,7 @@ export class GitManagerTool {
 
   public async pushBranch(options: PushBranchOptions): Promise<void> {
     const branchName = assertValidFeatureBranchName(options.branchName);
+    const targetBaseBranch = (options.baseBranch ?? this.baseBranch).trim() || 'main';
     const git = await this.ensureIsolatedRepo(options.projectRoot);
 
     // Store ONLY the clean token-free remote URL in .git/config
@@ -303,19 +305,98 @@ export class GitManagerTool {
     }
 
     // Pass authentication transiently via http.extraHeader so GITHUB_TOKEN is NEVER persisted to .git/config
-    const basicAuth = Buffer.from(`x-access-token:${options.token}`, 'utf8').toString('base64');
+    const authArgs =
+      options.token.trim().length > 0
+        ? [
+            '-c',
+            `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${options.token}`, 'utf8').toString('base64')}`,
+          ]
+        : [];
+
+    // Ensure the feature branch shares commit history with remote baseBranch (prevents GitHub HTTP 422 "no history in common")
+    const baseRef = `refs/remotes/origin/${targetBaseBranch}`;
+    let fetchedBase = false;
     try {
       await git.raw([
-        '-c',
-        `http.extraHeader=Authorization: Basic ${basicAuth}`,
-        'push',
-        '-u',
+        ...authArgs,
+        'fetch',
+        '--no-tags',
         'origin',
-        branchName,
+        `+refs/heads/${targetBaseBranch}:${baseRef}`,
       ]);
-    } catch (error: unknown) {
-      const rawMessage = error instanceof Error ? error.message : String(error);
-      throw new Error(`Git push failed for branch "${branchName}": ${maskSecretInText(rawMessage, options.token)}`);
+      fetchedBase = true;
+    } catch {
+      // Remote repo may be empty or base branch not created yet; proceed with push.
+    }
+
+    if (fetchedBase) {
+      let sharesHistory = false;
+      try {
+        const mergeBaseOut = await git.raw(['merge-base', 'HEAD', baseRef]);
+        sharesHistory = mergeBaseOut.trim().length > 0;
+      } catch {
+        sharesHistory = false;
+      }
+
+      if (!sharesHistory) {
+        try {
+          await git.raw([
+            'merge',
+            baseRef,
+            '--allow-unrelated-histories',
+            '-X',
+            'ours',
+            '--no-edit',
+            '-m',
+            `chore(git): sync base branch ${targetBaseBranch} history for pull request`,
+          ]);
+        } catch (mergeError: unknown) {
+          // Abort any partial merge and fall back to --strategy=ours which guarantees zero conflicts
+          await git.raw(['merge', '--abort']).catch(() => undefined);
+          try {
+            await git.raw([
+              'merge',
+              baseRef,
+              '--allow-unrelated-histories',
+              '--strategy=ours',
+              '--no-edit',
+              '-m',
+              `chore(git): link base branch ${targetBaseBranch} history for pull request`,
+            ]);
+          } catch {
+            const rawMergeErr =
+              mergeError instanceof Error ? mergeError.message : String(mergeError);
+            throw new Error(
+              `Failed to link base branch "${targetBaseBranch}" history: ${maskSecretInText(rawMergeErr, options.token)}`,
+            );
+          }
+        }
+      }
+    }
+
+    try {
+      await git.raw([...authArgs, 'push', '-u', 'origin', branchName]);
+    } catch (firstPushError: unknown) {
+      const firstMsg =
+        firstPushError instanceof Error ? firstPushError.message : String(firstPushError);
+      // If a prior orphan push of this same feature branch exists on remote, force-update the feature branch safely
+      // (main/master are strictly forbidden by assertValidFeatureBranchName above)
+      if (/non-fast-forward|fetch first|rejected/i.test(firstMsg)) {
+        try {
+          await git.raw([...authArgs, 'push', '--force', '-u', 'origin', branchName]);
+          return;
+        } catch (forceError: unknown) {
+          const forceMsg =
+            forceError instanceof Error ? forceError.message : String(forceError);
+          throw new Error(
+            `Git push failed for branch "${branchName}": ${maskSecretInText(forceMsg, options.token)}`,
+          );
+        }
+      }
+
+      throw new Error(
+        `Git push failed for branch "${branchName}": ${maskSecretInText(firstMsg, options.token)}`,
+      );
     }
   }
 }

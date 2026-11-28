@@ -305,6 +305,41 @@ describe('Phase 3 Step 3.4 — Git Manager, GitHub PR & Full 9-Agent Benchmark',
 
     const gitConfigContent = await readFile(path.join(isolatedDir, '.git', 'config'), 'utf8');
     assert.ok(!gitConfigContent.includes(fakeToken), 'Token must never be persisted in .git/config');
+
+    // Verify pushBranch links unrelated orphan history with remote main so GitHub PR never fails with HTTP 422
+    const bareRemoteDir = path.join(tempWorkspaceRoot, 'bare-remote.git');
+    const seedCloneDir = path.join(tempWorkspaceRoot, 'seed-main');
+    const fsPromises = await import('node:fs/promises');
+    const { simpleGit } = await import('simple-git');
+    await fsPromises.mkdir(bareRemoteDir, { recursive: true });
+    await fsPromises.mkdir(seedCloneDir, { recursive: true });
+
+    const bareGit = simpleGit({ baseDir: bareRemoteDir });
+    await bareGit.init(['--bare', '-b', 'main']);
+
+    const seedGit = simpleGit({ baseDir: seedCloneDir });
+    await seedGit.init(['-b', 'main']);
+    await seedGit.addConfig('user.name', 'Seed', false, 'local');
+    await seedGit.addConfig('user.email', 'seed@local', false, 'local');
+    await writeFile(path.join(seedCloneDir, 'README.md'), '# Remote Sandbox Repo\n', 'utf8');
+    await seedGit.add('.');
+    await seedGit.commit('Initial remote main commit');
+    await seedGit.addRemote('origin', bareRemoteDir);
+    await seedGit.push(['-u', 'origin', 'main']);
+
+    await gitManager.pushBranch({
+      projectRoot: isolatedDir,
+      branchName: firstCommit.branchName,
+      baseBranch: 'main',
+      remoteUrl: bareRemoteDir,
+      token: '',
+    });
+
+    // Confirm remote feature branch and remote main now share a common ancestor
+    const mergeBase = (
+      await bareGit.raw(['merge-base', 'refs/heads/main', `refs/heads/${firstCommit.branchName}`])
+    ).trim();
+    assert.ok(mergeBase.length >= 7, 'Pushed feature branch must share history with remote main');
   });
 
   it('GithubPrTool creates a new PR and updates + comments when re-run on the same branch', async () => {

@@ -203,6 +203,7 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         await gitManagerTool.pushBranch({
           projectRoot: context.sandbox.projectRoot,
           branchName,
+          baseBranch,
           remoteUrl,
           token,
         });
