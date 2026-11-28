@@ -31,7 +31,9 @@ import {
   type LightingMode,
 } from '@/features/office-canvas/day-night-lighting';
 import { DoorSprite, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+import { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
 import { IdleBreakScheduler } from '@/features/office-canvas/idle-break-scheduler';
+import { InteractionPromptLayer } from '@/features/office-canvas/interaction-prompt-layer';
 import {
   TILE_HEIGHT,
   TILE_WIDTH,
@@ -53,6 +55,16 @@ import {
   type OfficeFloorplan,
   type ResolvedAgentSeat,
 } from '@/features/office-canvas/office-floorplan';
+import {
+  COWORKER_BUMP_RADIUS_TILES,
+  findNearestInteractionTarget,
+  pickCoworkerGreeting,
+  resolveFloorSurface,
+  type BoardTargetInfo,
+  type CoworkerCandidate,
+  type FloorSurfaceKind,
+  type InteractionTarget,
+} from '@/features/office-canvas/office-interaction';
 import {
   DEFAULT_OFFICE_THEME_ID,
   parseCssHexToNumber,
@@ -87,6 +99,9 @@ export interface OfficeSceneOptions {
   readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
+  readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
+  readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
 }
 
 interface DeskVisual {
@@ -123,11 +138,22 @@ export class OfficeScene {
   private readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
   private readonly onDoorSound?: (action: 'open' | 'close') => void;
   private readonly onHandoffReceiveSound?: () => void;
+  private readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
+  private readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  private readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
   private readonly playerController: AgentPlayerController;
   private readonly idleBreakScheduler: IdleBreakScheduler;
   private readonly dayNightLighting: DayNightLighting;
   private readonly ambientFxLayer: AmbientFxLayer;
+  private readonly footstepDustLayer: FootstepDustLayer;
   private readonly speechBubbleLayer: SpeechBubbleLayer;
+  private readonly interactionPromptLayer: InteractionPromptLayer;
+  private readonly coworkerBumpCooldownById = new Map<string, number>();
+  private readonly npcDustTrackById = new Map<
+    string,
+    { lastX: number; lastY: number; strideAcc: number }
+  >();
+  private activeInteractionTarget: InteractionTarget | null = null;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
@@ -177,13 +203,18 @@ export class OfficeScene {
     this.onControlStateChange = options.onControlStateChange;
     this.onDoorSound = options.onDoorSound;
     this.onHandoffReceiveSound = options.onHandoffReceiveSound;
+    this.onFootstepSurface = options.onFootstepSurface;
+    this.onInteractSound = options.onInteractSound;
+    this.onOpenBoardSummary = options.onOpenBoardSummary;
     this.walkability = new OfficeWalkability(this.floorplan);
     this.dayNightLighting = new DayNightLighting(
       this.floorplan,
       options.lightingMode ?? 'auto',
     );
     this.ambientFxLayer = new AmbientFxLayer(this.floorplan, this.activeThemeId);
+    this.footstepDustLayer = new FootstepDustLayer(this.activeThemeId);
     this.speechBubbleLayer = new SpeechBubbleLayer();
+    this.interactionPromptLayer = new InteractionPromptLayer();
     this.idleBreakScheduler = new IdleBreakScheduler({
       floorplan: this.floorplan,
       getWalkability: () => this.walkability,
@@ -209,6 +240,8 @@ export class OfficeScene {
         this.onControlStateChange?.(snapshot);
       },
       onControlCompleted: (agentId) => {
+        this.activeInteractionTarget = null;
+        this.interactionPromptLayer.setTarget(null);
         this.camera?.clearFollowTarget();
         this.camera?.animateToOverview();
         const queuedHandoff = this.pendingControlledHandoff;
@@ -220,6 +253,24 @@ export class OfficeScene {
             queuedHandoff.message,
           );
         }
+      },
+      onFootstep: (gridX, gridY) => {
+        const surface = resolveFloorSurface(gridX, gridY, this.floorplan, this.activeThemeId);
+        const controlledId = this.playerController.getControlledAgentId();
+        const controlledSprite =
+          controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+        if (controlledSprite !== undefined) {
+          this.footstepDustLayer.spawnDust(
+            controlledSprite.container.position.x,
+            controlledSprite.container.position.y,
+            surface,
+            false,
+          );
+        }
+        this.onFootstepSurface?.(surface);
+      },
+      onInteractPressed: () => {
+        this.handleInteractPressed();
       },
     });
   }
@@ -259,16 +310,18 @@ export class OfficeScene {
     this.overlayLabelLayer = new Container();
     this.overlayLabelLayer.sortableChildren = true;
 
-    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities -> FX -> Day/Night tint -> Ambient Glows & Confetti -> Overlay Labels -> Top-most Speech Bubbles
+    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities -> FX -> Footstep Dust -> Day/Night tint -> Ambient Glows & Confetti -> Overlay Labels -> Speech Bubbles -> [E] Interaction Prompt
     this.worldContainer.addChild(
       this.floorLayer,
       this.wallLayer,
       this.entityLayer,
       this.fxLayer,
+      this.footstepDustLayer.container,
       this.dayNightLighting.container,
       this.ambientFxLayer.container,
       this.overlayLabelLayer,
       this.speechBubbleLayer.container,
+      this.interactionPromptLayer.container,
     );
     app.stage.addChild(this.worldContainer);
     app.stage.eventMode = 'static';
@@ -408,12 +461,80 @@ export class OfficeScene {
 
   public forceExitControlMode(): void {
     this.pendingControlledHandoff = null;
+    this.activeInteractionTarget = null;
+    this.interactionPromptLayer.setTarget(null);
     const wasControlling = this.playerController.isControlling();
     this.playerController.forceReset();
     if (wasControlling) {
       this.camera?.clearFollowTarget();
       this.camera?.animateToOverview();
     }
+  }
+
+  private handleInteractPressed(): void {
+    const target = this.activeInteractionTarget;
+    const controlledId = this.playerController.getControlledAgentId();
+    if (target === null || controlledId === null || this.playerController.getMode() !== 'manual') {
+      return;
+    }
+
+    if (target.kind === 'coffee') {
+      this.playerController.applySpeedBuff('coffee');
+      this.speechBubbleLayer.showBubble({
+        agentId: controlledId,
+        text: '☕ Caffeine Boost!',
+        accentColor: 0xfbbf24,
+        durationSec: 2.6,
+      });
+      this.onInteractSound?.('buff');
+      return;
+    }
+
+    if (target.kind === 'water') {
+      this.playerController.applySpeedBuff('water');
+      this.speechBubbleLayer.showBubble({
+        agentId: controlledId,
+        text: '💧 Refreshed!',
+        accentColor: 0x38bdf8,
+        durationSec: 2.6,
+      });
+      this.onInteractSound?.('buff');
+      return;
+    }
+
+    if (target.kind === 'board' && target.boardInfo !== undefined) {
+      this.onInteractSound?.('greet');
+      this.onOpenBoardSummary?.(target.boardInfo);
+      return;
+    }
+
+    if (target.kind === 'coworker' && target.agentId !== undefined) {
+      this.greetCoworker(target.agentId);
+    }
+  }
+
+  private greetCoworker(coworkerAgentId: string): void {
+    const controlledId = this.playerController.getControlledAgentId();
+    const playerSprite =
+      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+    const coworkerSprite = this.spritesById.get(coworkerAgentId);
+    if (playerSprite === undefined || coworkerSprite === undefined) {
+      return;
+    }
+
+    this.coworkerBumpCooldownById.set(coworkerAgentId, Date.now());
+    const playerGrid = playerSprite.getCurrentGridPosition();
+    coworkerSprite.faceTowardGrid(playerGrid.x, playerGrid.y);
+    coworkerSprite.triggerMiniHop();
+
+    const greeting = pickCoworkerGreeting(coworkerSprite.agent.role_key);
+    this.speechBubbleLayer.showBubble({
+      agentId: coworkerSprite.agent.id,
+      text: greeting,
+      accentColor: coworkerSprite.getAccentColorNumber(),
+      durationSec: 2.8,
+    });
+    this.onInteractSound?.('greet');
   }
 
   private handleManualFloorClick(globalPoint: PointData): void {
@@ -510,8 +631,9 @@ export class OfficeScene {
       this.syncDeskVisualState(desk, liveState, true);
     }
 
-    // 5. Update ambient FX palette (server LEDs, monitor glow, wall sign halo)
+    // 5. Update ambient FX & footstep dust palettes
     this.ambientFxLayer.setTheme(themeId);
+    this.footstepDustLayer.setTheme(themeId);
   }
 
   public zoomIn(): void {
@@ -544,7 +666,11 @@ export class OfficeScene {
     this.idleBreakScheduler.clearAll();
     this.dayNightLighting.destroy();
     this.ambientFxLayer.destroy();
+    this.footstepDustLayer.destroy();
     this.speechBubbleLayer.destroy();
+    this.interactionPromptLayer.destroy();
+    this.coworkerBumpCooldownById.clear();
+    this.npcDustTrackById.clear();
     this.camera?.destroy();
     this.camera = null;
 
@@ -1377,12 +1503,11 @@ export class OfficeScene {
     this.idleBreakScheduler.tick(deltaSec);
 
     const controlledId = this.playerController.getControlledAgentId();
-    if (controlledId !== null) {
-      const controlledSprite = this.spritesById.get(controlledId);
-      if (controlledSprite !== undefined) {
-        const focusPt = controlledSprite.getWorldFocusPoint();
-        this.camera?.setFollowTarget(focusPt.x, focusPt.y);
-      }
+    const controlledSprite =
+      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+    if (controlledSprite !== undefined) {
+      const focusPt = controlledSprite.getWorldFocusPoint();
+      this.camera?.setFollowTarget(focusPt.x, focusPt.y);
     }
 
     this.camera?.tick(deltaSec);
@@ -1391,13 +1516,60 @@ export class OfficeScene {
 
     const walkingPositions: DeskPosition[] = [...this.idleBreakScheduler.getActiveWalkingPositions()];
     const workingDeskPoints: IsoPoint[] = [];
+    const coworkerCandidates: CoworkerCandidate[] = [];
 
     for (const sprite of this.spritesById.values()) {
       sprite.tick(deltaSec);
       const liveState = sprite.getState();
+      const curGrid = sprite.getCurrentGridPosition();
+
       if (liveState === 'walk_handoff' || sprite.isUnderManualControl()) {
-        walkingPositions.push(sprite.getCurrentGridPosition());
+        walkingPositions.push(curGrid);
       }
+
+      // Subtle dust puffs beneath walking NPCs (no NPC footstep audio to avoid noise clutter)
+      if (!sprite.isUnderManualControl() && (liveState === 'walk_handoff' || sprite.isOnIdleBreak())) {
+        const tracker = this.npcDustTrackById.get(sprite.agent.id);
+        if (tracker !== undefined) {
+          const moved = Math.hypot(curGrid.x - tracker.lastX, curGrid.y - tracker.lastY);
+          tracker.lastX = curGrid.x;
+          tracker.lastY = curGrid.y;
+          tracker.strideAcc += moved;
+          if (tracker.strideAcc >= 0.72) {
+            tracker.strideAcc %= 0.72;
+            const npcSurface = resolveFloorSurface(
+              curGrid.x,
+              curGrid.y,
+              this.floorplan,
+              this.activeThemeId,
+            );
+            this.footstepDustLayer.spawnDust(
+              sprite.container.position.x,
+              sprite.container.position.y,
+              npcSurface,
+              true,
+            );
+          }
+        } else {
+          this.npcDustTrackById.set(sprite.agent.id, {
+            lastX: curGrid.x,
+            lastY: curGrid.y,
+            strideAcc: 0,
+          });
+        }
+      } else {
+        this.npcDustTrackById.delete(sprite.agent.id);
+      }
+
+      if (controlledId !== null && sprite.agent.id !== controlledId) {
+        coworkerCandidates.push({
+          agent: sprite.agent,
+          gridPosition: curGrid,
+          worldX: sprite.container.position.x,
+          worldY: sprite.container.position.y,
+        });
+      }
+
       const desk = this.desksById.get(sprite.agent.id);
       if (desk !== undefined) {
         this.syncDeskVisualState(desk, liveState);
@@ -1407,16 +1579,53 @@ export class OfficeScene {
       }
     }
 
+    // Proximity `[E]` target detection & gentle coworker bump greeting during manual control
+    if (this.playerController.getMode() === 'manual' && controlledId !== null && controlledSprite !== undefined) {
+      const playerGrid = controlledSprite.getCurrentGridPosition();
+      const nearest = findNearestInteractionTarget(
+        playerGrid,
+        controlledId,
+        this.floorplan,
+        coworkerCandidates,
+      );
+      this.activeInteractionTarget = nearest;
+      this.interactionPromptLayer.setTarget(nearest);
+      this.playerController.setNearbyInteractionLabel(nearest?.label ?? null);
+
+      const nowMs = Date.now();
+      for (const coworker of coworkerCandidates) {
+        const dist = Math.hypot(
+          playerGrid.x - coworker.gridPosition.x,
+          playerGrid.y - coworker.gridPosition.y,
+        );
+        if (dist <= COWORKER_BUMP_RADIUS_TILES) {
+          const lastGreetedAt = this.coworkerBumpCooldownById.get(coworker.agent.id) ?? 0;
+          if (nowMs - lastGreetedAt >= 4_500) {
+            this.greetCoworker(coworker.agent.id);
+            break;
+          }
+        }
+      }
+    } else {
+      if (this.activeInteractionTarget !== null) {
+        this.activeInteractionTarget = null;
+        this.interactionPromptLayer.setTarget(null);
+        this.playerController.setNearbyInteractionLabel(null);
+      }
+    }
+
     // Update proximity-triggered 3-frame auto doors (AI handoffs + controlled agent + idle breaks)
     for (const door of this.doors) {
       door.tick(deltaSec, walkingPositions);
     }
 
+    this.footstepDustLayer.tick(deltaSec);
     this.ambientFxLayer.tick(deltaSec, workingDeskPoints);
     this.speechBubbleLayer.tick(
       deltaSec,
       (agentId) => this.spritesById.get(agentId)?.getHeadAnchorWorldPos() ?? null,
     );
+    this.interactionPromptLayer.tick(deltaSec);
     this.renderFxLayer(deltaSec);
   };
 

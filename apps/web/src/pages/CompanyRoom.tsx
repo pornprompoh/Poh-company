@@ -29,7 +29,11 @@ import {
   type CreateProjectInput,
 } from '@/features/chat-feed';
 import { NodeEditorOverlay } from '@/features/node-editor';
-import { OfficeCanvas, type OfficeThemeId } from '@/features/office-canvas';
+import {
+  OfficeCanvas,
+  type FloorSurfaceKind,
+  type OfficeThemeId,
+} from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
 import { attachSoundFxListener, soundFxController } from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
@@ -335,6 +339,14 @@ export function CompanyRoom() {
     void soundFxController.play('handoff:receive');
   }, []);
 
+  const handleOfficeFootstepSurface = useCallback((surface: FloorSurfaceKind): void => {
+    void soundFxController.play(surface === 'wood' ? 'footstep:wood' : 'footstep:tile');
+  }, []);
+
+  const handleOfficeInteractSound = useCallback((kind: 'buff' | 'greet'): void => {
+    void soundFxController.play(kind === 'buff' ? 'interact:buff' : 'interact:greet');
+  }, []);
+
   const handleEditAgentFromInspector = useCallback((agent: Agent): void => {
     void soundFxController.play('ui:click');
     setEditingAgent(agent);
@@ -370,6 +382,7 @@ export function CompanyRoom() {
       companySlug={company?.slug ?? slug}
       realtimeStatus={realtimeStatus}
       lastEvent={lastEvent}
+      activeProject={selectedProject}
       recentMessages={projectMessagesResult.messages}
       overlayOpen={workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
@@ -378,6 +391,8 @@ export function CompanyRoom() {
       onThemeChange={handleOfficeThemeChange}
       onDoorSound={handleOfficeDoorSound}
       onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
+      onFootstepSurface={handleOfficeFootstepSurface}
+      onInteractSound={handleOfficeInteractSound}
     />
   );
 

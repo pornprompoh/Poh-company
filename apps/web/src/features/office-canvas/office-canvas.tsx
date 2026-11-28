@@ -2,15 +2,17 @@ import type {
   Agent,
   AgentRealtimeBroadcastPayload,
   AgentVisualState,
+  Project,
   ProjectMessage,
 } from '@poh-company/shared';
 import { Minus, Plus, Radio, RotateCcw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import type { RealtimeBridgeStatus } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { AgentInspectorPanel } from '@/features/office-canvas/agent-inspector-panel';
 import type { ControlSessionSnapshot } from '@/features/office-canvas/agent-player-controller';
+import { BoardSummaryModal } from '@/features/office-canvas/board-summary-modal';
 import { ControlModeHud } from '@/features/office-canvas/control-mode-hud';
 import {
   getStoredLightingMode,
@@ -18,6 +20,10 @@ import {
   type LightingMode,
 } from '@/features/office-canvas/day-night-lighting';
 import { LightingModeSwitcher } from '@/features/office-canvas/lighting-mode-switcher';
+import type {
+  BoardTargetInfo,
+  FloorSurfaceKind,
+} from '@/features/office-canvas/office-interaction';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
 import {
   getStoredCompanyThemeId,
@@ -35,6 +41,7 @@ export interface OfficeCanvasProps {
   readonly companySlug?: string | null;
   readonly realtimeStatus: RealtimeBridgeStatus;
   readonly lastEvent: AgentRealtimeBroadcastPayload | null;
+  readonly activeProject?: Project | null;
   readonly recentMessages?: readonly ProjectMessage[];
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
@@ -43,6 +50,8 @@ export interface OfficeCanvasProps {
   readonly onThemeChange?: (themeId: OfficeThemeId, userInitiated: boolean) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
+  readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
+  readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
 }
 
 export function OfficeCanvas({
@@ -51,6 +60,7 @@ export function OfficeCanvas({
   companySlug,
   realtimeStatus,
   lastEvent,
+  activeProject = null,
   recentMessages = [],
   overlayOpen = false,
   agentRefreshToken = 0,
@@ -59,6 +69,8 @@ export function OfficeCanvas({
   onThemeChange,
   onDoorSound,
   onHandoffReceiveSound,
+  onFootstepSurface,
+  onInteractSound,
 }: OfficeCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<OfficeScene | null>(null);
@@ -66,11 +78,15 @@ export function OfficeCanvas({
   const onThemeChangeRef = useRef(onThemeChange);
   const onDoorSoundRef = useRef(onDoorSound);
   const onHandoffReceiveSoundRef = useRef(onHandoffReceiveSound);
+  const onFootstepSurfaceRef = useRef(onFootstepSurface);
+  const onInteractSoundRef = useRef(onInteractSound);
   const prevSelectedIdRef = useRef<string | null>(null);
   onSelectSoundRef.current = onSelectSound;
   onThemeChangeRef.current = onThemeChange;
   onDoorSoundRef.current = onDoorSound;
   onHandoffReceiveSoundRef.current = onHandoffReceiveSound;
+  onFootstepSurfaceRef.current = onFootstepSurface;
+  onInteractSoundRef.current = onInteractSound;
 
   const companyKey = companySlug ?? companyId ?? null;
   const defaultCompanyThemeId = resolveCompanyThemeId({
@@ -93,7 +109,18 @@ export function OfficeCanvas({
     mode: 'inactive',
     agent: null,
     recallReason: null,
+    activeBuff: null,
+    nearbyInteractionLabel: null,
   });
+  const [openBoard, setOpenBoard] = useState<BoardTargetInfo | null>(null);
+
+  const agentNameById = useMemo<ReadonlyMap<string, string>>(() => {
+    const map = new Map<string, string>();
+    for (const entity of entities) {
+      map.set(entity.agent.id, entity.agent.name);
+    }
+    return map;
+  }, [entities]);
 
   // Refetch company agents whenever an external edit completes
   useEffect(() => {
@@ -126,12 +153,24 @@ export function OfficeCanvas({
       },
       onControlStateChange: (snapshot) => {
         setControlSession(snapshot);
+        if (snapshot.mode !== 'manual') {
+          setOpenBoard(null);
+        }
       },
       onDoorSound: (action) => {
         onDoorSoundRef.current?.(action);
       },
       onHandoffReceiveSound: () => {
         onHandoffReceiveSoundRef.current?.();
+      },
+      onFootstepSurface: (surface) => {
+        onFootstepSurfaceRef.current?.(surface);
+      },
+      onInteractSound: (kind) => {
+        onInteractSoundRef.current?.(kind);
+      },
+      onOpenBoardSummary: (board) => {
+        setOpenBoard(board);
       },
     });
     sceneRef.current = scene;
@@ -201,9 +240,10 @@ export function OfficeCanvas({
     sceneRef.current?.setEntities(entities);
   }, [entities]);
 
-  // Auto-close Inspector & Control Mode when Workflow NodeEditorOverlay opens
+  // Auto-close Inspector, Board Summary & Control Mode when Workflow NodeEditorOverlay opens
   useEffect(() => {
     if (overlayOpen) {
+      setOpenBoard(null);
       sceneRef.current?.selectAgent(null);
       sceneRef.current?.forceExitControlMode();
     }
@@ -392,6 +432,17 @@ export function OfficeCanvas({
       {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent) */}
       {!overlayOpen && controlSession.mode !== 'inactive' && (
         <ControlModeHud session={controlSession} onRequestExit={handleExitControlMode} />
+      )}
+
+      {/* Board Summary Popover opened by pressing [E] near Kanban / Wireframe / Blueprint board */}
+      {!overlayOpen && openBoard !== null && (
+        <BoardSummaryModal
+          board={openBoard}
+          project={activeProject}
+          recentMessages={recentMessages}
+          agentNameById={agentNameById}
+          onClose={() => setOpenBoard(null)}
+        />
       )}
 
       {/* Minimal Camera Controls HUD (Bottom-Right) */}

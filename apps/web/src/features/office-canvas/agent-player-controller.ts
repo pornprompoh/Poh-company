@@ -11,10 +11,22 @@ export type ControlModeState =
   | 'returning_for_work'
   | 'returning_manual';
 
+export type SpeedBuffKind = 'coffee' | 'water';
+
+export interface ActiveSpeedBuff {
+  readonly kind: SpeedBuffKind;
+  readonly label: string;
+  readonly speedMultiplier: number;
+  readonly durationMs: number;
+  readonly expiresAtMs: number;
+}
+
 export interface ControlSessionSnapshot {
   readonly mode: ControlModeState;
   readonly agent: Agent | null;
   readonly recallReason: string | null;
+  readonly activeBuff: ActiveSpeedBuff | null;
+  readonly nearbyInteractionLabel: string | null;
 }
 
 /**
@@ -34,12 +46,23 @@ export interface AgentPlayerControllerOptions {
   readonly getWalkability: () => OfficeWalkability;
   readonly onSessionChange?: (snapshot: ControlSessionSnapshot) => void;
   readonly onControlCompleted?: (agentId: string, reason: 'work' | 'manual') => void;
+  readonly onFootstep?: (gridX: number, gridY: number) => void;
+  readonly onInteractPressed?: () => void;
 }
 
 const MANUAL_WALK_SPEED_TILES_PER_SEC = 3.5;
 const RETURN_FOR_WORK_SPEED_MULTIPLIER = 1.28;
 const RETURN_MANUAL_SPEED_MULTIPLIER = 1.15;
 const AT_DESK_THRESHOLD_TILES = 0.32;
+const BASE_FOOTSTEP_STRIDE_TILES = 0.62;
+const BUFFED_FOOTSTEP_STRIDE_TILES = 0.52;
+
+const SPEED_BUFF_CONFIGS: Readonly<
+  Record<SpeedBuffKind, { readonly label: string; readonly speedMultiplier: number; readonly durationMs: number }>
+> = {
+  coffee: { label: 'Caffeine Boost', speedMultiplier: 1.45, durationMs: 10_000 },
+  water: { label: 'Refreshed', speedMultiplier: 1.25, durationMs: 8_000 },
+};
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -59,6 +82,7 @@ function isEditableElement(target: EventTarget | null): boolean {
  * Universal keyboard & click-to-move character controller.
  * Completely role-agnostic: binds to any AgentSprite via `agentId`,
  * handles screen-aligned isometric WASD/Arrows, collision sliding, BFS Click-to-Move,
+ * temporary speed buffs, stride-based footstep callbacks, `[E]` interaction trigger,
  * and automatic return-to-desk when incoming work arrives.
  */
 export class AgentPlayerController {
@@ -66,13 +90,18 @@ export class AgentPlayerController {
   private readonly getWalkability: () => OfficeWalkability;
   private readonly onSessionChange?: (snapshot: ControlSessionSnapshot) => void;
   private readonly onControlCompleted?: (agentId: string, reason: 'work' | 'manual') => void;
+  private readonly onFootstep?: (gridX: number, gridY: number) => void;
+  private readonly onInteractPressed?: () => void;
 
   private mode: ControlModeState = 'inactive';
   private controlledAgentId: string | null = null;
   private recallReason: string | null = null;
+  private activeBuff: ActiveSpeedBuff | null = null;
+  private nearbyInteractionLabel: string | null = null;
   private currentFacing: 1 | -1 = 1;
   private activePath: DeskPosition[] = [];
   private activePathIndex = 0;
+  private strideAccumulator = 0;
 
   private readonly pressedKeys = new Set<string>();
   private isDestroyed = false;
@@ -82,6 +111,8 @@ export class AgentPlayerController {
     this.getWalkability = options.getWalkability;
     this.onSessionChange = options.onSessionChange;
     this.onControlCompleted = options.onControlCompleted;
+    this.onFootstep = options.onFootstep;
+    this.onInteractPressed = options.onInteractPressed;
 
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
@@ -110,7 +141,35 @@ export class AgentPlayerController {
       mode: this.mode,
       agent: target?.agent ?? null,
       recallReason: this.recallReason,
+      activeBuff: this.activeBuff,
+      nearbyInteractionLabel: this.mode === 'manual' ? this.nearbyInteractionLabel : null,
     };
+  }
+
+  public applySpeedBuff(kind: SpeedBuffKind): void {
+    if (this.mode !== 'manual') {
+      return;
+    }
+    const cfg = SPEED_BUFF_CONFIGS[kind];
+    this.activeBuff = {
+      kind,
+      label: cfg.label,
+      speedMultiplier: cfg.speedMultiplier,
+      durationMs: cfg.durationMs,
+      expiresAtMs: Date.now() + cfg.durationMs,
+    };
+    this.emitSnapshot();
+  }
+
+  public setNearbyInteractionLabel(label: string | null): void {
+    const next = this.mode === 'manual' ? label : null;
+    if (this.nearbyInteractionLabel === next) {
+      return;
+    }
+    this.nearbyInteractionLabel = next;
+    if (this.mode !== 'inactive') {
+      this.emitSnapshot();
+    }
   }
 
   public startControl(agentId: string): boolean {
@@ -127,8 +186,11 @@ export class AgentPlayerController {
     this.controlledAgentId = agentId;
     this.mode = 'manual';
     this.recallReason = null;
+    this.activeBuff = null;
+    this.nearbyInteractionLabel = null;
     this.activePath = [];
     this.activePathIndex = 0;
+    this.strideAccumulator = 0;
     this.pressedKeys.clear();
     target.setManualControlActive(true);
     const pos = target.getCurrentGridPosition();
@@ -178,6 +240,7 @@ export class AgentPlayerController {
     this.pressedKeys.clear();
     this.mode = 'returning_manual';
     this.recallReason = null;
+    this.nearbyInteractionLabel = null;
     this.prepareReturnPath(target);
     this.emitSnapshot();
   }
@@ -206,6 +269,7 @@ export class AgentPlayerController {
     this.pressedKeys.clear();
     this.mode = 'returning_for_work';
     this.recallReason = reason;
+    this.nearbyInteractionLabel = null;
     this.prepareReturnPath(target);
     this.emitSnapshot();
   }
@@ -219,8 +283,11 @@ export class AgentPlayerController {
     this.mode = 'inactive';
     this.controlledAgentId = null;
     this.recallReason = null;
+    this.activeBuff = null;
+    this.nearbyInteractionLabel = null;
     this.activePath = [];
     this.activePathIndex = 0;
+    this.strideAccumulator = 0;
     this.pressedKeys.clear();
     if (wasActive) {
       this.emitSnapshot();
@@ -257,6 +324,11 @@ export class AgentPlayerController {
       return;
     }
 
+    if (this.activeBuff !== null && Date.now() >= this.activeBuff.expiresAtMs) {
+      this.activeBuff = null;
+      this.emitSnapshot();
+    }
+
     const target = this.resolveTarget(this.controlledAgentId);
     if (target === undefined) {
       this.forceReset();
@@ -291,7 +363,26 @@ export class AgentPlayerController {
     window.removeEventListener('blur', this.handleWindowBlur);
   }
 
+  private getCurrentWalkSpeed(): number {
+    const buffMult = this.activeBuff !== null ? this.activeBuff.speedMultiplier : 1;
+    return MANUAL_WALK_SPEED_TILES_PER_SEC * buffMult;
+  }
+
+  private recordStepDistance(distTiles: number, pos: DeskPosition): void {
+    if (distTiles <= 0.001) {
+      return;
+    }
+    const stride =
+      this.activeBuff !== null ? BUFFED_FOOTSTEP_STRIDE_TILES : BASE_FOOTSTEP_STRIDE_TILES;
+    this.strideAccumulator += distTiles;
+    if (this.strideAccumulator >= stride) {
+      this.strideAccumulator %= stride;
+      this.onFootstep?.(pos.x, pos.y);
+    }
+  }
+
   private tickManualMode(target: ControllableAgentTarget, deltaSec: number): void {
+    const walkSpeed = this.getCurrentWalkSpeed();
     const screenInput = this.readKeyboardScreenVector();
     if (screenInput.x !== 0 || screenInput.y !== 0) {
       // Manual keyboard input cancels any active Click-to-Move path immediately
@@ -303,7 +394,7 @@ export class AgentPlayerController {
       const rawGy = screenInput.y / (TILE_HEIGHT / 2) - screenInput.x / (TILE_WIDTH / 2);
       const len = Math.hypot(rawGx, rawGy);
       if (len > 0.0001) {
-        const step = MANUAL_WALK_SPEED_TILES_PER_SEC * deltaSec;
+        const step = walkSpeed * deltaSec;
         const dx = (rawGx / len) * step;
         const dy = (rawGy / len) * step;
 
@@ -320,12 +411,13 @@ export class AgentPlayerController {
           this.currentFacing = screenInput.x < 0 ? -1 : 1;
         }
         target.setManualPosition(next.x, next.y, this.currentFacing, movedDist > 0.002);
+        this.recordStepDistance(movedDist, next);
         return;
       }
     }
 
     if (this.activePathIndex < this.activePath.length) {
-      this.advanceAlongActivePath(target, deltaSec, MANUAL_WALK_SPEED_TILES_PER_SEC);
+      this.advanceAlongActivePath(target, deltaSec, walkSpeed);
       return;
     }
 
@@ -351,6 +443,7 @@ export class AgentPlayerController {
   ): boolean {
     let remainingBudget = speedTilesPerSec * deltaSec;
     let current = target.getCurrentGridPosition();
+    let totalMovedThisFrame = 0;
 
     while (this.activePathIndex < this.activePath.length) {
       const waypoint = this.activePath[this.activePathIndex];
@@ -368,21 +461,25 @@ export class AgentPlayerController {
       }
 
       if (dist <= remainingBudget || dist < 0.03) {
+        totalMovedThisFrame += dist;
         current = { x: waypoint.x, y: waypoint.y };
         remainingBudget = Math.max(0, remainingBudget - dist);
         this.activePathIndex += 1;
         continue;
       }
 
+      totalMovedThisFrame += remainingBudget;
       current = {
         x: current.x + (dx / dist) * remainingBudget,
         y: current.y + (dy / dist) * remainingBudget,
       };
       target.setManualPosition(current.x, current.y, this.currentFacing, true);
+      this.recordStepDistance(totalMovedThisFrame, current);
       return false;
     }
 
     target.setManualPosition(current.x, current.y, this.currentFacing, false);
+    this.recordStepDistance(totalMovedThisFrame, current);
     this.activePath = [];
     this.activePathIndex = 0;
     return true;
@@ -398,8 +495,11 @@ export class AgentPlayerController {
     this.mode = 'inactive';
     this.controlledAgentId = null;
     this.recallReason = null;
+    this.activeBuff = null;
+    this.nearbyInteractionLabel = null;
     this.activePath = [];
     this.activePathIndex = 0;
+    this.strideAccumulator = 0;
     this.pressedKeys.clear();
 
     this.emitSnapshot();
@@ -439,7 +539,7 @@ export class AgentPlayerController {
       return;
     }
 
-    // Strict typing guard: never intercept keyboard input while user types in Chat/Settings inputs
+    // Strict typing guard: never intercept WASD/Arrows/E/Esc while typing in inputs/chat
     if (isEditableElement(document.activeElement) || isEditableElement(event.target)) {
       this.pressedKeys.clear();
       return;
@@ -461,6 +561,12 @@ export class AgentPlayerController {
     }
 
     const code = event.code;
+    if (code === 'KeyE' && !event.repeat) {
+      event.preventDefault();
+      this.onInteractPressed?.();
+      return;
+    }
+
     if (
       code === 'KeyW' ||
       code === 'KeyA' ||

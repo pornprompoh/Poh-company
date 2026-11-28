@@ -1,4 +1,4 @@
-import { Gamepad2, LogOut, RotateCcw } from 'lucide-react';
+import { Coffee, Droplets, Gamepad2, LogOut, RotateCcw } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ControlSessionSnapshot } from '@/features/office-canvas/agent-player-controller';
 import {
@@ -21,12 +21,14 @@ function getAgentInitials(name: string): string {
 
 /**
  * Compact dark-mode HUD pill shown only while actively controlling an agent
- * or while the agent walks back to their desk. Positioned bottom-left to avoid
- * colliding with top-left status pill, top-right ThemeSwitcher, and bottom-right Zoom HUD.
+ * or while the agent walks back to their desk. Shows active speed buff countdown
+ * and `[E] Interact` hint when near an interactive prop or coworker.
  */
 export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) {
   const [avatarIndex, setAvatarIndex] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const agent = session.agent;
+  const activeBuff = session.activeBuff;
 
   const avatarUrls = useMemo<readonly string[]>(() => {
     if (agent === null) {
@@ -40,6 +42,20 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
     setAvatarIndex(0);
   }, [agent?.id]);
 
+  // Tick buff countdown smoothly only while a speed buff is active
+  useEffect(() => {
+    if (activeBuff === null) {
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 200);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeBuff]);
+
   if (session.mode === 'inactive' || agent === null) {
     return null;
   }
@@ -49,6 +65,14 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
   const isReturningForWork = session.mode === 'returning_for_work';
   const isReturningManual = session.mode === 'returning_manual';
   const isReturning = isReturningForWork || isReturningManual;
+
+  const buffRemainingMs =
+    activeBuff !== null ? Math.max(0, activeBuff.expiresAtMs - nowMs) : 0;
+  const buffRemainingSec = Math.ceil(buffRemainingMs / 1000);
+  const buffPercent =
+    activeBuff !== null && activeBuff.durationMs > 0
+      ? Math.max(0, Math.min(100, (buffRemainingMs / activeBuff.durationMs) * 100))
+      : 0;
 
   return (
     <div
@@ -77,9 +101,9 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
         )}
       </div>
 
-      {/* Agent Name + Status */}
+      {/* Agent Name + Status + Optional Buff Countdown */}
       <div className="min-w-0">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-xs font-medium text-zinc-100">{agent.name}</span>
           <span
             className={cn(
@@ -104,12 +128,49 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
                   : 'Controlling'}
             </span>
           </span>
+
+          {/* Active Speed Buff Pill + Mini Progress */}
+          {activeBuff !== null && buffRemainingMs > 0 && !isReturning && (
+            <span
+              className={cn(
+                'relative inline-flex shrink-0 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium leading-none',
+                activeBuff.kind === 'coffee'
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                  : 'border-sky-500/45 bg-sky-500/15 text-sky-200',
+              )}
+            >
+              {activeBuff.kind === 'coffee' ? (
+                <Coffee className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Droplets className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span>
+                {activeBuff.label} · {buffRemainingSec}s
+              </span>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'absolute bottom-0 left-0 h-[2px] transition-all duration-200',
+                  activeBuff.kind === 'coffee' ? 'bg-amber-400' : 'bg-sky-400',
+                )}
+                style={{ width: `${buffPercent}%` }}
+              />
+            </span>
+          )}
         </div>
 
         {!isReturning && (
-          <p className="mt-0.5 font-mono text-[10px] text-zinc-500">
-            WASD / Arrows / Click floor
-          </p>
+          <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-500">
+            <span>WASD / Arrows / Click floor</span>
+            {session.nearbyInteractionLabel !== null && (
+              <span className="inline-flex items-center gap-1 text-emerald-300">
+                <kbd className="rounded bg-emerald-500/20 px-1 text-[9px] font-bold text-emerald-300">
+                  E
+                </kbd>
+                <span>{session.nearbyInteractionLabel}</span>
+              </span>
+            )}
+          </div>
         )}
       </div>
 

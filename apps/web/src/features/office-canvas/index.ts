@@ -4,12 +4,18 @@ export {
 } from '@/features/office-canvas/agent-inspector-panel';
 export {
   AgentPlayerController,
+  type ActiveSpeedBuff,
   type AgentPlayerControllerOptions,
   type ControlModeState,
   type ControlSessionSnapshot,
   type ControllableAgentTarget,
+  type SpeedBuffKind,
 } from '@/features/office-canvas/agent-player-controller';
 export { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
+export {
+  BoardSummaryModal,
+  type BoardSummaryModalProps,
+} from '@/features/office-canvas/board-summary-modal';
 export {
   ControlModeHud,
   type ControlModeHudProps,
@@ -25,12 +31,14 @@ export {
   type ResolvedLightingPeriod,
 } from '@/features/office-canvas/day-night-lighting';
 export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+export { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
 export {
   IdleBreakScheduler,
   type IdleBreakAgentTarget,
   type IdleBreakPhase,
   type IdleBreakSchedulerOptions,
 } from '@/features/office-canvas/idle-break-scheduler';
+export { InteractionPromptLayer } from '@/features/office-canvas/interaction-prompt-layer';
 export {
   LightingModeSwitcher,
   type LightingModeSwitcherProps,
@@ -45,6 +53,18 @@ export {
   type OfficeFloorplan,
   type ResolvedAgentSeat,
 } from '@/features/office-canvas/office-floorplan';
+export {
+  COWORKER_BUMP_RADIUS_TILES,
+  INTERACTION_RADIUS_TILES,
+  findNearestInteractionTarget,
+  pickCoworkerGreeting,
+  resolveFloorSurface,
+  type BoardTargetInfo,
+  type CoworkerCandidate,
+  type FloorSurfaceKind,
+  type InteractionKind,
+  type InteractionTarget,
+} from '@/features/office-canvas/office-interaction';
 export {
   DEFAULT_OFFICE_THEME_ID,
   OFFICE_THEMES,

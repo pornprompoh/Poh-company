@@ -7,13 +7,14 @@ const WHEEL_ZOOM_FACTOR = 0.0014;
 const BUTTON_ZOOM_STEP = 1.2;
 const DRAG_THRESHOLD_PX = 5;
 const FOCUS_ANIMATION_DURATION_SEC = 0.36;
-const OVERVIEW_ANIMATION_DURATION_SEC = 0.45;
-const FOLLOW_LERP_RATE = 8.5;
+const OVERVIEW_ANIMATION_DURATION_SEC = 0.48;
+const DEFAULT_FOLLOW_LERP_RATE = 8.5;
 
 export interface CameraControllerOptions {
   readonly hostElement: HTMLElement;
   readonly worldContainer: Container;
   readonly onBackgroundClick?: () => void;
+  readonly onManualPanStart?: () => void;
 }
 
 export interface CameraFocusOptions {
@@ -24,6 +25,8 @@ export interface CameraFocusOptions {
 
 export interface CameraFollowOptions {
   readonly targetScale?: number;
+  readonly lerpRate?: number;
+  readonly allowManualPanBreak?: boolean;
 }
 
 interface FocusAnimationState {
@@ -41,6 +44,8 @@ interface FollowTargetState {
   x: number;
   y: number;
   targetScale: number;
+  lerpRate: number;
+  allowManualPanBreak: boolean;
 }
 
 function clampScale(value: number): number {
@@ -55,6 +60,7 @@ function easeOutCubic(t: number): number {
 export class CameraController {
   private readonly host: HTMLElement;
   private readonly world: Container;
+  private readonly onManualPanStart?: () => void;
 
   private isPointerDown = false;
   private isDragging = false;
@@ -75,6 +81,7 @@ export class CameraController {
   public constructor(options: CameraControllerOptions) {
     this.host = options.hostElement;
     this.world = options.worldContainer;
+    this.onManualPanStart = options.onManualPanStart;
 
     this.host.style.cursor = 'grab';
     this.host.addEventListener('pointerdown', this.handlePointerDown);
@@ -153,16 +160,27 @@ export class CameraController {
     options?: CameraFollowOptions,
   ): void {
     this.focusAnim = null;
+    const lerpRate = options?.lerpRate ?? DEFAULT_FOLLOW_LERP_RATE;
+    const allowManualPanBreak = options?.allowManualPanBreak === true;
+
     if (this.followTarget === null) {
       const initialScale = clampScale(
-        options?.targetScale ?? Math.max(this.world.scale.x, 1.18),
+        options?.targetScale ?? Math.max(this.world.scale.x, 1.15),
       );
-      this.followTarget = { x: worldX, y: worldY, targetScale: initialScale };
+      this.followTarget = {
+        x: worldX,
+        y: worldY,
+        targetScale: initialScale,
+        lerpRate,
+        allowManualPanBreak,
+      };
       return;
     }
 
     this.followTarget.x = worldX;
     this.followTarget.y = worldY;
+    this.followTarget.lerpRate = lerpRate;
+    this.followTarget.allowManualPanBreak = allowManualPanBreak;
     if (options?.targetScale !== undefined) {
       this.followTarget.targetScale = clampScale(options.targetScale);
     }
@@ -170,6 +188,9 @@ export class CameraController {
 
   public clearFollowTarget(): void {
     this.followTarget = null;
+    if (!this.isDragging) {
+      this.host.style.cursor = 'grab';
+    }
   }
 
   public focusOnPoint(
@@ -212,7 +233,7 @@ export class CameraController {
         return;
       }
 
-      const alpha = 1 - Math.exp(-FOLLOW_LERP_RATE * deltaSec);
+      const alpha = 1 - Math.exp(-this.followTarget.lerpRate * deltaSec);
       const currentScale = this.world.scale.x;
       const nextScale = currentScale + (this.followTarget.targetScale - currentScale) * alpha;
       const desiredX = viewportWidth / 2 - this.followTarget.x * nextScale;
@@ -363,6 +384,17 @@ export class CameraController {
     if (!this.isDragging && this.dragDistancePx > DRAG_THRESHOLD_PX) {
       this.isDragging = true;
       this.lastPointerWasDrag = true;
+
+      // Immediately yield Auto-Director follow if user starts panning manually
+      if (this.followTarget !== null && this.followTarget.allowManualPanBreak) {
+        this.followTarget = null;
+        this.worldStartX = this.world.position.x - dx;
+        this.worldStartY = this.world.position.y - dy;
+        this.onManualPanStart?.();
+      } else if (this.followTarget === null) {
+        this.onManualPanStart?.();
+      }
+
       if (this.followTarget === null) {
         this.host.style.cursor = 'grabbing';
       }
@@ -383,7 +415,8 @@ export class CameraController {
     this.isPointerDown = false;
     this.isDragging = false;
     this.activePointerId = null;
-    this.host.style.cursor = this.followTarget !== null ? 'default' : 'grab';
+    this.host.style.cursor =
+      this.followTarget !== null && !this.followTarget.allowManualPanBreak ? 'default' : 'grab';
   };
 
   private readonly handleWheel = (event: WheelEvent): void => {

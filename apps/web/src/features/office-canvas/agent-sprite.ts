@@ -108,6 +108,7 @@ export class AgentSprite {
   private elapsedSec = Math.random() * 6;
   private celebrateTimerSec = 0;
   private celebrateDelaySec = 0;
+  private miniHopTimerSec = 0;
   private facingDir: 1 | -1 = 1;
   private isHovered = false;
   private isSelected = false;
@@ -480,6 +481,20 @@ export class AgentSprite {
     }
   }
 
+  public faceTowardGrid(targetGridX: number, targetGridY: number): void {
+    if (this.manualControlActive || this.state === 'walk_handoff') {
+      return;
+    }
+    this.updateFacingToward({ x: targetGridX, y: targetGridY });
+  }
+
+  public triggerMiniHop(): void {
+    if (this.manualControlActive || this.state === 'walk_handoff') {
+      return;
+    }
+    this.miniHopTimerSec = 0.28;
+  }
+
   public tick(deltaSec: number): void {
     this.elapsedSec += deltaSec;
 
@@ -530,6 +545,16 @@ export class AgentSprite {
       const jumpY = -Math.abs(Math.sin(this.elapsedSec * 12)) * 9;
       this.bodyLayer.y = jumpY;
       this.statusBubbleLayer.y = jumpY;
+      this.redrawStatusVisuals();
+      return;
+    }
+
+    if (this.miniHopTimerSec > 0) {
+      this.miniHopTimerSec = Math.max(0, this.miniHopTimerSec - deltaSec);
+      const progress = 1 - this.miniHopTimerSec / 0.28;
+      const hopY = -Math.sin(progress * Math.PI) * 6.5;
+      this.bodyLayer.y = hopY;
+      this.statusBubbleLayer.y = hopY;
       this.redrawStatusVisuals();
       return;
     }

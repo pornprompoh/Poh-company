@@ -34,7 +34,11 @@ apps/web/public/assets/audio/
 │       └── environment/
 │           ├── door-open.wav
 │           ├── door-close.wav
-│           └── theme-switch.wav
+│           ├── theme-switch.wav
+│           ├── footstep-wood.wav
+│           ├── footstep-tile.wav
+│           ├── interact-buff.wav
+│           └── interact-greet.wav
 └── ui/
     ├── button-click.wav
     └── toggle-sound.wav
@@ -71,6 +75,10 @@ apps/web/public/assets/audio/
 | `door:open` | `environment/door-open.wav` | ประตูห้องกระจก CEO เลื่อนเปิดอัตโนมัติ |
 | `door:close` | `environment/door-close.wav` | ประตูห้องกระจก CEO เลื่อนปิดอัตโนมัติ |
 | `theme:switch` | `environment/theme-switch.wav` | กดสลับธีมฐานบนฉาก PixiJS |
+| `footstep:wood` | `environment/footstep-wood.wav` | เสียงฝีเท้าพื้นไม้ (ห้อง CEO หรือธีม Cozy Loft) |
+| `footstep:tile` | `environment/footstep-tile.wav` | เสียงฝีเท้าพื้นกระเบื้อง/พื้นเรียบโถงออฟฟิศ |
+| `interact:buff` | `environment/interact-buff.wav` | กด `[E]` ดื่มกาแฟ/น้ำ รับบัฟเดินไวชั่วคราว |
+| `interact:greet` | `environment/interact-greet.wav` | กด `[E]` หรือเดินชนทักทายเพื่อนร่วมงาน |
 | `ui:click` | `ui/button-click.wav` | เสียงคลิก UI สั้นๆ |
 | `ui:toggle` | `ui/toggle-sound.wav` | เสียงสลับปุ่มเปิด/ปิดเสียง |
 
