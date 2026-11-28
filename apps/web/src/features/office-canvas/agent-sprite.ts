@@ -1,6 +1,15 @@
 import type { Agent, AgentVisualState, DeskPosition } from '@poh-company/shared';
-import { Container, Graphics, Text, TextStyle } from 'pixi.js';
-import { computeIsoDepth, gridToIso } from '@/features/office-canvas/isometric-math';
+import { Container, Graphics, Sprite, Text, TextStyle, type Texture } from 'pixi.js';
+import {
+  TILE_WIDTH,
+  computeIsoDepth,
+  gridToIso,
+} from '@/features/office-canvas/isometric-math';
+import type { OfficeAnchor } from '@/features/office-canvas/office-theme-registry';
+import type {
+  LoadedCharacterTextures,
+  LoadedFxAssets,
+} from '@/features/office-canvas/pixel-asset-loader';
 
 const ROLE_FALLBACK_COLORS: Readonly<Record<string, number>> = {
   ceo_manager: 0xf59e0b,
@@ -28,14 +37,22 @@ const ROLE_SHORT_LABELS: Readonly<Record<string, string>> = {
 
 const WALK_SPEED_TILES_PER_SEC = 2.8;
 const DELIVER_PAUSE_SEC = 0.35;
-const CELEBRATE_DURATION_SEC = 1.4;
+const CELEBRATE_DURATION_SEC = 1.6;
+const DEFAULT_CHARACTER_ANCHOR: OfficeAnchor = { x: 0.5, y: 0.85 };
 
 type HandoffPhase = 'none' | 'to_target' | 'delivering' | 'returning';
 
 export interface AgentSpriteOptions {
   readonly agent: Agent;
   readonly homePosition: DeskPosition;
-  readonly onSelect?: (agent: Agent, currentState: AgentVisualState, lastMessage: string | null) => void;
+  readonly characterTextures?: LoadedCharacterTextures | null;
+  readonly fxTextures?: LoadedFxAssets | null;
+  readonly characterAnchor?: OfficeAnchor;
+  readonly onSelect?: (
+    agent: Agent,
+    currentState: AgentVisualState,
+    lastMessage: string | null,
+  ) => void;
 }
 
 function parseHexColor(colorStr: string | undefined, roleKey: string): number {
@@ -54,17 +71,25 @@ function getShortLabel(agent: Agent): string {
 
 export class AgentSprite {
   public readonly container: Container;
+  /**
+   * Mounted by OfficeScene into `overlayLabelLayer` (top-most layer)
+   * so role badges are never clipped by desks, walls, props, or other sprites.
+   */
+  public readonly labelContainer: Container;
   public readonly agent: Agent;
   public readonly homePosition: DeskPosition;
 
-  // Swappable visual layers (Phase 5 Pixel Art replaces bodyLayer rendering only)
-  private readonly shadowLayer: Graphics;
   private readonly ringLayer: Graphics;
+  private readonly shadowLayer: Container;
   private readonly bodyLayer: Container;
-  private readonly packetLayer: Graphics;
-  private readonly statusIndicatorLayer: Graphics;
-  private readonly labelLayer: Container;
+  private readonly packetLayer: Container;
+  private readonly statusBubbleLayer: Container;
+  private readonly fallbackBubbleGraphics: Graphics;
 
+  private readonly characterTextures: LoadedCharacterTextures | null;
+  private readonly fxTextures: LoadedFxAssets | null;
+  private readonly characterAnchor: OfficeAnchor;
+  private readonly baseSpriteScale: number;
   private readonly accentColor: number;
   private readonly onSelect?: (
     agent: Agent,
@@ -72,11 +97,16 @@ export class AgentSprite {
     lastMessage: string | null,
   ) => void;
 
+  private characterSprite: Sprite | null = null;
+  private statusBubbleSprite: Sprite | null = null;
+  private labelStatusDot: Graphics | null = null;
+
   private currentGridPos: DeskPosition;
   private state: AgentVisualState = 'idle';
   private lastMessage: string | null = null;
   private elapsedSec = Math.random() * 6;
   private celebrateTimerSec = 0;
+  private facingDir: 1 | -1 = 1;
 
   private handoffPhase: HandoffPhase = 'none';
   private handoffTargetPos: DeskPosition | null = null;
@@ -87,6 +117,15 @@ export class AgentSprite {
     this.agent = options.agent;
     this.homePosition = { ...options.homePosition };
     this.currentGridPos = { ...options.homePosition };
+    this.characterTextures = options.characterTextures ?? null;
+    this.fxTextures = options.fxTextures ?? null;
+    this.characterAnchor = options.characterAnchor ?? DEFAULT_CHARACTER_ANCHOR;
+    this.baseSpriteScale =
+      typeof options.agent.sprite_config.scale === 'number' &&
+      Number.isFinite(options.agent.sprite_config.scale) &&
+      options.agent.sprite_config.scale > 0
+        ? options.agent.sprite_config.scale
+        : 1;
     this.accentColor = parseHexColor(options.agent.sprite_config.color, options.agent.role_key);
     this.onSelect = options.onSelect;
 
@@ -98,29 +137,39 @@ export class AgentSprite {
       this.onSelect?.(this.agent, this.state, this.lastMessage);
     });
 
-    this.shadowLayer = new Graphics();
-    this.ringLayer = new Graphics();
-    this.bodyLayer = new Container();
-    this.packetLayer = new Graphics();
-    this.statusIndicatorLayer = new Graphics();
-    this.labelLayer = new Container();
+    this.labelContainer = new Container();
+    this.labelContainer.eventMode = 'static';
+    this.labelContainer.cursor = 'pointer';
+    this.labelContainer.on('pointertap', (event) => {
+      event.stopPropagation();
+      this.onSelect?.(this.agent, this.state, this.lastMessage);
+    });
 
+    this.ringLayer = new Graphics();
+    this.shadowLayer = new Container();
+    this.bodyLayer = new Container();
+    this.packetLayer = new Container();
+    this.statusBubbleLayer = new Container();
+    this.fallbackBubbleGraphics = new Graphics();
+
+    this.statusBubbleLayer.addChild(this.fallbackBubbleGraphics);
     this.container.addChild(
       this.ringLayer,
       this.shadowLayer,
       this.bodyLayer,
       this.packetLayer,
-      this.statusIndicatorLayer,
-      this.labelLayer,
+      this.statusBubbleLayer,
     );
 
     this.renderShadow();
-    this.renderPlaceholderVisual();
-    this.renderPacketGraphic();
-    this.renderRoleLabel();
+    this.renderCharacterVisual();
+    this.renderPacketVisual();
+    this.renderStatusBubbleVisual();
+    this.renderOverlayRoleLabel();
     this.packetLayer.visible = false;
 
-    this.syncScreenPosition(0);
+    this.syncScreenPosition(14);
+    this.syncCharacterPoseTexture();
     this.redrawStatusVisuals();
   }
 
@@ -153,10 +202,13 @@ export class AgentSprite {
       this.handoffTargetPos = null;
       this.onHandoffDelivered = null;
       this.packetLayer.visible = false;
+      this.facingDir = 1;
+      this.applyFacingScale();
       this.currentGridPos = { ...this.homePosition };
-      this.syncScreenPosition(0);
+      this.syncScreenPosition(14);
     }
 
+    this.syncCharacterPoseTexture();
     this.redrawStatusVisuals();
   }
 
@@ -165,7 +217,6 @@ export class AgentSprite {
     message?: string,
     onDelivered?: () => void,
   ): void {
-    // Stop slightly in front of the target desk so sprites never overlap directly
     const standPos: DeskPosition = {
       x: targetDeskPos.x - 0.35,
       y: targetDeskPos.y + 0.35,
@@ -180,6 +231,8 @@ export class AgentSprite {
     this.handoffWaitSec = 0;
     this.onHandoffDelivered = onDelivered ?? null;
     this.packetLayer.visible = true;
+    this.updateFacingToward(standPos);
+    this.syncCharacterPoseTexture();
     this.redrawStatusVisuals();
   }
 
@@ -193,9 +246,9 @@ export class AgentSprite {
 
     if (this.celebrateTimerSec > 0) {
       this.celebrateTimerSec = Math.max(0, this.celebrateTimerSec - deltaSec);
-      const jumpY = -Math.abs(Math.sin(this.elapsedSec * 12)) * 10;
+      const jumpY = -Math.abs(Math.sin(this.elapsedSec * 12)) * 9;
       this.bodyLayer.y = jumpY;
-      this.statusIndicatorLayer.y = jumpY;
+      this.statusBubbleLayer.y = jumpY;
       this.redrawStatusVisuals();
       return;
     }
@@ -206,99 +259,188 @@ export class AgentSprite {
     }
 
     if (this.state === 'working') {
-      const typingBob = Math.sin(this.elapsedSec * 10) * 2.2;
+      const typingBob = Math.sin(this.elapsedSec * 11) * 1.8;
       this.bodyLayer.y = typingBob;
       this.bodyLayer.x = 0;
-      this.statusIndicatorLayer.y = typingBob;
+      this.statusBubbleLayer.y = typingBob - 2;
     } else if (this.state === 'alert') {
       const shakeX = Math.sin(this.elapsedSec * 28) * 1.8;
       this.bodyLayer.x = shakeX;
-      this.bodyLayer.y = -1;
-      this.statusIndicatorLayer.y = -2;
+      this.bodyLayer.y = -1.5;
+      this.statusBubbleLayer.y = -3;
     } else {
-      // Subtle breathing animation in idle
-      const idleBob = Math.sin(this.elapsedSec * 2.4) * 1.1;
+      const idleBob = Math.sin(this.elapsedSec * 2.4) * 1.0;
       this.bodyLayer.x = 0;
       this.bodyLayer.y = idleBob;
-      this.statusIndicatorLayer.y = idleBob;
+      this.statusBubbleLayer.y = idleBob;
     }
 
     this.redrawStatusVisuals();
   }
 
   public destroy(): void {
+    this.labelContainer.removeFromParent();
+    this.labelContainer.destroy({ children: true });
+    this.container.removeFromParent();
     this.container.destroy({ children: true });
   }
 
-  /**
-   * Isolated Placeholder Sprite Renderer — swap ONLY this method in Phase 5
-   * to mount 16-bit/32-bit AnimatedSprite pixel art while keeping state machine & movement intact.
-   */
+  private renderShadow(): void {
+    const shadowTex = this.fxTextures?.shadow ?? null;
+    if (shadowTex !== null) {
+      const sprite = new Sprite(shadowTex);
+      sprite.anchor.set(0.5, 0.5);
+      sprite.position.set(0, -1);
+      sprite.alpha = 0.85;
+      this.shadowLayer.addChild(sprite);
+      return;
+    }
+
+    const fallback = new Graphics();
+    fallback.ellipse(0, -1, 14, 6).fill({ color: 0x000000, alpha: 0.42 });
+    this.shadowLayer.addChild(fallback);
+  }
+
+  private renderCharacterVisual(): void {
+    const initialTex = this.characterTextures?.idle ?? null;
+    if (initialTex !== null) {
+      const sprite = new Sprite(initialTex);
+      sprite.anchor.set(this.characterAnchor.x, this.characterAnchor.y);
+      sprite.scale.set(this.baseSpriteScale);
+      this.characterSprite = sprite;
+      this.bodyLayer.addChild(sprite);
+      return;
+    }
+
+    this.renderPlaceholderVisual();
+  }
+
   private renderPlaceholderVisual(): void {
     const g = new Graphics();
-
-    // Torso (pixel-clean rounded capsule)
     g.roundRect(-10, -28, 20, 20, 5)
       .fill({ color: this.accentColor, alpha: 0.95 })
       .stroke({ color: 0x09090b, width: 1.5, alpha: 0.9 });
-
-    // Subtle chest highlight
     g.roundRect(-6, -24, 12, 5, 2).fill({ color: 0xffffff, alpha: 0.18 });
-
-    // Head
     g.circle(0, -37, 8.5)
       .fill({ color: 0xe4e4e7 })
       .stroke({ color: 0x09090b, width: 1.5 });
-
-    // Visor / eyes accent
     g.roundRect(-5, -39, 10, 3.5, 1.5).fill({ color: 0x18181b });
     g.circle(-2.2, -37.3, 1).fill({ color: this.accentColor });
     g.circle(2.2, -37.3, 1).fill({ color: this.accentColor });
-
-    // Feet
     g.roundRect(-7, -9, 5, 4, 1.5).fill({ color: 0x27272a });
     g.roundRect(2, -9, 5, 4, 1.5).fill({ color: 0x27272a });
-
     this.bodyLayer.addChild(g);
   }
 
-  private renderShadow(): void {
-    this.shadowLayer.clear();
-    this.shadowLayer.ellipse(0, -3, 13, 6).fill({ color: 0x000000, alpha: 0.42 });
-  }
+  private renderPacketVisual(): void {
+    const packageTex = this.fxTextures?.handoffPackage ?? null;
+    if (packageTex !== null) {
+      const sprite = new Sprite(packageTex);
+      sprite.anchor.set(0.5, 0.5);
+      sprite.position.set(14, -22);
+      this.packetLayer.addChild(sprite);
+      return;
+    }
 
-  private renderPacketGraphic(): void {
-    this.packetLayer.clear();
-    this.packetLayer
+    const fallback = new Graphics();
+    fallback
       .roundRect(8, -26, 10, 8, 2)
       .fill({ color: 0xfef08a })
       .stroke({ color: 0x713f12, width: 1.2 });
-    this.packetLayer.moveTo(9, -25).lineTo(13, -21).lineTo(17, -25).stroke({ color: 0x713f12, width: 1 });
+    fallback
+      .moveTo(9, -25)
+      .lineTo(13, -21)
+      .lineTo(17, -25)
+      .stroke({ color: 0x713f12, width: 1 });
+    this.packetLayer.addChild(fallback);
   }
 
-  private renderRoleLabel(): void {
+  private renderStatusBubbleVisual(): void {
+    const initialTex =
+      this.fxTextures?.bubbleWorking ??
+      this.fxTextures?.bubbleAlert ??
+      this.fxTextures?.bubbleDone ??
+      null;
+    if (initialTex === null) {
+      return;
+    }
+
+    const sprite = new Sprite(initialTex);
+    sprite.anchor.set(0.5, 1);
+    sprite.position.set(0, -56);
+    sprite.visible = false;
+    this.statusBubbleSprite = sprite;
+    this.statusBubbleLayer.addChild(sprite);
+  }
+
+  private renderOverlayRoleLabel(): void {
     const labelText = new Text({
       text: getShortLabel(this.agent),
       style: new TextStyle({
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
         fontSize: 9.5,
-        fontWeight: '600',
-        fill: 0xe4e4e7,
-        letterSpacing: 0.4,
+        fontWeight: '700',
+        fill: 0xf4f4f5,
+        letterSpacing: 0.5,
       }),
     });
-    labelText.anchor.set(0.5, 0.5);
+    labelText.anchor.set(0, 0.5);
 
-    const padX = 6;
-    const pillWidth = Math.max(30, labelText.width + padX * 2);
+    const dotSpace = 10;
+    const padX = 7;
+    const pillHeight = 16;
+    const pillWidth = Math.max(38, labelText.width + dotSpace + padX * 2);
+
     const pillBg = new Graphics();
     pillBg
-      .roundRect(-pillWidth / 2, 2, pillWidth, 15, 4)
-      .fill({ color: 0x111114, alpha: 0.88 })
-      .stroke({ color: this.accentColor, width: 1, alpha: 0.45 });
+      .roundRect(-pillWidth / 2, -pillHeight / 2, pillWidth, pillHeight, 4)
+      .fill({ color: 0x090b10, alpha: 0.92 })
+      .stroke({ color: this.accentColor, width: 1.15, alpha: 0.72 });
 
-    labelText.position.set(0, 9.5);
-    this.labelLayer.addChild(pillBg, labelText);
+    const statusDot = new Graphics();
+    statusDot.position.set(-pillWidth / 2 + padX + 2.5, 0);
+    this.labelStatusDot = statusDot;
+
+    labelText.position.set(-pillWidth / 2 + padX + dotSpace, 0.5);
+    this.labelContainer.addChild(pillBg, statusDot, labelText);
+  }
+
+  private syncCharacterPoseTexture(): void {
+    if (this.characterSprite === null || this.characterTextures === null) {
+      return;
+    }
+
+    let nextTexture: Texture | null = this.characterTextures.idle;
+    if (this.state === 'working') {
+      nextTexture = this.characterTextures.working ?? this.characterTextures.idle;
+    } else if (this.state === 'alert') {
+      nextTexture = this.characterTextures.alert ?? this.characterTextures.idle;
+    } else if (this.state === 'walk_handoff') {
+      nextTexture = this.characterTextures.walk ?? this.characterTextures.idle;
+    }
+
+    if (nextTexture !== null && this.characterSprite.texture !== nextTexture) {
+      this.characterSprite.texture = nextTexture;
+    }
+  }
+
+  private applyFacingScale(): void {
+    if (this.characterSprite !== null) {
+      this.characterSprite.scale.set(this.facingDir * this.baseSpriteScale, this.baseSpriteScale);
+    } else {
+      this.bodyLayer.scale.x = this.facingDir;
+    }
+    this.packetLayer.scale.x = this.facingDir;
+  }
+
+  private updateFacingToward(target: DeskPosition): void {
+    const dx = target.x - this.currentGridPos.x;
+    const dy = target.y - this.currentGridPos.y;
+    const isoDx = (dx - dy) * (TILE_WIDTH / 2);
+    if (Math.abs(isoDx) > 0.5) {
+      this.facingDir = isoDx < 0 ? -1 : 1;
+      this.applyFacingScale();
+    }
   }
 
   private redrawStatusVisuals(): void {
@@ -308,62 +450,106 @@ export class AgentSprite {
     this.ringLayer.clear();
     if (this.state === 'working') {
       this.ringLayer
-        .ellipse(0, -3, 18 + pulse * 3, 9 + pulse * 1.5)
+        .ellipse(0, -1, 18 + pulse * 3, 9 + pulse * 1.5)
         .stroke({ color: 0x38bdf8, width: 1.8, alpha: 0.45 + pulse * 0.4 });
     } else if (this.state === 'alert') {
       this.ringLayer
-        .ellipse(0, -3, 19 + pulse * 4, 9.5 + pulse * 2)
+        .ellipse(0, -1, 19 + pulse * 4, 9.5 + pulse * 2)
         .fill({ color: 0xef4444, alpha: 0.14 + pulse * 0.1 })
         .stroke({ color: 0xef4444, width: 2, alpha: 0.65 + pulse * 0.35 });
     } else if (this.state === 'walk_handoff') {
       this.ringLayer
-        .ellipse(0, -3, 16, 8)
+        .ellipse(0, -1, 16, 8)
         .stroke({ color: 0x22d3ee, width: 1.5, alpha: 0.65 });
     }
 
-    // 2. Overhead indicator bubble
-    this.statusIndicatorLayer.clear();
-    if (this.state === 'idle') {
-      this.statusIndicatorLayer
-        .circle(0, -52, 2.8)
-        .fill({ color: 0x71717a, alpha: 0.65 });
-    } else if (this.state === 'working') {
-      this.statusIndicatorLayer
-        .roundRect(-13, -62, 26, 11, 5)
-        .fill({ color: 0x0f172a, alpha: 0.92 })
-        .stroke({ color: 0x38bdf8, width: 1.2, alpha: 0.85 });
+    // 2. Overlay label status dot
+    if (this.labelStatusDot !== null) {
+      this.labelStatusDot.clear();
+      const dotColor =
+        this.celebrateTimerSec > 0
+          ? 0x22c55e
+          : this.state === 'working'
+            ? 0x38bdf8
+            : this.state === 'alert'
+              ? 0xef4444
+              : this.state === 'walk_handoff'
+                ? 0x22d3ee
+                : this.accentColor;
+      this.labelStatusDot.circle(0, 0, 2.5).fill({ color: dotColor, alpha: 0.95 });
+    }
 
-      const activeDot = Math.floor(this.elapsedSec * 4) % 3;
-      for (let i = 0; i < 3; i += 1) {
-        const isLit = i === activeDot;
-        this.statusIndicatorLayer
-          .circle(-6 + i * 6, -56.5, isLit ? 2.1 : 1.5)
-          .fill({ color: isLit ? 0x38bdf8 : 0x475569 });
+    // 3. Overhead FX status bubble (prefer pixel art PNGs, safe Graphics fallback)
+    this.fallbackBubbleGraphics.clear();
+    if (this.statusBubbleSprite !== null) {
+      this.statusBubbleSprite.visible = false;
+    }
+
+    if (this.celebrateTimerSec > 0) {
+      const doneTex = this.fxTextures?.bubbleDone ?? null;
+      if (this.statusBubbleSprite !== null && doneTex !== null) {
+        this.statusBubbleSprite.texture = doneTex;
+        this.statusBubbleSprite.visible = true;
+        this.statusBubbleSprite.position.set(0, -56 - Math.sin(this.elapsedSec * 8) * 2);
+      } else {
+        this.fallbackBubbleGraphics
+          .circle(0, -64, 8)
+          .fill({ color: 0x22c55e, alpha: 0.95 })
+          .stroke({ color: 0xf0fdf4, width: 1.2 });
+      }
+      return;
+    }
+
+    if (this.state === 'working') {
+      const workTex = this.fxTextures?.bubbleWorking ?? null;
+      if (this.statusBubbleSprite !== null && workTex !== null) {
+        this.statusBubbleSprite.texture = workTex;
+        this.statusBubbleSprite.visible = true;
+        this.statusBubbleSprite.position.set(0, -56 + Math.sin(this.elapsedSec * 6) * 1.5);
+      } else {
+        this.fallbackBubbleGraphics
+          .roundRect(-13, -68, 26, 11, 5)
+          .fill({ color: 0x0f172a, alpha: 0.92 })
+          .stroke({ color: 0x38bdf8, width: 1.2, alpha: 0.85 });
+        const activeDot = Math.floor(this.elapsedSec * 4) % 3;
+        for (let i = 0; i < 3; i += 1) {
+          const isLit = i === activeDot;
+          this.fallbackBubbleGraphics
+            .circle(-6 + i * 6, -62.5, isLit ? 2.1 : 1.5)
+            .fill({ color: isLit ? 0x38bdf8 : 0x475569 });
+        }
       }
     } else if (this.state === 'alert') {
-      this.statusIndicatorLayer
-        .circle(0, -57, 8)
-        .fill({ color: 0xef4444, alpha: 0.92 })
-        .stroke({ color: 0xfef2f2, width: 1.2, alpha: 0.8 });
-      // Exclamation mark
-      this.statusIndicatorLayer.roundRect(-1.1, -61.5, 2.2, 5.5, 1).fill({ color: 0xffffff });
-      this.statusIndicatorLayer.circle(0, -53.2, 1.2).fill({ color: 0xffffff });
+      const alertTex = this.fxTextures?.bubbleAlert ?? null;
+      if (this.statusBubbleSprite !== null && alertTex !== null) {
+        this.statusBubbleSprite.texture = alertTex;
+        this.statusBubbleSprite.visible = true;
+        this.statusBubbleSprite.position.set(Math.sin(this.elapsedSec * 22) * 1.2, -57);
+      } else {
+        this.fallbackBubbleGraphics
+          .circle(0, -64, 8)
+          .fill({ color: 0xef4444, alpha: 0.92 })
+          .stroke({ color: 0xfef2f2, width: 1.2, alpha: 0.8 });
+        this.fallbackBubbleGraphics.roundRect(-1.1, -68.5, 2.2, 5.5, 1).fill({ color: 0xffffff });
+        this.fallbackBubbleGraphics.circle(0, -60.2, 1.2).fill({ color: 0xffffff });
+      }
     } else if (this.state === 'walk_handoff') {
-      this.statusIndicatorLayer
-        .roundRect(-11, -62, 22, 11, 5)
+      this.fallbackBubbleGraphics
+        .roundRect(-11, -68, 22, 11, 5)
         .fill({ color: 0x083344, alpha: 0.92 })
         .stroke({ color: 0x22d3ee, width: 1.2 });
-      this.statusIndicatorLayer.circle(0, -56.5, 2.4).fill({ color: 0xfef08a });
+      this.fallbackBubbleGraphics.circle(0, -62.5, 2.4).fill({ color: 0xfef08a });
     }
   }
 
   private tickWalkHandoff(deltaSec: number): void {
     if (this.handoffPhase === 'to_target' && this.handoffTargetPos !== null) {
+      this.updateFacingToward(this.handoffTargetPos);
       const arrived = this.stepTowards(this.handoffTargetPos, deltaSec);
-      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 4.5;
+      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 4.2;
       this.bodyLayer.y = bounce;
       this.packetLayer.y = bounce;
-      this.statusIndicatorLayer.y = bounce;
+      this.statusBubbleLayer.y = bounce;
       this.syncScreenPosition(22);
 
       if (arrived) {
@@ -381,10 +567,11 @@ export class AgentSprite {
         this.handoffPhase = 'returning';
       }
     } else if (this.handoffPhase === 'returning') {
+      this.updateFacingToward(this.homePosition);
       const arrivedHome = this.stepTowards(this.homePosition, deltaSec);
-      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 3.5;
+      const bounce = -Math.abs(Math.sin(this.elapsedSec * 14)) * 3.2;
       this.bodyLayer.y = bounce;
-      this.statusIndicatorLayer.y = bounce;
+      this.statusBubbleLayer.y = bounce;
       this.syncScreenPosition(22);
 
       if (arrivedHome) {
@@ -415,8 +602,17 @@ export class AgentSprite {
 
   private syncScreenPosition(depthOffset: number): void {
     const iso = gridToIso(this.currentGridPos.x, this.currentGridPos.y);
-    // Offset slightly behind/beside desk center so sprite stands cleanly at workstation
-    this.container.position.set(iso.x, iso.y + 8);
-    this.container.zIndex = computeIsoDepth(this.currentGridPos.x, this.currentGridPos.y, depthOffset);
+    const isAtDesk = this.state !== 'walk_handoff';
+    // Stand/sit slightly front-right of workstation so both glowing monitor and character are clear
+    const posX = iso.x + (isAtDesk ? 12 : 0);
+    const posY = iso.y + (isAtDesk ? 10 : 6);
+    const zIndex = computeIsoDepth(this.currentGridPos.x, this.currentGridPos.y, depthOffset);
+
+    this.container.position.set(posX, posY);
+    this.container.zIndex = zIndex;
+
+    // Role label sits on overlayLabelLayer right beneath workstation/feet so nothing clips it
+    this.labelContainer.position.set(iso.x, iso.y + 26);
+    this.labelContainer.zIndex = zIndex;
   }
 }

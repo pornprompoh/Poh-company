@@ -15,6 +15,7 @@ import {
 const RELEASE_CONTEXT_FILES = [
   'BRIEF.md',
   'SPEC.md',
+  'ARCHITECTURE.md',
   'FRONTEND_HANDOFF.md',
   'BACKEND_HANDOFF.md',
   'QA_REPORT.md',

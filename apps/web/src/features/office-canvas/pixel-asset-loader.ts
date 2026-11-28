@@ -1,0 +1,273 @@
+import type { Agent } from '@poh-company/shared';
+import { Assets, Texture } from 'pixi.js';
+import {
+  DEFAULT_SOFTWARE_HOUSE_MANIFEST,
+  getCharacterAssetPaths,
+  getFxAssetPaths,
+  getThemeAssetUrl,
+  getThemeManifestUrl,
+  parseThemeManifest,
+  resolveCharacterCandidateKeys,
+  type OfficeThemeId,
+  type OfficeThemeManifest,
+} from '@/features/office-canvas/office-theme-registry';
+
+export interface LoadedThemeAssets {
+  readonly manifest: OfficeThemeManifest;
+  readonly base: {
+    readonly floorTile: Texture | null;
+    readonly floorTileAlt: Texture | null;
+    readonly wallLeft: Texture | null;
+    readonly wallRight: Texture | null;
+  };
+  readonly furniture: {
+    readonly deskIdle: Texture | null;
+    readonly deskWorking: Texture | null;
+    readonly deskAlert: Texture | null;
+  };
+  readonly props: {
+    readonly serverRack: Texture | null;
+    readonly plant: Texture | null;
+    readonly coffeeStation: Texture | null;
+  };
+}
+
+export interface LoadedFxAssets {
+  readonly shadow: Texture | null;
+  readonly handoffPackage: Texture | null;
+  readonly bubbleWorking: Texture | null;
+  readonly bubbleAlert: Texture | null;
+  readonly bubbleDone: Texture | null;
+}
+
+export interface LoadedCharacterTextures {
+  readonly resolvedKey: string;
+  readonly idle: Texture | null;
+  readonly working: Texture | null;
+  readonly alert: Texture | null;
+  readonly walk: Texture | null;
+}
+
+export interface LoadedOfficeAssetBundle {
+  readonly themeId: OfficeThemeId;
+  readonly theme: LoadedThemeAssets;
+  readonly fx: LoadedFxAssets;
+  readonly charactersByAgentId: ReadonlyMap<string, LoadedCharacterTextures>;
+}
+
+const textureCache = new Map<string, Texture | null>();
+const inflightLoads = new Map<string, Promise<Texture | null>>();
+const manifestCache = new Map<OfficeThemeId, OfficeThemeManifest>();
+
+function enforceNearestScaleMode(texture: Texture): Texture {
+  texture.source.scaleMode = 'nearest';
+  return texture;
+}
+
+/**
+ * Loads a single PNG texture via PixiJS Assets.load() with nearest-neighbor scaling.
+ * Returns null safely on missing/corrupt files so callers can fall back cleanly.
+ */
+export async function loadPixelTexture(url: string): Promise<Texture | null> {
+  if (textureCache.has(url)) {
+    const cached = textureCache.get(url) ?? null;
+    if (cached !== null) {
+      enforceNearestScaleMode(cached);
+    }
+    return cached;
+  }
+
+  const inflight = inflightLoads.get(url);
+  if (inflight !== undefined) {
+    return inflight;
+  }
+
+  const task = (async (): Promise<Texture | null> => {
+    try {
+      const loaded = await Assets.load<Texture>({
+        src: url,
+        data: { scaleMode: 'nearest' },
+      });
+      if (loaded instanceof Texture && loaded.width > 0 && loaded.height > 0) {
+        enforceNearestScaleMode(loaded);
+        textureCache.set(url, loaded);
+        return loaded;
+      }
+      textureCache.set(url, null);
+      return null;
+    } catch {
+      textureCache.set(url, null);
+      return null;
+    } finally {
+      inflightLoads.delete(url);
+    }
+  })();
+
+  inflightLoads.set(url, task);
+  return task;
+}
+
+export async function loadThemeManifest(themeId: OfficeThemeId): Promise<OfficeThemeManifest> {
+  const cached = manifestCache.get(themeId);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  try {
+    const response = await fetch(getThemeManifestUrl(themeId));
+    if (!response.ok) {
+      const fallback = { ...DEFAULT_SOFTWARE_HOUSE_MANIFEST, id: themeId };
+      manifestCache.set(themeId, fallback);
+      return fallback;
+    }
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.includes('json')) {
+      const fallback = { ...DEFAULT_SOFTWARE_HOUSE_MANIFEST, id: themeId };
+      manifestCache.set(themeId, fallback);
+      return fallback;
+    }
+    const json: unknown = await response.json();
+    const parsed = parseThemeManifest(json, themeId);
+    manifestCache.set(themeId, parsed);
+    return parsed;
+  } catch {
+    const fallback = { ...DEFAULT_SOFTWARE_HOUSE_MANIFEST, id: themeId };
+    manifestCache.set(themeId, fallback);
+    return fallback;
+  }
+}
+
+async function loadThemeAssets(themeId: OfficeThemeId): Promise<LoadedThemeAssets> {
+  const manifest = await loadThemeManifest(themeId);
+
+  const [
+    floorTile,
+    floorTileAlt,
+    wallLeft,
+    wallRight,
+    deskIdle,
+    deskWorking,
+    deskAlert,
+    serverRack,
+    plant,
+    coffeeStation,
+  ] = await Promise.all([
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.floorTile)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.floorTileAlt)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.wallLeft)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.wallRight)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskIdle)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskWorking)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskAlert)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.serverRack)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.plant)),
+    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.coffeeStation)),
+  ]);
+
+  return {
+    manifest,
+    base: { floorTile, floorTileAlt, wallLeft, wallRight },
+    furniture: { deskIdle, deskWorking, deskAlert },
+    props: { serverRack, plant, coffeeStation },
+  };
+}
+
+async function loadFxAssets(): Promise<LoadedFxAssets> {
+  const paths = getFxAssetPaths();
+  const [shadow, handoffPackage, bubbleWorking, bubbleAlert, bubbleDone] = await Promise.all([
+    loadPixelTexture(paths.shadow),
+    loadPixelTexture(paths.handoffPackage),
+    loadPixelTexture(paths.bubbleWorking),
+    loadPixelTexture(paths.bubbleAlert),
+    loadPixelTexture(paths.bubbleDone),
+  ]);
+
+  return { shadow, handoffPackage, bubbleWorking, bubbleAlert, bubbleDone };
+}
+
+async function loadCharacterFolder(characterKey: string): Promise<LoadedCharacterTextures> {
+  const paths = getCharacterAssetPaths(characterKey);
+  const [idle, working, alert, walk] = await Promise.all([
+    loadPixelTexture(paths.idle),
+    loadPixelTexture(paths.working),
+    loadPixelTexture(paths.alert),
+    loadPixelTexture(paths.walk),
+  ]);
+
+  return { resolvedKey: characterKey, idle, working, alert, walk };
+}
+
+async function loadCharacterForAgent(
+  agent: Pick<Agent, 'role_key' | 'sprite_config'>,
+  defaultTexturesPromise: Promise<LoadedCharacterTextures>,
+): Promise<LoadedCharacterTextures> {
+  const candidates = resolveCharacterCandidateKeys(agent);
+
+  for (const key of candidates) {
+    if (key === 'default') {
+      return defaultTexturesPromise;
+    }
+
+    const paths = getCharacterAssetPaths(key);
+    const idle = await loadPixelTexture(paths.idle);
+    if (idle === null) {
+      continue;
+    }
+
+    const [working, alert, walk, fallbackSet] = await Promise.all([
+      loadPixelTexture(paths.working),
+      loadPixelTexture(paths.alert),
+      loadPixelTexture(paths.walk),
+      defaultTexturesPromise,
+    ]);
+
+    return {
+      resolvedKey: key,
+      idle,
+      working: working ?? idle ?? fallbackSet.working,
+      alert: alert ?? idle ?? fallbackSet.alert,
+      walk: walk ?? idle ?? fallbackSet.walk,
+    };
+  }
+
+  return defaultTexturesPromise;
+}
+
+export async function loadOfficeAssetBundle(
+  themeId: OfficeThemeId,
+  agents: readonly Agent[],
+): Promise<LoadedOfficeAssetBundle> {
+  const defaultTexturesPromise = loadCharacterFolder('default');
+
+  const [theme, fx, characterResults] = await Promise.all([
+    loadThemeAssets(themeId),
+    loadFxAssets(),
+    Promise.allSettled(
+      agents.map(async (agent) => ({
+        agentId: agent.id,
+        textures: await loadCharacterForAgent(agent, defaultTexturesPromise),
+      })),
+    ),
+  ]);
+
+  const defaultSet = await defaultTexturesPromise;
+  const charactersByAgentId = new Map<string, LoadedCharacterTextures>();
+
+  for (let i = 0; i < agents.length; i += 1) {
+    const agent = agents[i];
+    const settled = characterResults[i];
+    if (agent === undefined) continue;
+    if (settled !== undefined && settled.status === 'fulfilled') {
+      charactersByAgentId.set(settled.value.agentId, settled.value.textures);
+    } else {
+      charactersByAgentId.set(agent.id, defaultSet);
+    }
+  }
+
+  return {
+    themeId,
+    theme,
+    fx,
+    charactersByAgentId,
+  };
+}

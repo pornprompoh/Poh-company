@@ -5,7 +5,7 @@ import type {
   ClientEventType,
   DeskPosition,
 } from '@poh-company/shared';
-import { Application, Container, Graphics, type Ticker } from 'pixi.js';
+import { Application, Container, Graphics, Sprite, type Texture, type Ticker } from 'pixi.js';
 import type { ClientEventBus } from '@/core/event-bus';
 import { AgentSprite } from '@/features/office-canvas/agent-sprite';
 import { CameraController } from '@/features/office-canvas/camera-controller';
@@ -16,8 +16,18 @@ import {
   computeIsoDepth,
   computeWorldScreenBounds,
   gridToIso,
+  type GridBounds,
   type WorldScreenBounds,
 } from '@/features/office-canvas/isometric-math';
+import {
+  DEFAULT_OFFICE_THEME_ID,
+  parseCssHexToNumber,
+  type OfficeThemeId,
+} from '@/features/office-canvas/office-theme-registry';
+import {
+  loadOfficeAssetBundle,
+  type LoadedOfficeAssetBundle,
+} from '@/features/office-canvas/pixel-asset-loader';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
 
 export interface SelectedAgentInfo {
@@ -29,6 +39,7 @@ export interface SelectedAgentInfo {
 export interface OfficeSceneOptions {
   readonly hostElement: HTMLElement;
   readonly eventBus: ClientEventBus;
+  readonly themeId?: OfficeThemeId;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
 }
 
@@ -36,7 +47,9 @@ interface DeskVisual {
   readonly agentId: string;
   readonly position: DeskPosition;
   readonly container: Container;
-  readonly screenGlow: Graphics;
+  readonly deskSprite: Sprite | null;
+  readonly fallbackScreenGlow: Graphics | null;
+  lastRenderedState: AgentVisualState;
 }
 
 interface ActiveRipple {
@@ -47,6 +60,8 @@ interface ActiveRipple {
   readonly durationSec: number;
 }
 
+const WALL_BASE_MIDPOINT_ANCHOR_Y = 81 / 96;
+
 export class OfficeScene {
   private readonly host: HTMLElement;
   private readonly eventBus: ClientEventBus;
@@ -55,8 +70,13 @@ export class OfficeScene {
   private app: Application | null = null;
   private worldContainer: Container | null = null;
   private floorLayer: Container | null = null;
+  private wallLayer: Container | null = null;
+  private propsLayer: Container | null = null;
   private entityLayer: Container | null = null;
-  private fxLayer: Graphics | null = null;
+  private fxLayer: Container | null = null;
+  private fxGraphics: Graphics | null = null;
+  private overlayLabelLayer: Container | null = null;
+
   private camera: CameraController | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -68,12 +88,16 @@ export class OfficeScene {
   private unsubscribeBus: (() => void) | null = null;
   private worldBounds: WorldScreenBounds | null = null;
   private pendingEntities: readonly OfficeAgentEntity[] = [];
+  private activeThemeId: OfficeThemeId;
+  private loadedAssets: LoadedOfficeAssetBundle | null = null;
+  private assetLoadGeneration = 0;
   private isInitialized = false;
   private isDestroyed = false;
 
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
     this.eventBus = options.eventBus;
+    this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
   }
 
@@ -82,7 +106,8 @@ export class OfficeScene {
     await app.init({
       resizeTo: this.host,
       backgroundAlpha: 0,
-      antialias: true,
+      antialias: false,
+      roundPixels: true,
       resolution: Math.min(window.devicePixelRatio || 1, 2),
       autoDensity: true,
     });
@@ -98,15 +123,31 @@ export class OfficeScene {
     app.canvas.style.display = 'block';
     app.canvas.style.width = '100%';
     app.canvas.style.height = '100%';
+    app.canvas.style.imageRendering = 'pixelated';
     this.host.appendChild(app.canvas);
 
     this.worldContainer = new Container();
     this.floorLayer = new Container();
+    this.wallLayer = new Container();
+    this.propsLayer = new Container();
+    this.propsLayer.sortableChildren = true;
     this.entityLayer = new Container();
     this.entityLayer.sortableChildren = true;
-    this.fxLayer = new Graphics();
+    this.fxLayer = new Container();
+    this.fxGraphics = new Graphics();
+    this.fxLayer.addChild(this.fxGraphics);
+    this.overlayLabelLayer = new Container();
+    this.overlayLabelLayer.sortableChildren = true;
 
-    this.worldContainer.addChild(this.floorLayer, this.entityLayer, this.fxLayer);
+    // Strict layer stack: floor -> walls -> props -> depth-sorted desks & agents -> FX -> top overlay labels
+    this.worldContainer.addChild(
+      this.floorLayer,
+      this.wallLayer,
+      this.propsLayer,
+      this.entityLayer,
+      this.fxLayer,
+      this.overlayLabelLayer,
+    );
     app.stage.addChild(this.worldContainer);
 
     this.camera = new CameraController({
@@ -132,13 +173,23 @@ export class OfficeScene {
     this.resizeObserver.observe(this.host);
 
     this.isInitialized = true;
-    this.rebuildWorld(this.pendingEntities);
+    await this.loadAssetsAndRebuild();
   }
 
   public setEntities(entities: readonly OfficeAgentEntity[]): void {
     this.pendingEntities = entities;
     if (this.isInitialized && !this.isDestroyed) {
-      this.rebuildWorld(entities);
+      void this.loadAssetsAndRebuild();
+    }
+  }
+
+  public setTheme(themeId: OfficeThemeId): void {
+    if (this.activeThemeId === themeId) {
+      return;
+    }
+    this.activeThemeId = themeId;
+    if (this.isInitialized && !this.isDestroyed) {
+      void this.loadAssetsAndRebuild();
     }
   }
 
@@ -159,6 +210,7 @@ export class OfficeScene {
       return;
     }
     this.isDestroyed = true;
+    this.assetLoadGeneration += 1;
 
     this.unsubscribeBus?.();
     this.unsubscribeBus = null;
@@ -179,8 +231,31 @@ export class OfficeScene {
 
     this.worldContainer = null;
     this.floorLayer = null;
+    this.wallLayer = null;
+    this.propsLayer = null;
     this.entityLayer = null;
     this.fxLayer = null;
+    this.fxGraphics = null;
+    this.overlayLabelLayer = null;
+    this.loadedAssets = null;
+  }
+
+  private async loadAssetsAndRebuild(): Promise<void> {
+    const generation = ++this.assetLoadGeneration;
+    const entitiesSnapshot = this.pendingEntities;
+    const themeSnapshot = this.activeThemeId;
+
+    const bundle = await loadOfficeAssetBundle(
+      themeSnapshot,
+      entitiesSnapshot.map((item) => item.agent),
+    );
+
+    if (this.isDestroyed || generation !== this.assetLoadGeneration) {
+      return;
+    }
+
+    this.loadedAssets = bundle;
+    this.rebuildWorld(entitiesSnapshot);
   }
 
   private clearEntities(): void {
@@ -194,12 +269,24 @@ export class OfficeScene {
       desk.container.destroy({ children: true });
     }
     this.desksById.clear();
+
     this.floorLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+    this.wallLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+    this.propsLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+    this.overlayLabelLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+    this.fxGraphics?.clear();
     this.ripples.length = 0;
   }
 
   private rebuildWorld(entities: readonly OfficeAgentEntity[]): void {
-    if (this.floorLayer === null || this.entityLayer === null || this.camera === null) {
+    if (
+      this.floorLayer === null ||
+      this.wallLayer === null ||
+      this.propsLayer === null ||
+      this.entityLayer === null ||
+      this.overlayLabelLayer === null ||
+      this.camera === null
+    ) {
       return;
     }
 
@@ -209,7 +296,12 @@ export class OfficeScene {
     const gridBounds = computeGridBounds(positions, 2);
     this.worldBounds = computeWorldScreenBounds(gridBounds);
 
-    this.drawFloorGrid(gridBounds.minX, gridBounds.maxX, gridBounds.minY, gridBounds.maxY);
+    this.drawFloorGrid(gridBounds);
+    this.drawBackWalls(gridBounds);
+    this.drawThemeProps(gridBounds, positions);
+
+    const assets = this.loadedAssets;
+    const charAnchor = assets?.theme.manifest.anchors.character;
 
     for (const entity of entities) {
       const deskPos = entity.companyAgent.desk_position;
@@ -220,11 +312,15 @@ export class OfficeScene {
       const sprite = new AgentSprite({
         agent: entity.agent,
         homePosition: deskPos,
+        characterTextures: assets?.charactersByAgentId.get(entity.agent.id) ?? null,
+        fxTextures: assets?.fx ?? null,
+        characterAnchor: charAnchor,
         onSelect: (agent, state, lastMessage) => {
           this.onAgentSelect?.({ agent, state, lastMessage });
         },
       });
       this.entityLayer.addChild(sprite.container);
+      this.overlayLabelLayer.addChild(sprite.labelContainer);
       this.spritesById.set(entity.agent.id, sprite);
       this.spritesByRoleKey.set(entity.agent.role_key, sprite);
     }
@@ -236,24 +332,26 @@ export class OfficeScene {
     );
   }
 
-  private drawFloorGrid(minX: number, maxX: number, minY: number, maxY: number): void {
+  private drawFloorGrid(bounds: GridBounds): void {
     if (this.floorLayer === null) {
       return;
     }
 
-    const halfW = TILE_WIDTH / 2;
-    const halfH = TILE_HEIGHT / 2;
-    const floor = new Graphics();
+    const { minX, maxX, minY, maxY } = bounds;
+    const palette = this.loadedAssets?.theme.manifest.palette;
+    const slabLeftColor = parseCssHexToNumber(palette?.slabLeft ?? '#0f131c', 0x0f131c);
+    const slabRightColor = parseCssHexToNumber(palette?.slabRight ?? '#171d2b', 0x171d2b);
+    const rimColor = parseCssHexToNumber(palette?.rimBorder ?? '#3b4760', 0x3b4760);
 
-    // Subtle elevated platform slab under the grid
+    const slab = new Graphics();
     const topCorner = gridToIso(minX, minY);
     const rightCorner = gridToIso(maxX + 1, minY);
     const bottomCorner = gridToIso(maxX + 1, maxY + 1);
     const leftCorner = gridToIso(minX, maxY + 1);
-    const slabThickness = 12;
+    const slabThickness = 14;
 
-    // Left vertical edge of platform
-    floor
+    // Platform base left & right edges
+    slab
       .poly([
         leftCorner.x,
         leftCorner.y,
@@ -264,10 +362,9 @@ export class OfficeScene {
         leftCorner.x,
         leftCorner.y + slabThickness,
       ])
-      .fill({ color: 0x0c0c10 });
+      .fill({ color: slabLeftColor });
 
-    // Right vertical edge of platform
-    floor
+    slab
       .poly([
         bottomCorner.x,
         bottomCorner.y,
@@ -278,31 +375,54 @@ export class OfficeScene {
         bottomCorner.x,
         bottomCorner.y + slabThickness,
       ])
-      .fill({ color: 0x131318 });
+      .fill({ color: slabRightColor });
 
-    // Individual isometric tiles
-    for (let gx = minX; gx <= maxX; gx += 1) {
-      for (let gy = minY; gy <= maxY; gy += 1) {
-        const c = gridToIso(gx + 0.5, gy + 0.5);
-        const isChecker = (gx + gy) % 2 === 0;
-        floor
-          .poly([
-            c.x,
-            c.y - halfH,
-            c.x + halfW,
-            c.y,
-            c.x,
-            c.y + halfH,
-            c.x - halfW,
-            c.y,
-          ])
-          .fill({ color: isChecker ? 0x141419 : 0x111116 })
-          .stroke({ color: 0x27272a, width: 0.8, alpha: 0.55 });
+    this.floorLayer.addChild(slab);
+
+    const floorTex = this.loadedAssets?.theme.base.floorTile ?? null;
+    const floorAltTex = this.loadedAssets?.theme.base.floorTileAlt ?? floorTex;
+    const floorAnchor = this.loadedAssets?.theme.manifest.anchors.floor ?? { x: 0.5, y: 0.5 };
+
+    if (floorTex !== null) {
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        for (let gy = minY; gy <= maxY; gy += 1) {
+          const center = gridToIso(gx + 0.5, gy + 0.5);
+          const isAlt = (gx + gy) % 2 !== 0;
+          const tileSprite = new Sprite(isAlt && floorAltTex !== null ? floorAltTex : floorTex);
+          tileSprite.anchor.set(floorAnchor.x, floorAnchor.y);
+          tileSprite.position.set(center.x, center.y);
+          this.floorLayer.addChild(tileSprite);
+        }
       }
+    } else {
+      // Safe Graphics fallback when floor PNGs are unavailable
+      const halfW = TILE_WIDTH / 2;
+      const halfH = TILE_HEIGHT / 2;
+      const fallbackTiles = new Graphics();
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        for (let gy = minY; gy <= maxY; gy += 1) {
+          const c = gridToIso(gx + 0.5, gy + 0.5);
+          const isChecker = (gx + gy) % 2 === 0;
+          fallbackTiles
+            .poly([
+              c.x,
+              c.y - halfH,
+              c.x + halfW,
+              c.y,
+              c.x,
+              c.y + halfH,
+              c.x - halfW,
+              c.y,
+            ])
+            .fill({ color: isChecker ? 0x1e2536 : 0x181e2c })
+            .stroke({ color: 0x2e374c, width: 0.8, alpha: 0.6 });
+        }
+      }
+      this.floorLayer.addChild(fallbackTiles);
     }
 
-    // Crisp outer rim highlight
-    floor
+    const rim = new Graphics();
+    rim
       .poly([
         topCorner.x,
         topCorner.y,
@@ -313,56 +433,164 @@ export class OfficeScene {
         leftCorner.x,
         leftCorner.y,
       ])
-      .stroke({ color: 0x3f3f46, width: 1.2, alpha: 0.7 });
+      .stroke({ color: rimColor, width: 1.4, alpha: 0.8 });
+    this.floorLayer.addChild(rim);
+  }
 
-    this.floorLayer.addChild(floor);
+  private drawBackWalls(bounds: GridBounds): void {
+    if (this.wallLayer === null) {
+      return;
+    }
+
+    const wallLeftTex = this.loadedAssets?.theme.base.wallLeft ?? null;
+    const wallRightTex = this.loadedAssets?.theme.base.wallRight ?? null;
+    const { minX, maxX, minY, maxY } = bounds;
+
+    // Back-left wall along gx = minX, gy = minY..maxY
+    if (wallLeftTex !== null) {
+      for (let gy = minY; gy <= maxY; gy += 1) {
+        const edgeMid = gridToIso(minX, gy + 0.5);
+        const wallSprite = new Sprite(wallLeftTex);
+        wallSprite.anchor.set(0.5, WALL_BASE_MIDPOINT_ANCHOR_Y);
+        wallSprite.position.set(edgeMid.x, edgeMid.y);
+        this.wallLayer.addChild(wallSprite);
+      }
+    }
+
+    // Back-right wall along gy = minY, gx = minX..maxX
+    if (wallRightTex !== null) {
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        const edgeMid = gridToIso(gx + 0.5, minY);
+        const wallSprite = new Sprite(wallRightTex);
+        wallSprite.anchor.set(0.5, WALL_BASE_MIDPOINT_ANCHOR_Y);
+        wallSprite.position.set(edgeMid.x, edgeMid.y);
+        this.wallLayer.addChild(wallSprite);
+      }
+    }
+  }
+
+  private drawThemeProps(bounds: GridBounds, deskPositions: readonly DeskPosition[]): void {
+    if (this.propsLayer === null || this.loadedAssets === null) {
+      return;
+    }
+
+    const { manifest, props } = this.loadedAssets.theme;
+    const propAnchor = manifest.anchors.prop;
+    const occupiedKeys = new Set<string>();
+
+    // Reserve each desk tile + immediate neighbor to prevent prop overlap
+    for (const desk of deskPositions) {
+      const rx = Math.round(desk.x);
+      const ry = Math.round(desk.y);
+      occupiedKeys.add(`${rx},${ry}`);
+      occupiedKeys.add(`${rx - 1},${ry}`);
+      occupiedKeys.add(`${rx},${ry - 1}`);
+    }
+
+    for (const placement of manifest.decorPlacements) {
+      const texture: Texture | null = props[placement.prop];
+      if (texture === null) {
+        continue;
+      }
+
+      const gx = Math.min(bounds.maxX, Math.max(bounds.minX, bounds.minX + placement.offsetX));
+      const gy = Math.min(bounds.maxY, Math.max(bounds.minY, bounds.minY + placement.offsetY));
+
+      if (occupiedKeys.has(`${gx},${gy}`)) {
+        continue;
+      }
+      occupiedKeys.add(`${gx},${gy}`);
+
+      const iso = gridToIso(gx + 0.5, gy + 0.5);
+      const propSprite = new Sprite(texture);
+      propSprite.anchor.set(propAnchor.x, propAnchor.y);
+      propSprite.position.set(iso.x, iso.y + 4);
+      propSprite.zIndex = computeIsoDepth(gx, gy, 4);
+      this.propsLayer.addChild(propSprite);
+    }
   }
 
   private createDeskVisual(agentId: string, pos: DeskPosition): DeskVisual {
     const container = new Container();
     const iso = gridToIso(pos.x, pos.y);
-    container.position.set(iso.x, iso.y - 6);
-    container.zIndex = computeIsoDepth(pos.x, pos.y, 10);
+    container.position.set(iso.x - 8, iso.y - 4);
+    container.zIndex = computeIsoDepth(pos.x, pos.y, 6);
 
+    const deskIdleTex = this.loadedAssets?.theme.furniture.deskIdle ?? null;
+    const deskAnchor = this.loadedAssets?.theme.manifest.anchors.desk ?? { x: 0.5, y: 0.68 };
+
+    if (deskIdleTex !== null) {
+      const deskSprite = new Sprite(deskIdleTex);
+      deskSprite.anchor.set(deskAnchor.x, deskAnchor.y);
+      container.addChild(deskSprite);
+      return {
+        agentId,
+        position: { ...pos },
+        container,
+        deskSprite,
+        fallbackScreenGlow: null,
+        lastRenderedState: 'idle',
+      };
+    }
+
+    // Safe Placeholder Fallback if desk PNGs are missing
     const desk = new Graphics();
     const w = 32;
     const h = 16;
     const depth = 11;
-
-    // Desk drop shadow
     desk.ellipse(0, 6, 30, 14).fill({ color: 0x000000, alpha: 0.35 });
-
-    // Desk front-left face
-    desk
-      .poly([-w, 0, 0, h, 0, h + depth, -w, depth])
-      .fill({ color: 0x1f1f26 });
-
-    // Desk front-right face
-    desk
-      .poly([0, h, w, 0, w, depth, 0, h + depth])
-      .fill({ color: 0x272730 });
-
-    // Desk top diamond
+    desk.poly([-w, 0, 0, h, 0, h + depth, -w, depth]).fill({ color: 0x1f1f26 });
+    desk.poly([0, h, w, 0, w, depth, 0, h + depth]).fill({ color: 0x272730 });
     desk
       .poly([0, -h, w, 0, 0, h, -w, 0])
       .fill({ color: 0x2e2e38 })
       .stroke({ color: 0x52525b, width: 1, alpha: 0.7 });
-
-    // Monitor stand & bezel
     desk.rect(-2, -13, 4, 8).fill({ color: 0x18181b });
     desk
       .roundRect(-11, -24, 22, 13, 2)
       .fill({ color: 0x18181b })
       .stroke({ color: 0x52525b, width: 1 });
 
-    const screenGlow = new Graphics();
-    this.paintMonitorScreen(screenGlow, 'idle');
+    const fallbackScreenGlow = new Graphics();
+    this.paintFallbackMonitorScreen(fallbackScreenGlow, 'idle');
+    container.addChild(desk, fallbackScreenGlow);
 
-    container.addChild(desk, screenGlow);
-    return { agentId, position: { ...pos }, container, screenGlow };
+    return {
+      agentId,
+      position: { ...pos },
+      container,
+      deskSprite: null,
+      fallbackScreenGlow,
+      lastRenderedState: 'idle',
+    };
   }
 
-  private paintMonitorScreen(glow: Graphics, state: AgentVisualState): void {
+  private syncDeskVisualState(desk: DeskVisual, state: AgentVisualState): void {
+    if (desk.lastRenderedState === state) {
+      return;
+    }
+    desk.lastRenderedState = state;
+
+    if (desk.deskSprite !== null && this.loadedAssets !== null) {
+      const { deskIdle, deskWorking, deskAlert } = this.loadedAssets.theme.furniture;
+      const nextTex =
+        state === 'alert'
+          ? (deskAlert ?? deskIdle)
+          : state === 'working' || state === 'walk_handoff'
+            ? (deskWorking ?? deskIdle)
+            : deskIdle;
+      if (nextTex !== null && desk.deskSprite.texture !== nextTex) {
+        desk.deskSprite.texture = nextTex;
+      }
+      return;
+    }
+
+    if (desk.fallbackScreenGlow !== null) {
+      this.paintFallbackMonitorScreen(desk.fallbackScreenGlow, state);
+    }
+  }
+
+  private paintFallbackMonitorScreen(glow: Graphics, state: AgentVisualState): void {
     glow.clear();
     const color =
       state === 'working'
@@ -386,7 +614,13 @@ export class OfficeScene {
         sprite.triggerCelebrate();
         const pos = sprite.getCurrentGridPosition();
         const iso = gridToIso(pos.x, pos.y);
-        this.ripples.push({ x: iso.x, y: iso.y + 4, color: 0x22c55e, ageSec: 0, durationSec: 1.1 });
+        this.ripples.push({
+          x: iso.x,
+          y: iso.y + 4,
+          color: 0x22c55e,
+          ageSec: 0,
+          durationSec: 1.1,
+        });
       }
       return;
     }
@@ -409,7 +643,13 @@ export class OfficeScene {
     if (event === 'agent:alert') {
       sprite.setState('alert', payload.message);
       const iso = gridToIso(sprite.homePosition.x, sprite.homePosition.y);
-      this.ripples.push({ x: iso.x, y: iso.y + 4, color: 0xef4444, ageSec: 0, durationSec: 0.9 });
+      this.ripples.push({
+        x: iso.x,
+        y: iso.y + 4,
+        color: 0xef4444,
+        ageSec: 0,
+        durationSec: 0.9,
+      });
       return;
     }
 
@@ -446,7 +686,7 @@ export class OfficeScene {
       sprite.tick(deltaSec);
       const desk = this.desksById.get(sprite.agent.id);
       if (desk !== undefined) {
-        this.paintMonitorScreen(desk.screenGlow, sprite.getState());
+        this.syncDeskVisualState(desk, sprite.getState());
       }
     }
 
@@ -454,10 +694,15 @@ export class OfficeScene {
   };
 
   private renderFxLayer(deltaSec: number): void {
-    if (this.fxLayer === null) {
+    if (this.fxGraphics === null) {
       return;
     }
-    this.fxLayer.clear();
+    this.fxGraphics.clear();
+
+    const handoffLineColor = parseCssHexToNumber(
+      this.loadedAssets?.theme.manifest.palette.handoffLine ?? '#22d3ee',
+      0x22d3ee,
+    );
 
     // Draw subtle handoff trajectory lines
     for (const sprite of this.spritesById.values()) {
@@ -468,10 +713,10 @@ export class OfficeScene {
           sprite.getCurrentGridPosition().y,
         );
         const toIso = gridToIso(target.x, target.y);
-        this.fxLayer
-          .moveTo(fromIso.x, fromIso.y + 4)
-          .lineTo(toIso.x, toIso.y + 4)
-          .stroke({ color: 0x22d3ee, width: 1.5, alpha: 0.45 });
+        this.fxGraphics
+          .moveTo(fromIso.x, fromIso.y + 6)
+          .lineTo(toIso.x, toIso.y + 6)
+          .stroke({ color: handoffLineColor, width: 1.6, alpha: 0.5 });
       }
     }
 
@@ -491,7 +736,7 @@ export class OfficeScene {
       const radiusX = 14 + progress * 34;
       const radiusY = 7 + progress * 17;
       const alpha = (1 - progress) * 0.75;
-      this.fxLayer
+      this.fxGraphics
         .ellipse(ripple.x, ripple.y, radiusX, radiusY)
         .stroke({ color: ripple.color, width: 2, alpha });
     }

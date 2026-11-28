@@ -1,0 +1,374 @@
+import type { Agent } from '@poh-company/shared';
+
+export type OfficeThemeId = 'software-house' | (string & {});
+
+export const DEFAULT_OFFICE_THEME_ID: OfficeThemeId = 'software-house';
+export const OFFICE_ASSETS_BASE_URL = '/assets/office';
+
+export type CharacterPoseKey = 'idle' | 'working' | 'alert' | 'walk';
+export type OfficePropKey = 'serverRack' | 'plant' | 'coffeeStation';
+export type OfficeDecorEdge = 'top-left' | 'top-right' | 'back-left' | 'back-right';
+
+export interface OfficeAnchor {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface OfficeDecorPlacement {
+  readonly prop: OfficePropKey;
+  readonly edge: OfficeDecorEdge;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
+export interface OfficeThemePalette {
+  readonly background: string;
+  readonly slabLeft: string;
+  readonly slabRight: string;
+  readonly rimBorder: string;
+  readonly screenWorkingGlow: string;
+  readonly screenAlertGlow: string;
+  readonly handoffLine: string;
+}
+
+export interface OfficeThemeAssetMap {
+  readonly base: {
+    readonly floorTile: string;
+    readonly floorTileAlt: string;
+    readonly wallLeft: string;
+    readonly wallRight: string;
+  };
+  readonly furniture: {
+    readonly deskIdle: string;
+    readonly deskWorking: string;
+    readonly deskAlert: string;
+  };
+  readonly props: {
+    readonly serverRack: string;
+    readonly plant: string;
+    readonly coffeeStation: string;
+  };
+}
+
+export interface OfficeThemeManifest {
+  readonly id: OfficeThemeId;
+  readonly name: string;
+  readonly version: string;
+  readonly tileWidth: number;
+  readonly tileHeight: number;
+  readonly anchors: {
+    readonly floor: OfficeAnchor;
+    readonly wallLeft: OfficeAnchor;
+    readonly wallRight: OfficeAnchor;
+    readonly desk: OfficeAnchor;
+    readonly prop: OfficeAnchor;
+    readonly character: OfficeAnchor;
+  };
+  readonly palette: OfficeThemePalette;
+  readonly assets: OfficeThemeAssetMap;
+  readonly decorPlacements: readonly OfficeDecorPlacement[];
+}
+
+export interface FxAssetPaths {
+  readonly shadow: string;
+  readonly handoffPackage: string;
+  readonly bubbleWorking: string;
+  readonly bubbleAlert: string;
+  readonly bubbleDone: string;
+}
+
+export interface CompanyThemeHint {
+  readonly domain_type?: string | null;
+  readonly slug?: string | null;
+  readonly theme_id?: OfficeThemeId | null;
+}
+
+/**
+ * Registry mapping company domain_type / slug values to installed theme folders.
+ * Future themes (e.g. content-agency, ecommerce-lab) can be registered here in one place.
+ */
+const REGISTERED_THEME_ALIASES: Readonly<Record<string, OfficeThemeId>> = {
+  software_house: 'software-house',
+  'software-house': 'software-house',
+};
+
+const REGISTERED_THEME_IDS: ReadonlySet<string> = new Set<string>(['software-house']);
+
+export const DEFAULT_SOFTWARE_HOUSE_MANIFEST: OfficeThemeManifest = {
+  id: 'software-house',
+  name: 'Software House Studio',
+  version: '1.0.0',
+  tileWidth: 104,
+  tileHeight: 52,
+  anchors: {
+    floor: { x: 0.5, y: 0.5 },
+    wallLeft: { x: 0.5, y: 0.86 },
+    wallRight: { x: 0.5, y: 0.86 },
+    desk: { x: 0.5, y: 0.68 },
+    prop: { x: 0.5, y: 0.8 },
+    character: { x: 0.5, y: 0.85 },
+  },
+  palette: {
+    background: '#09090b',
+    slabLeft: '#0f131c',
+    slabRight: '#171d2b',
+    rimBorder: '#3b4760',
+    screenWorkingGlow: '#38bdf8',
+    screenAlertGlow: '#ef4444',
+    handoffLine: '#22d3ee',
+  },
+  assets: {
+    base: {
+      floorTile: 'base/floor-tile.png',
+      floorTileAlt: 'base/floor-tile-alt.png',
+      wallLeft: 'base/wall-left.png',
+      wallRight: 'base/wall-right.png',
+    },
+    furniture: {
+      deskIdle: 'furniture/desk-idle.png',
+      deskWorking: 'furniture/desk-working.png',
+      deskAlert: 'furniture/desk-alert.png',
+    },
+    props: {
+      serverRack: 'props/server-rack.png',
+      plant: 'props/plant.png',
+      coffeeStation: 'props/coffee-station.png',
+    },
+  },
+  decorPlacements: [
+    { prop: 'plant', edge: 'top-left', offsetX: 0, offsetY: 0 },
+    { prop: 'coffeeStation', edge: 'back-left', offsetX: 0, offsetY: 2 },
+    { prop: 'plant', edge: 'back-left', offsetX: 0, offsetY: 6 },
+    { prop: 'serverRack', edge: 'back-right', offsetX: 5, offsetY: 0 },
+    { prop: 'serverRack', edge: 'back-right', offsetX: 6, offsetY: 0 },
+    { prop: 'serverRack', edge: 'back-right', offsetX: 7, offsetY: 0 },
+    { prop: 'plant', edge: 'top-right', offsetX: 8, offsetY: 0 },
+  ],
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readString(obj: Record<string, unknown>, key: string, fallback: string): string {
+  const val = obj[key];
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : fallback;
+}
+
+function readNumber(obj: Record<string, unknown>, key: string, fallback: number): number {
+  const val = obj[key];
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function readAnchor(raw: unknown, fallback: OfficeAnchor): OfficeAnchor {
+  if (!isRecord(raw)) {
+    return fallback;
+  }
+  return {
+    x: readNumber(raw, 'x', fallback.x),
+    y: readNumber(raw, 'y', fallback.y),
+  };
+}
+
+function parseDecorPlacements(
+  raw: unknown,
+  fallback: readonly OfficeDecorPlacement[],
+): readonly OfficeDecorPlacement[] {
+  if (!Array.isArray(raw)) {
+    return fallback;
+  }
+  const validProps: ReadonlySet<string> = new Set(['serverRack', 'plant', 'coffeeStation']);
+  const validEdges: ReadonlySet<string> = new Set([
+    'top-left',
+    'top-right',
+    'back-left',
+    'back-right',
+  ]);
+  const parsed: OfficeDecorPlacement[] = [];
+
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const prop = item.prop;
+    const edge = item.edge;
+    if (
+      typeof prop === 'string' &&
+      validProps.has(prop) &&
+      typeof edge === 'string' &&
+      validEdges.has(edge)
+    ) {
+      parsed.push({
+        prop: prop as OfficePropKey,
+        edge: edge as OfficeDecorEdge,
+        offsetX: readNumber(item, 'offsetX', 0),
+        offsetY: readNumber(item, 'offsetY', 0),
+      });
+    }
+  }
+
+  return parsed.length > 0 ? parsed : fallback;
+}
+
+export function resolveCompanyThemeId(company?: CompanyThemeHint | null): OfficeThemeId {
+  if (company === undefined || company === null) {
+    return DEFAULT_OFFICE_THEME_ID;
+  }
+
+  const candidates = [company.theme_id, company.domain_type, company.slug];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized.length === 0) continue;
+
+    const aliased = REGISTERED_THEME_ALIASES[normalized];
+    if (aliased !== undefined) {
+      return aliased;
+    }
+    if (REGISTERED_THEME_IDS.has(normalized)) {
+      return normalized;
+    }
+  }
+
+  return DEFAULT_OFFICE_THEME_ID;
+}
+
+export function parseThemeManifest(
+  raw: unknown,
+  fallbackThemeId: OfficeThemeId = DEFAULT_OFFICE_THEME_ID,
+): OfficeThemeManifest {
+  const base = DEFAULT_SOFTWARE_HOUSE_MANIFEST;
+  if (!isRecord(raw)) {
+    return { ...base, id: fallbackThemeId };
+  }
+
+  const rawAnchors = isRecord(raw.anchors) ? raw.anchors : {};
+  const rawPalette = isRecord(raw.palette) ? raw.palette : {};
+  const rawAssets = isRecord(raw.assets) ? raw.assets : {};
+  const rawBaseAssets = isRecord(rawAssets.base) ? rawAssets.base : {};
+  const rawFurnitureAssets = isRecord(rawAssets.furniture) ? rawAssets.furniture : {};
+  const rawPropAssets = isRecord(rawAssets.props) ? rawAssets.props : {};
+
+  return {
+    id: readString(raw, 'id', fallbackThemeId),
+    name: readString(raw, 'name', base.name),
+    version: readString(raw, 'version', base.version),
+    tileWidth: readNumber(raw, 'tileWidth', base.tileWidth),
+    tileHeight: readNumber(raw, 'tileHeight', base.tileHeight),
+    anchors: {
+      floor: readAnchor(rawAnchors.floor, base.anchors.floor),
+      wallLeft: readAnchor(rawAnchors.wallLeft, base.anchors.wallLeft),
+      wallRight: readAnchor(rawAnchors.wallRight, base.anchors.wallRight),
+      desk: readAnchor(rawAnchors.desk, base.anchors.desk),
+      prop: readAnchor(rawAnchors.prop, base.anchors.prop),
+      character: readAnchor(rawAnchors.character, base.anchors.character),
+    },
+    palette: {
+      background: readString(rawPalette, 'background', base.palette.background),
+      slabLeft: readString(rawPalette, 'slabLeft', base.palette.slabLeft),
+      slabRight: readString(rawPalette, 'slabRight', base.palette.slabRight),
+      rimBorder: readString(rawPalette, 'rimBorder', base.palette.rimBorder),
+      screenWorkingGlow: readString(rawPalette, 'screenWorkingGlow', base.palette.screenWorkingGlow),
+      screenAlertGlow: readString(rawPalette, 'screenAlertGlow', base.palette.screenAlertGlow),
+      handoffLine: readString(rawPalette, 'handoffLine', base.palette.handoffLine),
+    },
+    assets: {
+      base: {
+        floorTile: readString(rawBaseAssets, 'floorTile', base.assets.base.floorTile),
+        floorTileAlt: readString(rawBaseAssets, 'floorTileAlt', base.assets.base.floorTileAlt),
+        wallLeft: readString(rawBaseAssets, 'wallLeft', base.assets.base.wallLeft),
+        wallRight: readString(rawBaseAssets, 'wallRight', base.assets.base.wallRight),
+      },
+      furniture: {
+        deskIdle: readString(rawFurnitureAssets, 'deskIdle', base.assets.furniture.deskIdle),
+        deskWorking: readString(
+          rawFurnitureAssets,
+          'deskWorking',
+          base.assets.furniture.deskWorking,
+        ),
+        deskAlert: readString(rawFurnitureAssets, 'deskAlert', base.assets.furniture.deskAlert),
+      },
+      props: {
+        serverRack: readString(rawPropAssets, 'serverRack', base.assets.props.serverRack),
+        plant: readString(rawPropAssets, 'plant', base.assets.props.plant),
+        coffeeStation: readString(rawPropAssets, 'coffeeStation', base.assets.props.coffeeStation),
+      },
+    },
+    decorPlacements: parseDecorPlacements(raw.decorPlacements, base.decorPlacements),
+  };
+}
+
+export function getThemeManifestUrl(themeId: OfficeThemeId): string {
+  return `${OFFICE_ASSETS_BASE_URL}/themes/${encodeURIComponent(themeId)}/theme.manifest.json`;
+}
+
+export function getThemeAssetUrl(themeId: OfficeThemeId, relativeAssetPath: string): string {
+  const clean = relativeAssetPath.replace(/^\/+/, '');
+  return `${OFFICE_ASSETS_BASE_URL}/themes/${encodeURIComponent(themeId)}/${clean}`;
+}
+
+export function getFxAssetPaths(): FxAssetPaths {
+  return {
+    shadow: `${OFFICE_ASSETS_BASE_URL}/fx/shadow.png`,
+    handoffPackage: `${OFFICE_ASSETS_BASE_URL}/fx/handoff-package.png`,
+    bubbleWorking: `${OFFICE_ASSETS_BASE_URL}/fx/bubble-working.png`,
+    bubbleAlert: `${OFFICE_ASSETS_BASE_URL}/fx/bubble-alert.png`,
+    bubbleDone: `${OFFICE_ASSETS_BASE_URL}/fx/bubble-done.png`,
+  };
+}
+
+function sanitizeCharacterFolder(raw: string): string | null {
+  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Resolves candidate character folder names in priority order:
+ * 1. sprite_config.spriteSheetKey (normalized without leading `agent_` prefix used in seed.sql)
+ * 2. sprite_config.spriteSheetKey (raw sanitized, if different)
+ * 3. agent.role_key
+ * 4. 'default' (guaranteed fallback for Custom Agents from Agent Pool)
+ */
+export function resolveCharacterCandidateKeys(
+  agent: Pick<Agent, 'role_key' | 'sprite_config'>,
+): readonly string[] {
+  const ordered: string[] = [];
+  const pushUnique = (value: string | null): void => {
+    if (value !== null && !ordered.includes(value)) {
+      ordered.push(value);
+    }
+  };
+
+  const sheetKey = agent.sprite_config.spriteSheetKey;
+  if (typeof sheetKey === 'string' && sheetKey.trim().length > 0) {
+    const sanitized = sanitizeCharacterFolder(sheetKey);
+    if (sanitized !== null) {
+      if (sanitized.startsWith('agent_') && sanitized.length > 6) {
+        pushUnique(sanitized.slice(6));
+      }
+      pushUnique(sanitized);
+    }
+  }
+
+  pushUnique(sanitizeCharacterFolder(agent.role_key));
+  pushUnique('default');
+  return ordered;
+}
+
+export function getCharacterAssetPaths(
+  characterKey: string,
+): Readonly<Record<CharacterPoseKey, string>> {
+  const safeKey = encodeURIComponent(characterKey);
+  return {
+    idle: `${OFFICE_ASSETS_BASE_URL}/characters/${safeKey}/idle.png`,
+    working: `${OFFICE_ASSETS_BASE_URL}/characters/${safeKey}/working.png`,
+    alert: `${OFFICE_ASSETS_BASE_URL}/characters/${safeKey}/alert.png`,
+    walk: `${OFFICE_ASSETS_BASE_URL}/characters/${safeKey}/walk.png`,
+  };
+}
+
+export function parseCssHexToNumber(hex: string, fallback: number): number {
+  const cleaned = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return Number.parseInt(cleaned, 16);
+  }
+  return fallback;
+}

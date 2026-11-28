@@ -6,11 +6,14 @@ import { Button } from '@/components/ui/button';
 import type { RealtimeBridgeStatus } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
+import { resolveCompanyThemeId } from '@/features/office-canvas/office-theme-registry';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
 import { cn } from '@/lib/utils';
 
 export interface OfficeCanvasProps {
   readonly companyId: string | undefined;
+  readonly companyDomainType?: string | null;
+  readonly companySlug?: string | null;
   readonly realtimeStatus: RealtimeBridgeStatus;
   readonly lastEvent: AgentRealtimeBroadcastPayload | null;
 }
@@ -27,10 +30,20 @@ function getVisualStateBadgeVariant(
   return 'outline';
 }
 
-export function OfficeCanvas({ companyId, realtimeStatus, lastEvent }: OfficeCanvasProps) {
+export function OfficeCanvas({
+  companyId,
+  companyDomainType,
+  companySlug,
+  realtimeStatus,
+  lastEvent,
+}: OfficeCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<OfficeScene | null>(null);
 
+  const resolvedThemeId = resolveCompanyThemeId({
+    domain_type: companyDomainType,
+    slug: companySlug,
+  });
   const { entities, loading, error } = useCompanyAgents(companyId);
   const [selectedAgent, setSelectedAgent] = useState<SelectedAgentInfo | null>(null);
 
@@ -44,6 +57,7 @@ export function OfficeCanvas({ companyId, realtimeStatus, lastEvent }: OfficeCan
     const scene = new OfficeScene({
       hostElement,
       eventBus: clientEventBus,
+      themeId: resolvedThemeId,
       onAgentSelect: (info) => {
         setSelectedAgent(info);
       },
@@ -58,6 +72,11 @@ export function OfficeCanvas({ companyId, realtimeStatus, lastEvent }: OfficeCan
       }
     };
   }, []);
+
+  // Sync company theme id when switching companies (future Multi-Theme support)
+  useEffect(() => {
+    sceneRef.current?.setTheme(resolvedThemeId);
+  }, [resolvedThemeId]);
 
   // Push latest company agents + desk positions into PixiJS scene
   useEffect(() => {

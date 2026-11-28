@@ -278,6 +278,8 @@ export function CompanyRoom() {
     <OfficeCanvas
       key={officeSyncVersion}
       companyId={company?.id}
+      companyDomainType={company?.domain_type}
+      companySlug={company?.slug ?? slug}
       realtimeStatus={realtimeStatus}
       lastEvent={lastEvent}
     />

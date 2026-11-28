@@ -12,7 +12,7 @@
 | **M2** | **Headless Loop & Guardrails Verified** — Sandboxed Tools, LLM Free-Tier Resilience (Rate Limiter + Ollama Fallback), Crash Recovery, Pause/Resume Control & Core Orchestrator | 🟢 Code & Tests Complete (รอยืนยันทดสอบจริงหน้าเว็บ + จำลอง Crash Recovery) |
 | **M3** | **First Automated PR Shipped** — พนักงานครบ 9 ตำแหน่งจริง, 7 Tools, Local Auto-Commit รายสเต็ป, Playwright Visual QA (1440/390 WebP) และ GitHub PR Automation | 🟢 Code & Benchmark Tests Complete (รอยืนยันทดสอบรันโจทย์จริงกับ GitHub Repo ของผู้ใช้) |
 | **M4** | **Interactive Office & Node Editor Live** — Split-Screen Dark Mode, Event Bus, PixiJS Office (Placeholder Sprites), `@xyflow/react` + Dagre Workflow Editor, Live Chat, Preview Panel, Agent Pool & Offline Queue Execution | 🟢 Code & Tests Complete (รอยืนยันทดสอบจริงแบบปิด/เปิด Worker — Full Offline Edit + FIFO Queue) |
-| **M5** | **Pixel Art Polish & Production Hardening** — Pixel Art Sprites จริง, Sound FX, Quota/Security Audit & VPS Readiness | ⬜ Pending |
+| **M5** | **Pixel Art Polish & Production Hardening** — Pixel Art Sprites จริง, Sound FX, Quota/Security Audit & VPS Readiness | 🟡 In Progress (Step 5.1 Complete — รอ Step 5.2) |
 
 ---
 
@@ -53,5 +53,5 @@
 - [x] **Step 4.10 (Safe Permanent Project Deletion & Fail-Safe Storage GC):** พัฒนาระบบลบโปรเจกต์ถาวรอย่างปลอดภัยใน `apps/web/src/features/chat-feed/` (`delete-project.service.ts` ตรวจ Active Run Guard ป้องกันการลบขณะ `running`, ดึงสรุปผลกระทบจริงจาก `project_messages`/`project_screenshots`/Storage, และบังคับลบ WebP ใน Bucket `project-screenshots` แบบ Fail-Safe เป็นชุดละ 100 ไฟล์ก่อนลบแถวใน `public.projects` เพื่อ Cascade ข้อมูลทั้งหมดไม่ทิ้งไฟล์กำพร้า; `delete-project-dialog.tsx` Modal ยืนยันแบบ Dark Mode มินิมอลพร้อมกล่องชื่อโปรเจกต์ + ปุ่มคัดลอกและช่องพิมพ์ชื่อโปรเจกต์ให้ตรงทุกตัวอักษร) พร้อมเชื่อมปุ่ม `Trash2` ใน `chat-feed-panel.tsx`, `use-company-projects.ts` และ `CompanyRoom.tsx` ผ่าน Build Gate 0 errors + Worker 50/50 tests
 
 ### Phase 5: Pixel Art Polish, Sound FX & Production Hardening (M5)
-- [ ] **Step 5.1:** อัปเกรด Pixel Art Sprites จริง + Sound FX (`sound-fx`)
+- [x] **Step 5.1 (Visual Polish — 16-bit/32-bit Isometric Pixel Art Assets & Layered PixiJS Scene):** สร้างสคริปต์เรนเดอร์ Pixel Art แบบ Zero-Native-Dependency ([`generate-pixel-assets.mjs`](../apps/web/scripts/generate-pixel-assets.mjs) + script `assets:pixel`) สร้างไฟล์ภาพ `.png` พื้นหลังโปร่งใสครบ **55 ไฟล์** ใน `apps/web/public/assets/office/` (ธีมฐาน `themes/software-house/` ครบ `base`/`furniture`/`props` + `theme.manifest.json`, ตัวละคร `characters/` ครบ 9 ตำแหน่ง + `default` 4 สถานะ, `fx/` 5 ไฟล์ และ `README.md`), สร้าง `office-theme-registry.ts` (รองรับ Multi-Theme ในอนาคต) + `pixel-asset-loader.ts` (บังคับ `scaleMode = 'nearest'` + Safe Fallback), อัปเกรด `agent-sprite.ts` + `office-scene.ts` แยกเลเยอร์ครบ 6 ชั้น (`floor` → `wall` → `props` → `entity` → `fx` → `overlayLabelLayer` บนสุดกันขอบโต๊ะบังป้ายชื่อ 100%) ผ่าน Build Gate 0 errors (`dist/assets/office/` ครบ 55 PNG) + Worker 50/50 tests
 - [ ] **Step 5.2:** ตรวจสอบ Free-Tier Quota, Security Audit, Performance และ VPS 24/7 Hardening
