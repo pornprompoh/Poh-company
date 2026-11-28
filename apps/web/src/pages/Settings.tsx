@@ -7,7 +7,11 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { supabaseEnvStatus } from '@/core/supabase-client';
 import { AgentPoolPanel } from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
-import { getSoundFxEnabled, setSoundFxEnabled } from '@/features/sound-fx';
+import {
+  defaultSoundFxEngine,
+  getSoundFxEnabled,
+  setSoundFxEnabled,
+} from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 
 function extractSupabaseHost(url: string): string {
@@ -102,12 +106,29 @@ export function Settings() {
                 )}
                 <CardTitle>Sound FX</CardTitle>
               </div>
-              <Button variant="outline" size="sm" className="h-7 px-3 text-xs" onClick={handleToggleSound}>
-                {soundEnabled ? 'Enabled' : 'Muted'}
-              </Button>
+              <div className="flex items-center gap-1.5">
+                {soundEnabled && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs text-zinc-300 hover:text-zinc-50"
+                    onClick={() => defaultSoundFxEngine.playTestTone()}
+                  >
+                    Test Sound
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-3 text-xs"
+                  onClick={handleToggleSound}
+                >
+                  {soundEnabled ? 'Enabled' : 'Muted'}
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="font-mono text-[11px] text-zinc-500">
-              Event Bus listener attached
+              {soundEnabled ? 'Retro Web Audio Synth active' : 'Muted by default · Event Bus ready'}
             </CardContent>
           </Card>
         </div>

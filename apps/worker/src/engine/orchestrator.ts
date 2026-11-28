@@ -13,6 +13,15 @@ import {
   DEFAULT_WORKSPACE_LAYOUT,
   type WorkspaceLayout,
 } from '../config/workspace-path.js';
+import {
+  NoopNotificationProvider,
+  type NotificationProvider,
+  type WorkerNotificationEvent,
+} from '../extensions/notifier.interface.js';
+import {
+  NoopPreviewTunnelProvider,
+  type PreviewTunnelProvider,
+} from '../extensions/preview-tunnel.interface.js';
 import type { ModelRouter } from '../llm/model-router.js';
 import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import type { GitManagerTool } from '../tools/git-manager.tool.js';
@@ -67,6 +76,7 @@ export interface AgentStepContext {
   readonly storageCleanerTool?: StorageCleanerTool;
   readonly gitManagerTool?: GitManagerTool;
   readonly githubPrTool?: GithubPrTool;
+  readonly previewTunnel?: PreviewTunnelProvider;
   readonly updateProjectPort: (port: number | null) => Promise<void>;
   readonly updateProjectRelease?: (patch: {
     readonly branchName?: string;
@@ -120,11 +130,26 @@ export interface OrchestratorOptions {
   readonly storageCleanerTool?: StorageCleanerTool;
   readonly gitManagerTool?: GitManagerTool;
   readonly githubPrTool?: GithubPrTool;
+  readonly notifier?: NotificationProvider;
+  readonly previewTunnel?: PreviewTunnelProvider;
+  readonly maxConcurrency?: number;
   readonly supabase?: SupabaseAdminClient;
   readonly store?: OrchestratorStore;
   readonly pollIntervalMs?: number;
   readonly maxRetries?: number;
   readonly defaultStepHandler?: AgentStepHandler;
+}
+
+const DEFAULT_MAX_CONCURRENCY = 1;
+const MIN_MAX_CONCURRENCY = 1;
+const MAX_MAX_CONCURRENCY = 3;
+
+function clampMaxConcurrency(requested?: number): number {
+  if (requested === undefined || !Number.isFinite(requested)) {
+    return DEFAULT_MAX_CONCURRENCY;
+  }
+  const rounded = Math.floor(requested);
+  return Math.max(MIN_MAX_CONCURRENCY, Math.min(MAX_MAX_CONCURRENCY, rounded));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -638,6 +663,9 @@ export class Orchestrator {
   private readonly storageCleanerTool?: StorageCleanerTool;
   private readonly gitManagerTool?: GitManagerTool;
   private readonly githubPrTool?: GithubPrTool;
+  private readonly notifier: NotificationProvider;
+  private readonly previewTunnel: PreviewTunnelProvider;
+  private readonly maxConcurrency: number;
   private readonly store: OrchestratorStore;
   private readonly pollIntervalMs: number;
   private readonly maxRetries: number;
@@ -646,11 +674,11 @@ export class Orchestrator {
 
   private isStarted = false;
   private isStopping = false;
-  private isProcessing = false;
+  private isClaiming = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeFn: (() => Promise<void>) | null = null;
-  private activeRunPromise: Promise<void> | null = null;
-  private activeProjectId: string | null = null;
+  private readonly activeProjectIds = new Set<string>();
+  private readonly activeRunPromises = new Set<Promise<void>>();
 
   public constructor(options: OrchestratorOptions) {
     this.workerId = options.workerId;
@@ -664,6 +692,9 @@ export class Orchestrator {
     this.storageCleanerTool = options.storageCleanerTool;
     this.gitManagerTool = options.gitManagerTool;
     this.githubPrTool = options.githubPrTool;
+    this.notifier = options.notifier ?? new NoopNotificationProvider();
+    this.previewTunnel = options.previewTunnel ?? new NoopPreviewTunnelProvider();
+    this.maxConcurrency = clampMaxConcurrency(options.maxConcurrency);
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.maxRetries = clampLoopRetries(options.maxRetries);
     this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
@@ -717,6 +748,14 @@ export class Orchestrator {
     this.triggerPoll();
   }
 
+  public getMaxConcurrency(): number {
+    return this.maxConcurrency;
+  }
+
+  public getActiveProjectCount(): number {
+    return this.activeProjectIds.size;
+  }
+
   public async stop(): Promise<void> {
     if (!this.isStarted) {
       return;
@@ -736,22 +775,32 @@ export class Orchestrator {
       await unsub();
     }
 
-    if (this.activeProjectId !== null) {
-      await this.pauseController.requestPause(this.activeProjectId, 'WORKER_SHUTTING_DOWN');
+    const activeIds = Array.from(this.activeProjectIds);
+    await Promise.allSettled(
+      activeIds.map((projectId) =>
+        this.pauseController.requestPause(projectId, 'WORKER_SHUTTING_DOWN'),
+      ),
+    );
+
+    if (this.activeRunPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.activeRunPromises));
     }
 
-    if (this.activeRunPromise !== null) {
-      await this.activeRunPromise;
-    }
+    await this.previewTunnel.closeAll();
   }
 
   public triggerPoll(): void {
-    if (this.isStopping || this.isProcessing || this.activeRunPromise !== null) {
+    if (
+      this.isStopping ||
+      this.isClaiming ||
+      this.activeProjectIds.size >= this.maxConcurrency ||
+      this.activeRunPromises.size >= this.maxConcurrency
+    ) {
       return;
     }
 
     let processedAny = false;
-    this.activeRunPromise = this.processNextQueuedProject()
+    const runPromise = this.processNextQueuedProject()
       .then((processed) => {
         processedAny = processed;
       })
@@ -760,56 +809,87 @@ export class Orchestrator {
         console.error(`[orchestrator] Queue cycle error: ${reason}`);
       })
       .finally(() => {
-        this.activeRunPromise = null;
-        this.activeProjectId = null;
+        this.activeRunPromises.delete(runPromise);
         if (processedAny && this.isStarted && !this.isStopping) {
           this.triggerPoll();
         }
       });
+
+    this.activeRunPromises.add(runPromise);
   }
 
   public async processNextQueuedProject(): Promise<boolean> {
-    if (this.isStopping || this.isProcessing) {
+    if (this.isStopping || this.isClaiming || this.activeProjectIds.size >= this.maxConcurrency) {
       return false;
     }
 
-    this.isProcessing = true;
+    this.isClaiming = true;
+    let project: Project | null = null;
     try {
-      const project = await this.store.claimNextQueuedProject(this.workerId);
+      project = await this.store.claimNextQueuedProject(this.workerId);
       if (project === null) {
         return false;
       }
-
-      this.activeProjectId = project.id;
-      const abortSignal = this.pauseController.registerActiveProject(project.id);
-
-      try {
-        await this.executeProjectWorkflow(project, abortSignal);
-        return true;
-      } catch (error: unknown) {
-        const reason = error instanceof Error ? error.message : String(error);
-        console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
-
-        await this.processManager.stop(project.id);
-        await this.updateProjectStatus(project.id, {
-          status: 'failed',
-          local_port: null,
-        });
-        await this.hybridContext.postSummaryMessage({
-          projectId: project.id,
-          senderAgentId: null,
-          receiverAgentId: null,
-          summaryText: `Project failed: ${reason}`,
-          stepStatus: 'failed',
-        });
-        return true;
-      } finally {
-        this.pauseController.unregisterActiveProject(project.id);
-        this.activeProjectId = null;
-      }
+      this.activeProjectIds.add(project.id);
     } finally {
-      this.isProcessing = false;
+      this.isClaiming = false;
     }
+
+    // If multi-project concurrency (> 1) is enabled, opportunistically fill remaining slots.
+    if (
+      this.isStarted &&
+      !this.isStopping &&
+      this.activeProjectIds.size < this.maxConcurrency
+    ) {
+      this.triggerPoll();
+    }
+
+    const abortSignal = this.pauseController.registerActiveProject(project.id);
+
+    try {
+      await this.executeProjectWorkflow(project, abortSignal);
+      return true;
+    } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
+
+      await this.processManager.stop(project.id);
+      await this.updateProjectStatus(project.id, {
+        status: 'failed',
+        local_port: null,
+      });
+      await this.hybridContext.postSummaryMessage({
+        projectId: project.id,
+        senderAgentId: null,
+        receiverAgentId: null,
+        summaryText: `Project failed: ${reason}`,
+        stepStatus: 'failed',
+      });
+      this.emitNotificationNonBlocking({
+        type: 'project:failed',
+        companyName: project.company_id,
+        companySlug: project.company_id,
+        projectId: project.id,
+        projectTitle: project.title,
+        projectSlug: project.slug,
+        status: 'failed',
+        summary: `Project failed: ${reason}`,
+        branchName: project.branch_name,
+        prUrl: project.pr_url,
+        timestamp: new Date().toISOString(),
+      });
+      return true;
+    } finally {
+      this.pauseController.unregisterActiveProject(project.id);
+      this.activeProjectIds.delete(project.id);
+    }
+  }
+
+  private emitNotificationNonBlocking(event: WorkerNotificationEvent): void {
+    void this.notifier.notify(event).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(`[orchestrator] Non-fatal notifier warning (${this.notifier.name}): ${reason}`);
+    });
   }
 
   private async executeProjectWorkflow(
@@ -919,6 +999,7 @@ export class Orchestrator {
           : {}),
         ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
         ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
+        previewTunnel: this.previewTunnel,
         updateProjectPort: async (port: number | null) => {
           project = { ...project, local_port: port };
           await this.updateProjectStatus(project.id, { local_port: port });
@@ -992,6 +1073,19 @@ export class Orchestrator {
           message: outcome.summary,
           timestamp: new Date().toISOString(),
         });
+        this.emitNotificationNonBlocking({
+          type: 'agent:alert',
+          companyName: company.name,
+          companySlug: company.slug,
+          projectId: project.id,
+          projectTitle: project.title,
+          projectSlug: project.slug,
+          status: 'paused',
+          summary: outcome.summary,
+          branchName: project.branch_name,
+          prUrl: project.pr_url,
+          timestamp: new Date().toISOString(),
+        });
         return;
       }
 
@@ -1045,6 +1139,19 @@ export class Orchestrator {
             agent_id: agentIdForBroadcast,
             event: 'agent:alert',
             message: alertMessage,
+            timestamp: new Date().toISOString(),
+          });
+          this.emitNotificationNonBlocking({
+            type: 'agent:alert',
+            companyName: company.name,
+            companySlug: company.slug,
+            projectId: project.id,
+            projectTitle: project.title,
+            projectSlug: project.slug,
+            status: 'paused',
+            summary: alertMessage,
+            branchName: project.branch_name,
+            prUrl: project.pr_url,
             timestamp: new Date().toISOString(),
           });
           return;
@@ -1115,6 +1222,19 @@ export class Orchestrator {
       agent_id: this.workerId,
       event: 'task:done',
       message: `Project "${project.title}" completed.`,
+      timestamp: new Date().toISOString(),
+    });
+    this.emitNotificationNonBlocking({
+      type: 'task:done',
+      companyName: company.name,
+      companySlug: company.slug,
+      projectId: project.id,
+      projectTitle: project.title,
+      projectSlug: project.slug,
+      status: 'done',
+      summary: `Project "${project.title}" completed.`,
+      branchName: project.branch_name,
+      prUrl: project.pr_url,
       timestamp: new Date().toISOString(),
     });
   }

@@ -1,4 +1,9 @@
 export {
+  WebAudioRetroSoundEngine,
+  defaultSoundFxEngine,
+  type SoundFxEngine,
+} from '@/features/sound-fx/sound-fx-engine';
+export {
   SOUND_FX_STORAGE_KEY,
   attachSoundFxListener,
   getSoundFxEnabled,

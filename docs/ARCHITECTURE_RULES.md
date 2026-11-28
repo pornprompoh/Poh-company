@@ -39,6 +39,7 @@ poh-company/
 │   └── worker/                       # Node.js Worker Daemon (Multi-Worker / VPS Ready)
 │       └── src/
 │           ├── engine/               # orchestrator.ts, crash-recovery.ts, realtime-bridge.ts
+│           ├── extensions/           # notifier.interface.ts, discord-webhook.notifier.ts, preview-tunnel.interface.ts
 │           ├── llm/                  # llm-router.ts, rate-limiter.ts, ollama-client.ts
 │           ├── agents/               # *.agent.ts (9 ตำแหน่งตั้งต้น)
 │           └── tools/                # *.tool.ts (Sandboxed tools)

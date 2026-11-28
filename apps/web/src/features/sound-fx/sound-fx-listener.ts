@@ -1,5 +1,9 @@
 import type { AgentRealtimeBroadcastPayload, ClientEventType } from '@poh-company/shared';
 import type { ClientEventBus } from '@/core/event-bus';
+import {
+  defaultSoundFxEngine,
+  type SoundFxEngine,
+} from '@/features/sound-fx/sound-fx-engine';
 
 export const SOUND_FX_STORAGE_KEY = 'poh-company:sound-fx-enabled';
 
@@ -8,14 +12,9 @@ export interface SoundFxAudioHook {
 }
 
 export interface SoundFxListenerOptions {
+  readonly engine?: SoundFxEngine;
   readonly audioHook?: SoundFxAudioHook;
 }
-
-const NOOP_AUDIO_HOOK: SoundFxAudioHook = {
-  play(): void {
-    // Future audio sprite / Web Audio API engine plugs in here without touching callers.
-  },
-};
 
 export function getSoundFxEnabled(): boolean {
   try {
@@ -37,7 +36,8 @@ export function attachSoundFxListener(
   bus: ClientEventBus,
   options: SoundFxListenerOptions = {},
 ): () => void {
-  const hook = options.audioHook ?? NOOP_AUDIO_HOOK;
+  const engine = options.engine ?? defaultSoundFxEngine;
+  const customHook = options.audioHook;
 
   return bus.onAny((event, payload) => {
     if (!getSoundFxEnabled()) {
@@ -45,7 +45,11 @@ export function attachSoundFxListener(
     }
 
     try {
-      hook.play(event, payload);
+      if (customHook !== undefined) {
+        customHook.play(event, payload);
+      } else {
+        engine.playEvent(event, payload);
+      }
     } catch {
       // Audio playback errors must never interrupt UI or Realtime flows.
     }
