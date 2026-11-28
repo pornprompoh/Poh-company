@@ -359,12 +359,16 @@ export class DefaultSkeletonStepHandler implements AgentStepHandler {
       summary = `${roleName} completed skeleton step (offline placeholder; details logged in worker-run.log).`;
     }
 
-    const stepFile = `steps/${String(context.stepIndex).padStart(2, '0')}-${context.roleKey}.md`;
+    const safeRoleKey =
+      context.roleKey.replace(/[^a-z0-9_-]/gi, '_').toLowerCase() || 'custom_agent';
+    const stepFile = `steps/${String(context.stepIndex).padStart(2, '0')}-${safeRoleKey}.md`;
+    const roleHandoffFile = `${safeRoleKey}-handoff.md`;
     await context.hybridContext.writeContextMarkdown(context.sandbox, stepFile, markdownBody);
+    await context.hybridContext.writeContextMarkdown(context.sandbox, roleHandoffFile, markdownBody);
     await context.hybridContext.writeContextMarkdown(
       context.sandbox,
       'HANDOFF.md',
-      `# Latest Handoff\n\n- From: ${roleName} (\`${context.roleKey}\`)\n- Output: \`${stepFile}\`\n- Summary: ${summary}\n`,
+      `# Latest Handoff\n\n- From: ${roleName} (\`${context.roleKey}\`)\n- Output: \`${roleHandoffFile}\`\n- Summary: ${summary}\n`,
     );
 
     return {
@@ -624,6 +628,7 @@ export class Orchestrator {
 
   private isStarted = false;
   private isStopping = false;
+  private isProcessing = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeFn: (() => Promise<void>) | null = null;
   private activeRunPromise: Promise<void> | null = null;
@@ -722,12 +727,15 @@ export class Orchestrator {
   }
 
   public triggerPoll(): void {
-    if (this.isStopping || this.activeRunPromise !== null) {
+    if (this.isStopping || this.isProcessing || this.activeRunPromise !== null) {
       return;
     }
 
+    let processedAny = false;
     this.activeRunPromise = this.processNextQueuedProject()
-      .then(() => undefined)
+      .then((processed) => {
+        processedAny = processed;
+      })
       .catch((error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`[orchestrator] Queue cycle error: ${reason}`);
@@ -735,45 +743,53 @@ export class Orchestrator {
       .finally(() => {
         this.activeRunPromise = null;
         this.activeProjectId = null;
+        if (processedAny && this.isStarted && !this.isStopping) {
+          this.triggerPoll();
+        }
       });
   }
 
   public async processNextQueuedProject(): Promise<boolean> {
-    if (this.isStopping) {
+    if (this.isStopping || this.isProcessing) {
       return false;
     }
 
-    const project = await this.store.claimNextQueuedProject(this.workerId);
-    if (project === null) {
-      return false;
-    }
-
-    this.activeProjectId = project.id;
-    const abortSignal = this.pauseController.registerActiveProject(project.id);
-
+    this.isProcessing = true;
     try {
-      await this.executeProjectWorkflow(project, abortSignal);
-      return true;
-    } catch (error: unknown) {
-      const reason = error instanceof Error ? error.message : String(error);
-      console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
+      const project = await this.store.claimNextQueuedProject(this.workerId);
+      if (project === null) {
+        return false;
+      }
 
-      await this.processManager.stop(project.id);
-      await this.updateProjectStatus(project.id, {
-        status: 'failed',
-        local_port: null,
-      });
-      await this.hybridContext.postSummaryMessage({
-        projectId: project.id,
-        senderAgentId: null,
-        receiverAgentId: null,
-        summaryText: `Project failed: ${reason}`,
-        stepStatus: 'failed',
-      });
-      return true;
+      this.activeProjectId = project.id;
+      const abortSignal = this.pauseController.registerActiveProject(project.id);
+
+      try {
+        await this.executeProjectWorkflow(project, abortSignal);
+        return true;
+      } catch (error: unknown) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
+
+        await this.processManager.stop(project.id);
+        await this.updateProjectStatus(project.id, {
+          status: 'failed',
+          local_port: null,
+        });
+        await this.hybridContext.postSummaryMessage({
+          projectId: project.id,
+          senderAgentId: null,
+          receiverAgentId: null,
+          summaryText: `Project failed: ${reason}`,
+          stepStatus: 'failed',
+        });
+        return true;
+      } finally {
+        this.pauseController.unregisterActiveProject(project.id);
+        this.activeProjectId = null;
+      }
     } finally {
-      this.pauseController.unregisterActiveProject(project.id);
-      this.activeProjectId = null;
+      this.isProcessing = false;
     }
   }
 
@@ -1026,7 +1042,12 @@ export class Orchestrator {
           ? nextNode.data.role_key
           : nextNode?.id;
       const nextAgent =
-        nextRoleKey !== undefined ? agentByRole.get(nextRoleKey) ?? null : null;
+        nextNode !== null && typeof nextNode.data.agent_id === 'string'
+          ? (agentById.get(nextNode.data.agent_id) ??
+            (nextRoleKey !== undefined ? (agentByRole.get(nextRoleKey) ?? null) : null))
+          : nextRoleKey !== undefined
+            ? (agentByRole.get(nextRoleKey) ?? null)
+            : null;
 
       await this.hybridContext.postSummaryMessage({
         projectId: project.id,

@@ -14,10 +14,10 @@ export interface AppTopbarProps {
 
 export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps) {
   const { user, signOut } = useAuth();
-  const { workers } = useWorkersRealtime();
+  const { availability } = useWorkersRealtime();
 
-  const onlineWorkers = workers.filter((worker) => worker.effectiveStatus === 'online').length;
-  const hasOnlineWorker = onlineWorkers > 0;
+  const onlineWorkers = availability.onlineCount;
+  const hasOnlineWorker = availability.hasOnlineWorker;
 
   return (
     <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">

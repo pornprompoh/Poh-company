@@ -1,8 +1,14 @@
-import { Database, ShieldCheck, User } from 'lucide-react';
+import { Database, ShieldCheck, User, Volume2, VolumeX } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AppTopbar } from '@/components/layout/app-topbar';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { supabaseEnvStatus } from '@/core/supabase-client';
+import { AgentPoolPanel } from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
+import { getSoundFxEnabled, setSoundFxEnabled } from '@/features/sound-fx';
+import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 
 function extractSupabaseHost(url: string): string {
   try {
@@ -14,57 +20,100 @@ function extractSupabaseHost(url: string): string {
 
 export function Settings() {
   const { user } = useAuth();
+  const { workers } = useWorkersRealtime();
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getSoundFxEnabled());
+
+  const localOllamaModels = useMemo<string[]>(() => {
+    const models = new Set<string>();
+    for (const worker of workers) {
+      for (const model of worker.available_local_models) {
+        if (model.trim().length > 0) {
+          models.add(model.trim());
+        }
+      }
+    }
+    return Array.from(models);
+  }, [workers]);
+
+  const handleToggleSound = (): void => {
+    const next = !soundEnabled;
+    setSoundFxEnabled(next);
+    setSoundEnabled(next);
+  };
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-6 py-8">
-      <h2 className="text-sm font-medium text-foreground">Settings</h2>
+    <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-50">
+      <AppTopbar />
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
-            <div className="flex items-center gap-2">
-              <User className="h-4 w-4 text-muted-foreground" />
-              <CardTitle>Owner Account</CardTitle>
-            </div>
-            <Badge variant="online">
-              <ShieldCheck className="h-3 w-3" />
-              <span>Owner Verified</span>
-            </Badge>
-          </CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">Email</span>
-              <span className="truncate font-mono text-foreground">{user?.email ?? '—'}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">Auth Provider</span>
-              <span className="font-mono text-foreground">Google OAuth</span>
-            </div>
-          </CardContent>
-        </Card>
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-5 overflow-y-auto px-6 py-8 scrollbar-none">
+        <div className="grid gap-4 md:grid-cols-3">
+          <Card className="bg-zinc-900/60">
+            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+              <div className="flex items-center gap-2">
+                <User className="h-4 w-4 text-zinc-400" />
+                <CardTitle>Owner</CardTitle>
+              </div>
+              <Badge variant="online">
+                <ShieldCheck className="h-3 w-3" />
+                <span>Verified</span>
+              </Badge>
+            </CardHeader>
+            <CardContent className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Email</span>
+                <span className="truncate font-mono text-zinc-100">{user?.email ?? '—'}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Provider</span>
+                <span className="font-mono text-zinc-100">Google OAuth</span>
+              </div>
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
-            <div className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-muted-foreground" />
-              <CardTitle>Supabase Cloud</CardTitle>
-            </div>
-            <Badge variant="online">Connected</Badge>
-          </CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">Endpoint</span>
-              <span className="truncate font-mono text-foreground">
-                {extractSupabaseHost(supabaseEnvStatus.supabaseUrl)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">Access Mode</span>
-              <span className="font-mono text-foreground">Anon Key + Owner RLS</span>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+          <Card className="bg-zinc-900/60">
+            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-zinc-400" />
+                <CardTitle>Supabase</CardTitle>
+              </div>
+              <Badge variant="online">Connected</Badge>
+            </CardHeader>
+            <CardContent className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Endpoint</span>
+                <span className="truncate font-mono text-zinc-100">
+                  {extractSupabaseHost(supabaseEnvStatus.supabaseUrl)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Access</span>
+                <span className="font-mono text-zinc-100">Anon Key + Owner RLS</span>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="bg-zinc-900/60">
+            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+              <div className="flex items-center gap-2">
+                {soundEnabled ? (
+                  <Volume2 className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <VolumeX className="h-4 w-4 text-zinc-500" />
+                )}
+                <CardTitle>Sound FX</CardTitle>
+              </div>
+              <Button variant="outline" size="sm" className="h-7 px-3 text-xs" onClick={handleToggleSound}>
+                {soundEnabled ? 'Enabled' : 'Muted'}
+              </Button>
+            </CardHeader>
+            <CardContent className="font-mono text-[11px] text-zinc-500">
+              Event Bus listener attached
+            </CardContent>
+          </Card>
+        </div>
+
+        <AgentPoolPanel localOllamaModels={localOllamaModels} />
+      </main>
     </div>
   );
 }

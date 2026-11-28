@@ -64,20 +64,53 @@ export function sanitizeSummaryText(rawText: string, maxChars = MAX_SUMMARY_CHAR
   return `${collapsed.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
 }
 
+const BROADCAST_SUBSCRIBE_TIMEOUT_MS = 2_500;
+
 export function createSupabaseHybridContextStore(
   supabase: SupabaseAdminClient,
 ): HybridContextStore {
   const channels = new Map<string, RealtimeChannel>();
+  const channelReadyPromises = new Map<string, Promise<void>>();
 
-  const getOrCreateChannel = (channelName: string): RealtimeChannel => {
+  const getOrCreateReadyChannel = async (channelName: string): Promise<RealtimeChannel> => {
     const existing = channels.get(channelName);
     if (existing !== undefined) {
+      const ready = channelReadyPromises.get(channelName);
+      if (ready !== undefined) {
+        await ready;
+      }
       return existing;
     }
 
     const channel = supabase.channel(channelName);
-    channel.subscribe();
+    const readyPromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+
+      const timer = setTimeout(finish, BROADCAST_SUBSCRIBE_TIMEOUT_MS);
+      timer.unref();
+
+      channel.subscribe((status) => {
+        if (
+          status === 'SUBSCRIBED' ||
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          finish();
+        }
+      });
+    });
+
     channels.set(channelName, channel);
+    channelReadyPromises.set(channelName, readyPromise);
+    await readyPromise;
     return channel;
   };
 
@@ -100,7 +133,7 @@ export function createSupabaseHybridContextStore(
       channelName: string,
       payload: AgentRealtimeBroadcastPayload,
     ): Promise<void> {
-      const channel = getOrCreateChannel(channelName);
+      const channel = await getOrCreateReadyChannel(channelName);
       const result = await channel.send({
         type: 'broadcast',
         event: payload.event,
@@ -117,6 +150,7 @@ export function createSupabaseHybridContextStore(
     async close(): Promise<void> {
       const allChannels = Array.from(channels.values());
       channels.clear();
+      channelReadyPromises.clear();
       await Promise.allSettled(allChannels.map((ch) => supabase.removeChannel(ch)));
     },
   };
