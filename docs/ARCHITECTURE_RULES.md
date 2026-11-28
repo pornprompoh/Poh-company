@@ -11,9 +11,12 @@
 ```text
 poh-company/
 ├── .github/
-│   └── AGENTS.md                     # กติกาควบคุม AI Agents (ใช้ไฟล์นี้เพียงไฟล์เดียว)
+│   ├── AGENTS.md                     # กติกาควบคุม AI Agents (ใช้ไฟล์นี้เพียงไฟล์เดียว)
+│   └── workflows/
+│       └── ci.yml                    # GitHub Actions CI (Automated Build Gate)
 ├── docs/
 │   ├── ARCHITECTURE_RULES.md         # กติกาสถาปัตยกรรมกลาง 7 หมวด
+│   ├── LOCAL_DEV_COMMANDS.md         # รวมคำสั่งรัน Local & Ollama Local
 │   └── PROGRESS.md                   # สมุดความคืบหน้า 5 Milestones & 5 Phases
 ├── supabase/
 │   ├── config.jsonc                  # Supabase CLI v3 project configuration (config.toml สำหรับ CLI v2)
@@ -122,11 +125,11 @@ poh-company/
 
 1. **Owner-Only RLS:** เปิด RLS ครบทั้ง 7 ตารางและ Storage Bucket `project-screenshots` อนุญาตเฉพาะผู้ใช้ `authenticated` ที่ผ่าน `public.is_owner()` (Google Auth ของ Owner) และบล็อก `anon` 100% ส่วน `apps/worker` ใช้ `service_role` key ฝั่ง Backend เท่านั้น ห้ามส่งขึ้น Browser เด็ดขาด
 2. **Zero Secret Commits:** ห้าม Hardcode หรือ Commit รหัสผ่านฐานข้อมูล, `service_role` key, API key หรือ Access Token ลงใน Repository โดยเด็ดขาด
-3. **File Sandbox:** ทุกการอ่าน/เขียนไฟล์ของ Agent ต้องถูกกักไว้ใน `workspaces/<company_slug>/<project_slug>/` เท่านั้น และต้องตรวจสอบ Path Normalization ป้องกัน Path Traversal (`..`)
+3. **File Sandbox:** ทุกการอ่าน/เขียนไฟล์ของ Agent ต้องถูกกักไว้ภายในโฟลเดอร์โปรเจกต์ของตนใต้ `WORKSPACE_ROOT` เท่านั้น — ค่าเริ่มต้นบน Windows คือ `D:\poh-company\<company-slug>\<project-slug>` (`WORKSPACE_LAYOUT=nested`, เช่น `D:\poh-company\software-house\todo-app`) และบน Linux/macOS/Docker คือ `<WORKSPACE_ROOT>/<company-slug>/<project-slug>` (รองรับ `WORKSPACE_LAYOUT=flat` สำหรับ `<WORKSPACE_ROOT>/<project-slug>`) โดยต้องผ่านการตรวจ Path Normalization ป้องกัน Path Traversal (`..`), ชื่อสงวนของ Windows (`CON`, `NUL` ฯลฯ) และชื่อโฟลเดอร์ระบบ Monorepo เสมอ
 4. **Terminal Whitelist:** อนุญาตเฉพาะคำสั่งใน `ALLOWED_TERMINAL_COMMANDS` และปฏิเสธทันทีหากพบ `BLOCKED_SHELL_PATTERNS` (`&&`, `||`, `;`, `|`, `rm -rf`, `sudo`, `curl`, `wget` ฯลฯ) โดยห้ามรันผ่าน `shell: true`
 5. **Auto-Port & Auto-Kill:** กำหนดพอร์ตทดสอบเฉพาะช่วง `4100–4199` (`WORKER_PORT_RANGE`) และต้องปิด Child Process (Auto-Kill) ทุกครั้งหลังจบการทดสอบ, เมื่อ Pause หรือเมื่อเกิด Error
 6. **Anti-Loop Guardrails:** จำกัดรอบวนแก้ QA/Visual ที่ `3–5` รอบ (`LOOP_GUARDRAILS`: default `3`, ceiling `5`) หากเกินเพดานให้ Auto-Pause (`status = 'paused'`) และแจ้ง alert หา Owner ทันที
-7. **Git Branch Isolation & Auto-Commit:** ทุกโปรเจกต์ต้องทำงานบน Feature Branch แยก (`branch_name`) พร้อม Auto-Commit เป็นระยะ ห้าม push ตรงเข้า `main`
+7. **Git Branch Isolation, Auto-Commit & Hybrid GitHub Release:** ทุกโปรเจกต์ต้องมี `.git` แยกอิสระในโฟลเดอร์งานพร้อม Initial Anchor Commit (`.gitignore`) บน `baseBranch` (`main`) ก่อนแตก Feature/Fix Branch (`branch_name`) และ Auto-Commit รายสเต็ป ห้าม push โค้ดงานตรงเข้า `main` โดยรองรับ Hybrid Mode ผ่าน `GITHUB_REPO_MODE`: `auto_create` (สร้าง Private Repo ใหม่อัตโนมัติด้วย `auto_init: false` และ Prefix `GITHUB_REPO_PREFIX`) และ `single_repo` (แชร์ `GITHUB_TARGET_REPO`) รวมถึง Local-only fallback เมื่อไม่มี `GITHUB_TOKEN`
 8. **Crash Recovery:** ทุกครั้งที่ Worker เริ่มทำงาน ต้องตรวจหาโปรเจกต์ของ `worker_id` ตนเองที่ค้างอยู่ในสถานะ `running` แล้วเปลี่ยนเป็น `paused` พร้อมบันทึกข้อความแจ้งสาเหตุ
 
 ---
@@ -145,7 +148,9 @@ poh-company/
 ## หมวด 7: UI/UX, Build Gate & Database Migration Policy
 
 1. **UI/UX Direction:** ใช้ Split-Screen Dark Mode สไตล์มินิมอล (ฝั่งซ้ายแสดง Pixel Office Simulation / Workflow Canvas, ฝั่งขวาแสดง Project Chat Feed & Inspector), ซ่อน Scrollbar, ตัดปุ่มและกรอบตกแต่งที่ไม่จำเป็นออก
-2. **Build Gate:** ก่อนจบทุก Task ต้องรันและผ่าน 0 errors ทั้ง:
+2. **Build Gate & Automated CI:** ก่อนจบทุก Task ต้องรันและผ่าน 0 errors ทั้ง:
+   - `pnpm --filter @poh-company/shared build`
    - `pnpm -r typecheck`
    - `pnpm -r build`
+   - และ GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) จะรัน Build Gate อัตโนมัติทุกครั้งที่มี `push` หรือ `pull_request` เข้า `main` และ `dev` (ใช้ Node.js 22 + `pnpm` cache + `--frozen-lockfile`)
 3. **Database Migration Policy:** ทุกคำสั่ง SQL ที่เปลี่ยนแปลงโครงสร้างฐานข้อมูล (Tables, Constraints, Indexes, Triggers, Functions, RLS Policies, Storage Buckets) และข้อมูลตั้งต้น **ต้องถูกบันทึกเก็บเป็นไฟล์ไว้ใน `supabase/migrations/` และ `supabase/seed.sql` เสมอ** ห้ามแก้ไขโครงสร้างลอยๆ บน Supabase Cloud โดยไม่เก็บไฟล์ไว้ใน Repository

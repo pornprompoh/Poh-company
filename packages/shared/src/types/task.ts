@@ -1,5 +1,7 @@
 export type ProjectStatus = 'queued' | 'running' | 'paused' | 'done' | 'failed';
 
+export type ProjectGithubRepoMode = 'auto_create' | 'single_repo';
+
 export interface Project {
   id: string;
   company_id: string;
@@ -13,6 +15,8 @@ export interface Project {
   branch_name: string | null;
   pr_url: string | null;
   local_port: number | null;
+  github_repo_mode?: ProjectGithubRepoMode | null;
+  github_target_repo?: string | null;
 }
 
 export interface ProjectMessage {

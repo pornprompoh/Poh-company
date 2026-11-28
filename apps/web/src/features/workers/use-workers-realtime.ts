@@ -1,8 +1,15 @@
 import type { Worker, WorkerStatus } from '@poh-company/shared';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
+import {
+  isWorkerEffectivelyOnline,
+  isWorkerHeartbeatStale,
+  summarizeWorkerAvailability,
+  WORKER_STALE_THRESHOLD_MS,
+  type WorkerAvailabilitySummary,
+} from '@/features/workers/worker-availability';
 
-export const WORKER_STALE_THRESHOLD_MS = 45_000;
+export { WORKER_STALE_THRESHOLD_MS };
 const STALE_CHECK_INTERVAL_MS = 10_000;
 
 export interface WorkerViewModel extends Worker {
@@ -12,6 +19,7 @@ export interface WorkerViewModel extends Worker {
 
 export interface UseWorkersRealtimeResult {
   readonly workers: readonly WorkerViewModel[];
+  readonly availability: WorkerAvailabilitySummary;
   readonly loading: boolean;
   readonly error: string | null;
 }
@@ -57,6 +65,7 @@ function sortWorkersByHeartbeat(list: readonly Worker[]): Worker[] {
 }
 
 export function useWorkersRealtime(): UseWorkersRealtimeResult {
+  const instanceId = useId();
   const [rawWorkers, setRawWorkers] = useState<Worker[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -94,7 +103,7 @@ export function useWorkersRealtime(): UseWorkersRealtimeResult {
     void loadWorkers();
 
     const channel = supabase
-      .channel('workers-heartbeat')
+      .channel(`workers-heartbeat-${instanceId}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'workers' },
@@ -135,23 +144,25 @@ export function useWorkersRealtime(): UseWorkersRealtimeResult {
       window.clearInterval(timer);
       void supabase.removeChannel(channel);
     };
-  }, []);
+  }, [instanceId]);
 
   const workers = useMemo<WorkerViewModel[]>(() => {
     return rawWorkers.map((worker) => {
-      const heartbeatMs = Date.parse(worker.last_heartbeat_at);
-      const isStale =
-        worker.status === 'online' &&
-        Number.isFinite(heartbeatMs) &&
-        nowMs - heartbeatMs > WORKER_STALE_THRESHOLD_MS;
+      const isStale = isWorkerHeartbeatStale(worker, nowMs, WORKER_STALE_THRESHOLD_MS);
+      const isOnline = isWorkerEffectivelyOnline(worker, nowMs, WORKER_STALE_THRESHOLD_MS);
 
       return {
         ...worker,
         isStale,
-        effectiveStatus: isStale ? 'offline' : worker.status,
+        effectiveStatus: isOnline ? 'online' : 'offline',
       };
     });
   }, [rawWorkers, nowMs]);
 
-  return { workers, loading, error };
+  const availability = useMemo<WorkerAvailabilitySummary>(
+    () => summarizeWorkerAvailability(rawWorkers, nowMs, WORKER_STALE_THRESHOLD_MS),
+    [rawWorkers, nowMs],
+  );
+
+  return { workers, availability, loading, error };
 }

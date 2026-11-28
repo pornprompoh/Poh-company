@@ -9,12 +9,18 @@
     "start": "node dist/index.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test --test-concurrency=1 src/tools/__tests__/*.test.ts src/llm/__tests__/*.test.ts src/engine/__tests__/*.test.ts src/agents/__tests__/*.test.ts",
+    "playwright:install": "playwright install chromium",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   },
   "dependencies": {
+    "@octokit/rest": "^22.0.1",
     "@poh-company/shared": "workspace:*",
     "@supabase/supabase-js": "^2.49.4",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "playwright": "^1.65.1",
+    "sharp": "^0.35.5",
+    "simple-git": "^4.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

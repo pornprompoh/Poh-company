@@ -3,10 +3,57 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  type WorkspaceLayout,
+} from './workspace-path.js';
 
+const DEFAULT_WINDOWS_WORKSPACE_ROOT = 'D:\\poh-company';
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
+const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 60_000;
+const MIN_LLM_REQUEST_TIMEOUT_MS = 5_000;
+const DEFAULT_GITHUB_BASE_BRANCH = 'main';
+const DEFAULT_GITHUB_REPO_MODE: GitHubRepoMode = 'single_repo';
+const DEFAULT_GITHUB_REPO_PREFIX = 'poh-ai-';
+const DEFAULT_GITHUB_NEW_REPO_PRIVATE = true;
+const DEFAULT_GIT_AUTHOR_NAME = 'Poh-company AI';
+const DEFAULT_GIT_AUTHOR_EMAIL = 'ai-worker@poh-company.local';
+
+export type GitHubRepoMode = 'auto_create' | 'single_repo';
+
+export interface GitHubReleaseConfig {
+  readonly token?: string;
+  readonly repoMode: GitHubRepoMode;
+  readonly repoPrefix: string;
+  readonly newRepoPrivate: boolean;
+  readonly targetOwner?: string;
+  readonly targetRepo?: string;
+  readonly baseBranch: string;
+  readonly authorName: string;
+  readonly authorEmail: string;
+}
+
+export const DEFAULT_LLM_MODELS = {
+  geminiFlash: 'gemini-3.1-flash-lite',
+  geminiPro: 'gemini-3.5-flash',
+  geminiVision: 'gemini-3.1-flash-lite',
+  groqDefault: 'openai/gpt-oss-120b',
+  ollamaQwen: 'qwen2.5:7b',
+  ollamaCoder: 'qwen2.5-coder:7b',
+  ollamaLightweight: 'qwen2.5:3b',
+} as const;
+
+export interface LlmModelOverrides {
+  readonly geminiFlash: string;
+  readonly geminiPro: string;
+  readonly geminiVision: string;
+  readonly groqDefault: string;
+  readonly ollamaQwen: string;
+  readonly ollamaCoder: string;
+  readonly ollamaLightweight: string;
+}
 
 export interface WorkerEnvConfig {
   readonly supabaseUrl: string;
@@ -14,8 +61,14 @@ export interface WorkerEnvConfig {
   readonly workerId: string;
   readonly workerName: string;
   readonly workspaceRoot: string;
+  readonly workspaceLayout: WorkspaceLayout;
   readonly ollamaBaseUrl: string;
   readonly heartbeatIntervalMs: number;
+  readonly geminiApiKey?: string;
+  readonly groqApiKey?: string;
+  readonly llmModels: LlmModelOverrides;
+  readonly llmRequestTimeoutMs: number;
+  readonly github: GitHubReleaseConfig;
 }
 
 function sanitizeHostname(hostname: string): string {
@@ -108,22 +161,76 @@ function validateOllamaLocalUrl(rawUrl: string): string {
   return normalized;
 }
 
-function parseHeartbeatInterval(rawValue: string | undefined): number {
+function parsePositiveIntWithMin(
+  key: string,
+  rawValue: string | undefined,
+  defaultValue: number,
+  minValue: number,
+): number {
   if (rawValue === undefined) {
-    return DEFAULT_HEARTBEAT_INTERVAL_MS;
+    return defaultValue;
   }
 
   const parsed = Number.parseInt(rawValue, 10);
-  if (!Number.isFinite(parsed) || String(parsed) !== rawValue || parsed < MIN_HEARTBEAT_INTERVAL_MS) {
+  if (!Number.isFinite(parsed) || String(parsed) !== rawValue || parsed < minValue) {
     throw new Error(
-      `Invalid environment variable HEARTBEAT_INTERVAL_MS="${rawValue}". Expected an integer >= ${MIN_HEARTBEAT_INTERVAL_MS}.`,
+      `Invalid environment variable ${key}="${rawValue}". Expected an integer >= ${minValue}.`,
     );
   }
 
   return parsed;
 }
 
+function parseGitHubRepoMode(rawValue: string | undefined): GitHubRepoMode {
+  if (rawValue === undefined) {
+    return DEFAULT_GITHUB_REPO_MODE;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'auto_create' || normalized === 'single_repo') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable GITHUB_REPO_MODE="${rawValue}". Expected "auto_create" or "single_repo".`,
+  );
+}
+
+function parseBooleanEnv(
+  key: string,
+  rawValue: string | undefined,
+  defaultValue: boolean,
+): boolean {
+  if (rawValue === undefined) {
+    return defaultValue;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new Error(
+    `Invalid environment variable ${key}="${rawValue}". Expected "true", "false", "1", or "0".`,
+  );
+}
+
+function parseWorkspaceLayout(rawValue: string | undefined): WorkspaceLayout {
+  if (rawValue === undefined) {
+    return DEFAULT_WORKSPACE_LAYOUT;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'flat' || normalized === 'nested') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable WORKSPACE_LAYOUT="${rawValue}". Expected "flat" or "nested".`,
+  );
+}
+
 function resolveDefaultWorkspaceRoot(repoRootDir: string): string {
+  if (process.platform === 'win32') {
+    return DEFAULT_WINDOWS_WORKSPACE_ROOT;
+  }
   const workspaceManifest = path.join(repoRootDir, 'pnpm-workspace.yaml');
   if (existsSync(workspaceManifest)) {
     return path.join(repoRootDir, 'workspaces');
@@ -164,11 +271,62 @@ export function loadEnv(): WorkerEnvConfig {
   const workspaceRoot = rawWorkspaceRoot
     ? path.resolve(rawWorkspaceRoot)
     : resolveDefaultWorkspaceRoot(repoRootDir);
+  const workspaceLayout = parseWorkspaceLayout(readTrimmedEnv('WORKSPACE_LAYOUT'));
 
   const ollamaBaseUrl = validateOllamaLocalUrl(
     readTrimmedEnv('OLLAMA_BASE_URL') ?? DEFAULT_OLLAMA_BASE_URL,
   );
-  const heartbeatIntervalMs = parseHeartbeatInterval(readTrimmedEnv('HEARTBEAT_INTERVAL_MS'));
+  const heartbeatIntervalMs = parsePositiveIntWithMin(
+    'HEARTBEAT_INTERVAL_MS',
+    readTrimmedEnv('HEARTBEAT_INTERVAL_MS'),
+    DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_HEARTBEAT_INTERVAL_MS,
+  );
+
+  const llmRequestTimeoutMs = parsePositiveIntWithMin(
+    'LLM_REQUEST_TIMEOUT_MS',
+    readTrimmedEnv('LLM_REQUEST_TIMEOUT_MS'),
+    DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+    MIN_LLM_REQUEST_TIMEOUT_MS,
+  );
+
+  const geminiApiKey = readTrimmedEnv('GEMINI_API_KEY');
+  const groqApiKey = readTrimmedEnv('GROQ_API_KEY');
+
+  const githubToken = readTrimmedEnv('GITHUB_TOKEN');
+  const githubRepoMode = parseGitHubRepoMode(readTrimmedEnv('GITHUB_REPO_MODE'));
+  const rawGithubRepoPrefix = process.env.GITHUB_REPO_PREFIX;
+  const githubRepoPrefix =
+    rawGithubRepoPrefix !== undefined ? rawGithubRepoPrefix.trim() : DEFAULT_GITHUB_REPO_PREFIX;
+  const githubNewRepoPrivate = parseBooleanEnv(
+    'GITHUB_NEW_REPO_PRIVATE',
+    readTrimmedEnv('GITHUB_NEW_REPO_PRIVATE'),
+    DEFAULT_GITHUB_NEW_REPO_PRIVATE,
+  );
+  const githubTargetOwner = readTrimmedEnv('GITHUB_TARGET_OWNER');
+  const githubTargetRepo = readTrimmedEnv('GITHUB_TARGET_REPO');
+  const github: GitHubReleaseConfig = {
+    ...(githubToken !== undefined ? { token: githubToken } : {}),
+    repoMode: githubRepoMode,
+    repoPrefix: githubRepoPrefix,
+    newRepoPrivate: githubNewRepoPrivate,
+    ...(githubTargetOwner !== undefined ? { targetOwner: githubTargetOwner } : {}),
+    ...(githubTargetRepo !== undefined ? { targetRepo: githubTargetRepo } : {}),
+    baseBranch: readTrimmedEnv('GITHUB_BASE_BRANCH') ?? DEFAULT_GITHUB_BASE_BRANCH,
+    authorName: readTrimmedEnv('GIT_AUTHOR_NAME') ?? DEFAULT_GIT_AUTHOR_NAME,
+    authorEmail: readTrimmedEnv('GIT_AUTHOR_EMAIL') ?? DEFAULT_GIT_AUTHOR_EMAIL,
+  };
+
+  const llmModels: LlmModelOverrides = {
+    geminiFlash: readTrimmedEnv('GEMINI_FLASH_MODEL') ?? DEFAULT_LLM_MODELS.geminiFlash,
+    geminiPro: readTrimmedEnv('GEMINI_PRO_MODEL') ?? DEFAULT_LLM_MODELS.geminiPro,
+    geminiVision: readTrimmedEnv('GEMINI_VISION_MODEL') ?? DEFAULT_LLM_MODELS.geminiVision,
+    groqDefault: readTrimmedEnv('GROQ_DEFAULT_MODEL') ?? DEFAULT_LLM_MODELS.groqDefault,
+    ollamaQwen: readTrimmedEnv('OLLAMA_QWEN_MODEL') ?? DEFAULT_LLM_MODELS.ollamaQwen,
+    ollamaCoder: readTrimmedEnv('OLLAMA_CODER_MODEL') ?? DEFAULT_LLM_MODELS.ollamaCoder,
+    ollamaLightweight:
+      readTrimmedEnv('OLLAMA_LIGHTWEIGHT_MODEL') ?? DEFAULT_LLM_MODELS.ollamaLightweight,
+  };
 
   return {
     supabaseUrl,
@@ -176,7 +334,13 @@ export function loadEnv(): WorkerEnvConfig {
     workerId,
     workerName,
     workspaceRoot,
+    workspaceLayout,
     ollamaBaseUrl,
     heartbeatIntervalMs,
+    ...(geminiApiKey !== undefined ? { geminiApiKey } : {}),
+    ...(groqApiKey !== undefined ? { groqApiKey } : {}),
+    llmModels,
+    llmRequestTimeoutMs,
+    github,
   };
 }

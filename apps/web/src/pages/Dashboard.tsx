@@ -1,7 +1,8 @@
 import type { Company } from '@poh-company/shared';
-import { ArrowUpRight, Building2, Radio } from 'lucide-react';
+import { ArrowUpRight, Building2, Radio, Settings2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { AppTopbar } from '@/components/layout/app-topbar';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { getSupabaseClient } from '@/core/supabase-client';
@@ -77,99 +78,105 @@ export function Dashboard() {
   const onlineCount = workers.filter((worker) => worker.effectiveStatus === 'online').length;
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-10 px-6 py-8">
-      <section className="space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Radio className="h-4 w-4 text-emerald-400" />
-            <h2 className="text-sm font-medium text-foreground">Worker Nodes</h2>
-          </div>
-          <Badge variant={onlineCount > 0 ? 'online' : 'offline'}>
-            {onlineCount}/{workers.length} online
-          </Badge>
-        </div>
+    <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-50">
+      <AppTopbar />
 
-        {workersError !== null && (
-          <p className="text-xs text-red-400" role="alert">
-            {workersError}
-          </p>
-        )}
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-10 overflow-y-auto px-6 py-8 scrollbar-none">
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Radio className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-sm font-medium text-zinc-100">Workers</h2>
+            </div>
+            <Badge variant={onlineCount > 0 ? 'online' : 'offline'}>
+              {onlineCount}/{workers.length} online
+            </Badge>
+          </div>
 
-        {workersLoading ? (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="h-36 animate-pulse rounded-xl border border-border/60 bg-card/60" />
-          </div>
-        ) : workers.length === 0 ? (
-          <Card>
-            <CardContent className="py-8 text-center text-xs text-muted-foreground">
-              No worker nodes registered yet. Start{' '}
-              <code className="rounded bg-secondary px-1.5 py-0.5 text-foreground">
-                pnpm --filter @poh-company/worker dev
-              </code>{' '}
-              to see live heartbeats.
-            </CardContent>
-          </Card>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {workers.map((worker) => (
-              <WorkerStatusCard key={worker.id} worker={worker} />
-            ))}
-          </div>
-        )}
-      </section>
+          {workersError !== null && (
+            <p className="text-xs text-red-400" role="alert">
+              {workersError}
+            </p>
+          )}
 
-      <section className="space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Building2 className="h-4 w-4 text-muted-foreground" />
-            <h2 className="text-sm font-medium text-foreground">Companies</h2>
-          </div>
-          <span className="text-xs text-muted-foreground">{companies.length} total</span>
-        </div>
+          {workersLoading ? (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="h-36 animate-pulse rounded-xl border border-zinc-800/80 bg-zinc-900/50" />
+            </div>
+          ) : workers.length === 0 ? (
+            <Card className="bg-zinc-900/50">
+              <CardContent className="py-8 text-center text-xs text-zinc-500">
+                No worker nodes connected.
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {workers.map((worker) => (
+                <WorkerStatusCard key={worker.id} worker={worker} />
+              ))}
+            </div>
+          )}
+        </section>
 
-        {companiesError !== null && (
-          <p className="text-xs text-red-400" role="alert">
-            {companiesError}
-          </p>
-        )}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Building2 className="h-4 w-4 text-zinc-400" />
+              <h2 className="text-sm font-medium text-zinc-100">Companies</h2>
+            </div>
+            <Link
+              to="/settings"
+              className="flex items-center gap-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>Settings</span>
+            </Link>
+          </div>
 
-        {companiesLoading ? (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="h-28 animate-pulse rounded-xl border border-border/60 bg-card/60" />
-          </div>
-        ) : companies.length === 0 ? (
-          <Card>
-            <CardContent className="py-8 text-center text-xs text-muted-foreground">
-              No companies found.
-            </CardContent>
-          </Card>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {companies.map((company) => (
-              <Link
-                key={company.id}
-                to={`/company/${encodeURIComponent(company.slug)}`}
-                className="group block focus-visible:outline-none"
-              >
-                <Card className="h-full transition-colors group-hover:border-zinc-600 group-focus-visible:border-zinc-500">
-                  <CardHeader className="flex-row items-start justify-between space-y-0 pb-2">
-                    <div className="space-y-1">
-                      <CardTitle>{company.name}</CardTitle>
-                      <CardDescription className="font-mono">/{company.slug}</CardDescription>
-                    </div>
-                    <ArrowUpRight className="h-4 w-4 text-muted-foreground transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-foreground" />
-                  </CardHeader>
-                  <CardContent>
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {company.domain_type}
-                    </Badge>
-                  </CardContent>
-                </Card>
-              </Link>
-            ))}
-          </div>
-        )}
-      </section>
+          {companiesError !== null && (
+            <p className="text-xs text-red-400" role="alert">
+              {companiesError}
+            </p>
+          )}
+
+          {companiesLoading ? (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="h-28 animate-pulse rounded-xl border border-zinc-800/80 bg-zinc-900/50" />
+            </div>
+          ) : companies.length === 0 ? (
+            <Card className="bg-zinc-900/50">
+              <CardContent className="py-8 text-center text-xs text-zinc-500">
+                No companies found.
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {companies.map((company) => (
+                <Link
+                  key={company.id}
+                  to={`/company/${encodeURIComponent(company.slug)}`}
+                  className="group block focus-visible:outline-none"
+                >
+                  <Card className="h-full bg-zinc-900/60 transition-colors group-hover:border-zinc-600 group-focus-visible:border-zinc-500">
+                    <CardHeader className="flex-row items-start justify-between space-y-0 pb-2">
+                      <div className="space-y-1">
+                        <CardTitle>{company.name}</CardTitle>
+                        <CardDescription className="font-mono">/{company.slug}</CardDescription>
+                      </div>
+                      <ArrowUpRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-zinc-100" />
+                    </CardHeader>
+                    <CardContent>
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        {company.domain_type}
+                      </Badge>
+                    </CardContent>
+                  </Card>
+                </Link>
+              ))}
+            </div>
+          )}
+        </section>
+      </main>
     </div>
   );
 }

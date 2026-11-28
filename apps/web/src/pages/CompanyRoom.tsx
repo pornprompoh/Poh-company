@@ -1,22 +1,139 @@
-import type { Company } from '@poh-company/shared';
-import { ArrowLeft, Building2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { Badge } from '@/components/ui/badge';
+import type {
+  Agent,
+  Company,
+  Project,
+  WorkflowEdge,
+  WorkflowGraph,
+  WorkflowNode,
+} from '@poh-company/shared';
+import { Workflow } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useParams } from 'react-router-dom';
+import { AppTopbar } from '@/components/layout/app-topbar';
+import { SplitScreenShell } from '@/components/layout/split-screen-shell';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useCompanyRealtimeBridge } from '@/core/company-realtime-bridge';
+import { clientEventBus } from '@/core/event-bus';
 import { getSupabaseClient } from '@/core/supabase-client';
-
-type CompanyHeaderInfo = Pick<Company, 'slug' | 'name' | 'domain_type'>;
+import { useAgentPool } from '@/features/agent-pool';
+import { useAuth } from '@/features/auth/use-auth';
+import {
+  ChatFeedPanel,
+  useCompanyProjects,
+  type CreateProjectInput,
+} from '@/features/chat-feed';
+import { NodeEditorOverlay } from '@/features/node-editor';
+import { OfficeCanvas } from '@/features/office-canvas';
+import { PreviewPanel } from '@/features/preview-panel';
+import { attachSoundFxListener } from '@/features/sound-fx';
+import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
+import { cn } from '@/lib/utils';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseWorkflowNode(raw: unknown): WorkflowNode | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string') {
+    return null;
+  }
+  const pos = isRecord(raw.position) ? raw.position : { x: 0, y: 0 };
+  const x = typeof pos.x === 'number' && Number.isFinite(pos.x) ? pos.x : 0;
+  const y = typeof pos.y === 'number' && Number.isFinite(pos.y) ? pos.y : 0;
+  const data = isRecord(raw.data) ? raw.data : {};
+
+  return {
+    id: raw.id,
+    ...(typeof raw.type === 'string' ? { type: raw.type } : {}),
+    position: { x, y },
+    data: {
+      ...data,
+      ...(typeof data.label === 'string' ? { label: data.label } : {}),
+      ...(typeof data.agent_id === 'string' ? { agent_id: data.agent_id } : {}),
+      ...(typeof data.role_key === 'string' ? { role_key: data.role_key } : {}),
+    },
+  };
+}
+
+function parseWorkflowEdge(raw: unknown): WorkflowEdge | null {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== 'string' ||
+    typeof raw.source !== 'string' ||
+    typeof raw.target !== 'string'
+  ) {
+    return null;
+  }
+
+  return {
+    id: raw.id,
+    source: raw.source,
+    target: raw.target,
+    ...(typeof raw.sourceHandle === 'string' || raw.sourceHandle === null
+      ? { sourceHandle: raw.sourceHandle }
+      : {}),
+    ...(typeof raw.targetHandle === 'string' || raw.targetHandle === null
+      ? { targetHandle: raw.targetHandle }
+      : {}),
+    ...(typeof raw.type === 'string' ? { type: raw.type } : {}),
+    ...(typeof raw.label === 'string' ? { label: raw.label } : {}),
+    ...(typeof raw.animated === 'boolean' ? { animated: raw.animated } : {}),
+    ...(isRecord(raw.data) ? { data: raw.data } : {}),
+  };
+}
+
+function parseWorkflowGraph(raw: unknown): WorkflowGraph {
+  if (!isRecord(raw)) {
+    return { nodes: [], edges: [] };
+  }
+
+  const nodes = Array.isArray(raw.nodes)
+    ? raw.nodes
+        .map((item: unknown) => parseWorkflowNode(item))
+        .filter((item): item is WorkflowNode => item !== null)
+    : [];
+
+  const edges = Array.isArray(raw.edges)
+    ? raw.edges
+        .map((item: unknown) => parseWorkflowEdge(item))
+        .filter((item): item is WorkflowEdge => item !== null)
+    : [];
+
+  return { nodes, edges };
 }
 
 export function CompanyRoom() {
   const { slug = '' } = useParams();
-  const [company, setCompany] = useState<CompanyHeaderInfo | null>(null);
+  const { user } = useAuth();
 
+  const [company, setCompany] = useState<Company | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
+  const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
+  const [sideTab, setSideTab] = useState<'feed' | 'preview'>('feed');
+
+  const { agents: poolAgents } = useAgentPool();
+  const { availability } = useWorkersRealtime();
+  const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
+  const {
+    projects,
+    queuePositionMap,
+    queuedCount,
+    error: projectError,
+    createProject,
+    submitRevision,
+    pauseProject,
+    resumeProject,
+    deleteProject,
+  } = useCompanyProjects(company?.id, user?.email);
+
+  // Attach future-proof Sound FX subscriber to Client Event Bus
+  useEffect(() => {
+    const detach = attachSoundFxListener(clientEventBus);
+    return detach;
+  }, []);
+
+  // Load company metadata + workflow_graph by slug and subscribe to updates
   useEffect(() => {
     if (slug.length === 0) {
       return;
@@ -25,64 +142,243 @@ export function CompanyRoom() {
     const supabase = getSupabaseClient();
     let active = true;
 
-    void supabase
-      .from('companies')
-      .select('slug, name, domain_type')
-      .eq('slug', slug)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (!active || !isRecord(data)) {
-          return;
-        }
-        if (
-          typeof data.slug === 'string' &&
-          typeof data.name === 'string' &&
-          typeof data.domain_type === 'string'
-        ) {
-          setCompany({
-            slug: data.slug,
-            name: data.name,
-            domain_type: data.domain_type,
-          });
-        }
-      });
+    const loadCompany = async (): Promise<void> => {
+      const { data } = await supabase
+        .from('companies')
+        .select('id, slug, name, domain_type, workflow_graph')
+        .eq('slug', slug)
+        .maybeSingle();
+
+      if (!active || !isRecord(data)) {
+        return;
+      }
+
+      if (
+        typeof data.id === 'string' &&
+        typeof data.slug === 'string' &&
+        typeof data.name === 'string' &&
+        typeof data.domain_type === 'string'
+      ) {
+        setCompany({
+          id: data.id,
+          slug: data.slug,
+          name: data.name,
+          domain_type: data.domain_type,
+          workflow_graph: parseWorkflowGraph(data.workflow_graph),
+        });
+      }
+    };
+
+    void loadCompany();
+
+    const channel = supabase
+      .channel(`company-detail-${slug}`)
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'companies', filter: `slug=eq.${slug}` },
+        (payload) => {
+          if (!active || !isRecord(payload.new)) {
+            return;
+          }
+          const row = payload.new;
+          if (
+            typeof row.id === 'string' &&
+            typeof row.slug === 'string' &&
+            typeof row.name === 'string' &&
+            typeof row.domain_type === 'string'
+          ) {
+            setCompany({
+              id: row.id,
+              slug: row.slug,
+              name: row.name,
+              domain_type: row.domain_type,
+              workflow_graph: parseWorkflowGraph(row.workflow_graph),
+            });
+          }
+        },
+      )
+      .subscribe();
 
     return () => {
       active = false;
+      void supabase.removeChannel(channel);
     };
   }, [slug]);
 
-  return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-6 py-8">
-      <div>
-        <Link to="/">
-          <Button variant="ghost" size="sm" className="-ml-2">
-            <ArrowLeft className="h-4 w-4" />
-            <span>Dashboard</span>
-          </Button>
-        </Link>
+  // Keep selectedProjectId valid and auto-select the most recent project
+  useEffect(() => {
+    if (projects.length === 0) {
+      setSelectedProjectId(null);
+      return;
+    }
+    setSelectedProjectId((current) =>
+      current !== null && projects.some((item) => item.id === current)
+        ? current
+        : (projects[0]?.id ?? null),
+    );
+  }, [projects]);
+
+  const agentMap = useMemo<ReadonlyMap<string, Agent>>(() => {
+    const map = new Map<string, Agent>();
+    for (const agent of poolAgents) {
+      map.set(agent.id, agent);
+    }
+    return map;
+  }, [poolAgents]);
+
+  const selectedProject = useMemo<Project | null>(
+    () => projects.find((item) => item.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
+
+  const handleCreateProject = useCallback(
+    async (input: CreateProjectInput): Promise<void> => {
+      const createdId = await createProject(input);
+      if (createdId !== null) {
+        setSelectedProjectId(createdId);
+      }
+    },
+    [createProject],
+  );
+
+  const handleSubmitRevision = useCallback(
+    async (projectId: string, revisionPrompt: string): Promise<void> => {
+      await submitRevision({ projectId, revisionPrompt });
+    },
+    [submitRevision],
+  );
+
+  const handlePauseProject = useCallback(
+    async (project: Project): Promise<void> => {
+      await pauseProject(project);
+    },
+    [pauseProject],
+  );
+
+  const handleResumeProject = useCallback(
+    async (project: Project): Promise<void> => {
+      await resumeProject(project);
+    },
+    [resumeProject],
+  );
+
+  const handleDeleteProject = useCallback(
+    async (project: Project): Promise<void> => {
+      await deleteProject(project, company?.slug ?? slug);
+    },
+    [company?.slug, deleteProject, slug],
+  );
+
+  const handleGraphSaved = useCallback((savedGraph: WorkflowGraph): void => {
+    setCompany((prev) => (prev !== null ? { ...prev, workflow_graph: savedGraph } : null));
+    setOfficeSyncVersion((version) => version + 1);
+  }, []);
+
+  const officeStageSlot = (
+    <OfficeCanvas
+      key={officeSyncVersion}
+      companyId={company?.id}
+      realtimeStatus={realtimeStatus}
+      lastEvent={lastEvent}
+    />
+  );
+
+  const workflowOverlaySlot = (
+    <NodeEditorOverlay
+      companyId={company?.id}
+      workflowGraph={company?.workflow_graph ?? null}
+      poolAgents={poolAgents}
+      hasOnlineWorker={availability.hasOnlineWorker}
+      onClose={() => setWorkflowOverlayOpen(false)}
+      onGraphSaved={handleGraphSaved}
+    />
+  );
+
+  const sidePanelSlot = (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-950/95 px-3 py-2 backdrop-blur">
+        <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5">
+          <button
+            type="button"
+            onClick={() => setSideTab('feed')}
+            className={cn(
+              'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
+              sideTab === 'feed' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200',
+            )}
+          >
+            Feed
+          </button>
+          <button
+            type="button"
+            onClick={() => setSideTab('preview')}
+            className={cn(
+              'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
+              sideTab === 'preview'
+                ? 'bg-zinc-800 text-zinc-100'
+                : 'text-zinc-400 hover:text-zinc-200',
+            )}
+          >
+            Preview
+          </button>
+        </div>
+
+        <span className="font-mono text-[11px] text-zinc-500">
+          {projects.length} {projects.length === 1 ? 'project' : 'projects'}
+        </span>
       </div>
 
-      <Card>
-        <CardHeader className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Building2 className="h-4 w-4 text-muted-foreground" />
-              <CardTitle className="text-base">{company?.name ?? slug}</CardTitle>
-            </div>
-            <Badge variant="outline" className="font-mono text-[11px]">
-              {company?.domain_type ?? 'workspace'}
-            </Badge>
-          </div>
-          <CardDescription className="font-mono">/company/{slug}</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Room shell ready for Phase 4 — PixiJS Isometric Office, Live Chat Feed, and React Flow
-            Workflow Editor will mount here.
-          </p>
-        </CardContent>
-      </Card>
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {sideTab === 'feed' ? (
+          <ChatFeedPanel
+            companyReady={company !== null}
+            companySlug={company?.slug ?? slug}
+            hasOnlineWorker={availability.hasOnlineWorker}
+            projects={projects}
+            queuePositionMap={queuePositionMap}
+            queuedCount={queuedCount}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={setSelectedProjectId}
+            agentMap={agentMap}
+            projectError={projectError}
+            onCreateProject={handleCreateProject}
+            onSubmitRevision={handleSubmitRevision}
+            onPauseProject={handlePauseProject}
+            onResumeProject={handleResumeProject}
+            onDeleteProject={handleDeleteProject}
+          />
+        ) : (
+          <PreviewPanel project={selectedProject} />
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-50">
+      <AppTopbar
+        companyName={company?.name ?? slug}
+        companySlug={slug}
+        actions={
+          <Button
+            variant={workflowOverlayOpen ? 'secondary' : 'outline'}
+            size="sm"
+            className="h-8 px-2.5 text-xs"
+            onClick={() => setWorkflowOverlayOpen((open) => !open)}
+          >
+            <Workflow className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Workflow</span>
+          </Button>
+        }
+      />
+
+      <SplitScreenShell
+        stageSlot={officeStageSlot}
+        panelSlot={sidePanelSlot}
+        overlaySlot={workflowOverlaySlot}
+        overlayOpen={workflowOverlayOpen}
+        stageLabel="Office"
+        panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
+      />
     </div>
   );
 }

@@ -1,0 +1,122 @@
+import type {
+  AgentStepContext,
+  AgentStepHandler,
+  AgentStepResult,
+} from '../engine/orchestrator.js';
+import {
+  assertAgentToolAllowed,
+  parseStructuredLlmJson,
+  readNonEmptyString,
+} from './tool-guard.js';
+
+export class PmBaAgent implements AgentStepHandler {
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'write_md', context.roleKey);
+
+    const agent = context.agent!;
+
+    const briefContent = (await context.sandbox.exists('BRIEF.md'))
+      ? await context.sandbox.readFile('BRIEF.md')
+      : `# ${context.project.title}\n\n${context.project.prompt}`;
+
+    const handoffContent = (await context.sandbox.exists('HANDOFF.md'))
+      ? await context.sandbox.readFile('HANDOFF.md')
+      : '';
+
+    const userPrompt = [
+      `Project: ${context.project.title}`,
+      '',
+      '### BRIEF.md',
+      briefContent,
+      handoffContent.length > 0 ? `\n### HANDOFF.md\n${handoffContent}` : '',
+      '',
+      'Respond with ONLY a valid JSON object matching:',
+      '{',
+      '  "specMarkdown": "<full SPEC.md covering overview, goals, functional & non-functional requirements, user stories, acceptance criteria, and edge cases>",',
+      '  "tasksMarkdown": "<full TASKS.md with prioritized checklists grouped by Architect, UI/UX, Frontend, Backend, QA, Visual Reviewer, DevOps>",',
+      '  "summary": "<concise 1-2 sentence handoff summary for System Architect>"',
+      '}',
+    ].join('\n');
+
+    const completion = await context.modelRouter.complete({
+      primaryModel: agent.primary_model,
+      fallbackModel: agent.fallback_model,
+      messages: [
+        { role: 'system', content: agent.system_prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      jsonMode: true,
+      temperature: 0.2,
+      maxTokens: 2_000,
+    });
+
+    await context.hybridContext.writeRawLog(context.sandbox, {
+      projectId: context.project.id,
+      nodeId: context.node.id,
+      roleKey: context.roleKey,
+      event: 'pm_ba_spec_and_tasks',
+      model: {
+        provider: completion.provider,
+        requestedModel: completion.requestedModel,
+        actualModel: completion.actualModel,
+        usedFallback: completion.usedFallback,
+        ...(completion.fallbackReason !== undefined
+          ? { fallbackReason: completion.fallbackReason }
+          : {}),
+        durationMs: completion.durationMs,
+      },
+      rawPrompt: userPrompt,
+      rawOutput: completion.content,
+    });
+
+    const parsed = parseStructuredLlmJson(completion.content);
+
+    const specMarkdown =
+      (parsed !== null ? readNonEmptyString(parsed, 'specMarkdown') : undefined) ??
+      [
+        `# Product Specification — ${context.project.title}`,
+        '',
+        '## Overview & Requirements',
+        completion.content.trim() || context.project.prompt,
+        '',
+      ].join('\n');
+
+    const tasksMarkdown =
+      (parsed !== null ? readNonEmptyString(parsed, 'tasksMarkdown') : undefined) ??
+      [
+        `# Implementation Tasks — ${context.project.title}`,
+        '',
+        '## Architect',
+        '- [ ] Define folder blueprint, API contracts, and data schema (`ARCHITECTURE.md` + `.sql`)',
+        '',
+        '## UI/UX Designer',
+        '- [ ] Define Design Tokens and responsive rules for `1440px` and `390px` (`DESIGN.md`)',
+        '',
+        '## Frontend & Backend Dev',
+        '- [ ] Implement application code per `SPEC.md`, `ARCHITECTURE.md`, and `DESIGN.md`',
+        '',
+        '## QA, Visual Reviewer & DevOps',
+        '- [ ] Run build/tests, verify `1440px`/`390px` viewports, and open PR',
+        '',
+      ].join('\n');
+
+    const summary =
+      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
+      `PM / BA generated SPEC.md and TASKS.md for "${context.project.title}" and handed off to System Architect.`;
+
+    await context.sandbox.writeMarkdown('SPEC.md', specMarkdown);
+    await context.sandbox.writeMarkdown('TASKS.md', tasksMarkdown);
+
+    const hasArchitectNode = context.company.workflow_graph.nodes.some(
+      (node) => node.id === 'architect',
+    );
+
+    return {
+      decision: 'next',
+      ...(hasArchitectNode ? { nextNodeId: 'architect' } : {}),
+      summary,
+      stepStatus: 'completed',
+    };
+  }
+}

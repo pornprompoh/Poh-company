@@ -1,0 +1,263 @@
+import {
+  access,
+  appendFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
+import path from 'node:path';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  resolveProjectWorkspace,
+  type WorkspaceLayout,
+} from '../config/workspace-path.js';
+
+const IGNORED_DIRECTORIES = new Set(['node_modules', '.git']);
+
+export class FileSandboxError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = 'FileSandboxError';
+  }
+}
+
+export interface FileSandboxOptions {
+  readonly workspaceRoot: string;
+  readonly companySlug: string;
+  readonly projectSlug: string;
+  readonly layout?: WorkspaceLayout;
+}
+
+export interface WriteFileResult {
+  readonly path: string;
+  readonly bytesWritten: number;
+}
+
+export interface ResolveSafePathOptions {
+  readonly allowRoot?: boolean;
+}
+
+function isPathInsideRoot(rootDir: string, candidatePath: string, allowRoot: boolean): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  if (rel.length === 0) {
+    return allowRoot;
+  }
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function toPosixRelativePath(rootDir: string, targetPath: string): string {
+  return path.relative(rootDir, targetPath).split(path.sep).join('/');
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findNearestExistingAncestor(targetPath: string): Promise<string | null> {
+  let current = targetPath;
+  while (true) {
+    if (await pathExists(current)) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+export class FileSandboxTool {
+  public readonly projectRoot: string;
+
+  public constructor(options: FileSandboxOptions) {
+    this.projectRoot = resolveProjectWorkspace(
+      options.workspaceRoot,
+      options.companySlug,
+      options.projectSlug,
+      options.layout ?? DEFAULT_WORKSPACE_LAYOUT,
+    );
+  }
+
+  public async ensureProjectDir(): Promise<string> {
+    try {
+      await mkdir(this.projectRoot, { recursive: true });
+    } catch (error: unknown) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined;
+      if (code === 'ENOENT' || code === 'EINVAL') {
+        throw new FileSandboxError(
+          `Unable to create project directory "${this.projectRoot}". ` +
+            `Ensure the target drive exists or configure WORKSPACE_ROOT in apps/worker/.env.`,
+        );
+      }
+      throw error;
+    }
+    return this.projectRoot;
+  }
+
+  public async resolveSafePath(
+    inputPath: string,
+    options: ResolveSafePathOptions = {},
+  ): Promise<string> {
+    const allowRoot = options.allowRoot ?? false;
+
+    if (inputPath.includes('\0')) {
+      throw new FileSandboxError('Invalid path: null bytes are not allowed.');
+    }
+
+    const trimmed = inputPath.trim();
+    if (trimmed.length === 0) {
+      if (allowRoot) {
+        return this.projectRoot;
+      }
+      throw new FileSandboxError('Invalid path: path must not be empty.');
+    }
+
+    const candidatePath = path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(this.projectRoot, trimmed);
+
+    if (!isPathInsideRoot(this.projectRoot, candidatePath, allowRoot)) {
+      throw new FileSandboxError(
+        `Sandbox violation: path "${inputPath}" escapes project root "${this.projectRoot}".`,
+      );
+    }
+
+    await this.assertNoSymlinkEscape(candidatePath, allowRoot);
+    return candidatePath;
+  }
+
+  public async readFile(relativePath: string): Promise<string> {
+    const safePath = await this.resolveSafePath(relativePath);
+    return readFile(safePath, 'utf8');
+  }
+
+  public async writeFile(relativePath: string, content: string): Promise<WriteFileResult> {
+    await this.ensureProjectDir();
+    const safePath = await this.resolveSafePath(relativePath);
+    await mkdir(path.dirname(safePath), { recursive: true });
+    await this.assertNoSymlinkEscape(safePath, false);
+
+    await writeFile(safePath, content, 'utf8');
+    return {
+      path: toPosixRelativePath(this.projectRoot, safePath),
+      bytesWritten: Buffer.byteLength(content, 'utf8'),
+    };
+  }
+
+  public async writeMarkdown(relativePath: string, content: string): Promise<WriteFileResult> {
+    if (!relativePath.trim().toLowerCase().endsWith('.md')) {
+      throw new FileSandboxError(
+        `Invalid markdown target "${relativePath}": writeMarkdown only allows ".md" files.`,
+      );
+    }
+    return this.writeFile(relativePath, content);
+  }
+
+  public async writeSql(relativePath: string, content: string): Promise<WriteFileResult> {
+    if (!relativePath.trim().toLowerCase().endsWith('.sql')) {
+      throw new FileSandboxError(
+        `Invalid SQL target "${relativePath}": writeSql only allows ".sql" files.`,
+      );
+    }
+    return this.writeFile(relativePath, content);
+  }
+
+  public async appendLog(logFileName: string, line: string): Promise<string> {
+    if (!logFileName.trim().toLowerCase().endsWith('.log')) {
+      throw new FileSandboxError(
+        `Invalid log target "${logFileName}": appendLog only allows ".log" files.`,
+      );
+    }
+    await this.ensureProjectDir();
+    const safePath = await this.resolveSafePath(logFileName);
+    await mkdir(path.dirname(safePath), { recursive: true });
+    await this.assertNoSymlinkEscape(safePath, false);
+
+    const payload = line.endsWith('\n') ? line : `${line}\n`;
+    await appendFile(safePath, payload, 'utf8');
+    return toPosixRelativePath(this.projectRoot, safePath);
+  }
+
+  public async exists(relativePath: string): Promise<boolean> {
+    const safePath = await this.resolveSafePath(relativePath);
+    return pathExists(safePath);
+  }
+
+  public async listFiles(relativeDir = '.'): Promise<string[]> {
+    const startDir = await this.resolveSafePath(relativeDir, { allowRoot: true });
+    if (!(await pathExists(startDir))) {
+      return [];
+    }
+
+    const collected: string[] = [];
+    await this.walkDirectory(startDir, collected);
+    return collected.sort();
+  }
+
+  private async walkDirectory(currentDir: string, collected: string[]): Promise<void> {
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (IGNORED_DIRECTORIES.has(entry.name)) {
+        continue;
+      }
+
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          await this.assertNoSymlinkEscape(fullPath, false);
+        } catch {
+          continue;
+        }
+      }
+
+      if (entry.isDirectory()) {
+        await this.walkDirectory(fullPath, collected);
+      } else if (entry.isFile()) {
+        collected.push(toPosixRelativePath(this.projectRoot, fullPath));
+      }
+    }
+  }
+
+  private async assertNoSymlinkEscape(candidatePath: string, allowRoot: boolean): Promise<void> {
+    const rootExists = await pathExists(this.projectRoot);
+    if (!rootExists) {
+      return;
+    }
+
+    const realRoot = await realpath(this.projectRoot);
+    const nearestExisting = await findNearestExistingAncestor(candidatePath);
+    if (nearestExisting === null) {
+      return;
+    }
+
+    const existingStats = await lstat(nearestExisting);
+    const realExisting = await realpath(nearestExisting);
+    const allowExactRoot = allowRoot || nearestExisting === this.projectRoot;
+
+    if (!isPathInsideRoot(realRoot, realExisting, allowExactRoot)) {
+      throw new FileSandboxError(
+        `Symlink escape detected: "${candidatePath}" resolves outside sandbox "${realRoot}".`,
+      );
+    }
+
+    if (existingStats.isSymbolicLink() && nearestExisting === candidatePath) {
+      if (!isPathInsideRoot(realRoot, realExisting, allowRoot)) {
+        throw new FileSandboxError(
+          `Symlink escape detected: target "${candidatePath}" points outside sandbox.`,
+        );
+      }
+    }
+  }
+}

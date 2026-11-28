@@ -1,0 +1,121 @@
+import type {
+  AgentStepContext,
+  AgentStepHandler,
+  AgentStepResult,
+} from '../engine/orchestrator.js';
+import {
+  assertAgentToolAllowed,
+  parseStructuredLlmJson,
+  readNonEmptyString,
+} from './tool-guard.js';
+
+function ensureResponsiveViewportSpecs(markdown: string): string {
+  const hasDesktop = /1440\s*px/i.test(markdown);
+  const hasMobile = /390\s*px/i.test(markdown);
+
+  if (hasDesktop && hasMobile) {
+    return markdown;
+  }
+
+  const additions: string[] = ['', '## Responsive Viewport Rules (Required)'];
+  if (!hasDesktop) {
+    additions.push(
+      '- **Desktop (`1440px`):** Multi-column layout with balanced max-width container, visible navigation header, and structured grid spacing.',
+    );
+  }
+  if (!hasMobile) {
+    additions.push(
+      '- **Mobile (`390px`):** Single-column stacked layout, touch-friendly controls (>= 44px hit targets), zero horizontal overflow.',
+    );
+  }
+
+  return `${markdown.trimEnd()}\n${additions.join('\n')}\n`;
+}
+
+export class UiDesignerAgent implements AgentStepHandler {
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
+    assertAgentToolAllowed(context.agent, 'write_md', context.roleKey);
+
+    const agent = context.agent!;
+
+    const briefContent = (await context.sandbox.exists('BRIEF.md'))
+      ? await context.sandbox.readFile('BRIEF.md')
+      : `# ${context.project.title}\n\n${context.project.prompt}`;
+    const specContent = (await context.sandbox.exists('SPEC.md'))
+      ? await context.sandbox.readFile('SPEC.md')
+      : '';
+    const archContent = (await context.sandbox.exists('ARCHITECTURE.md'))
+      ? await context.sandbox.readFile('ARCHITECTURE.md')
+      : '';
+
+    const userPrompt = [
+      `Project: ${context.project.title}`,
+      '',
+      '### BRIEF.md',
+      briefContent,
+      specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
+      archContent.length > 0 ? `\n### ARCHITECTURE.md\n${archContent}` : '',
+      '',
+      'Respond with ONLY a valid JSON object matching:',
+      '{',
+      '  "designMarkdown": "<full DESIGN.md including Design Tokens (colors, typography, spacing, radius, shadows), Component & Layout Spec (navigation, empty/loading/error states, interactions), and explicit Responsive Rules for BOTH Desktop 1440px and Mobile 390px>",',
+      '  "summary": "<concise 1-2 sentence handoff summary for Frontend and Backend Dev>"',
+      '}',
+    ].join('\n');
+
+    const completion = await context.modelRouter.complete({
+      primaryModel: agent.primary_model,
+      fallbackModel: agent.fallback_model,
+      messages: [
+        { role: 'system', content: agent.system_prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      jsonMode: true,
+      temperature: 0.3,
+      maxTokens: 2_000,
+    });
+
+    await context.hybridContext.writeRawLog(context.sandbox, {
+      projectId: context.project.id,
+      nodeId: context.node.id,
+      roleKey: context.roleKey,
+      event: 'ui_designer_spec',
+      model: {
+        provider: completion.provider,
+        requestedModel: completion.requestedModel,
+        actualModel: completion.actualModel,
+        usedFallback: completion.usedFallback,
+        ...(completion.fallbackReason !== undefined
+          ? { fallbackReason: completion.fallbackReason }
+          : {}),
+        durationMs: completion.durationMs,
+      },
+      rawPrompt: userPrompt,
+      rawOutput: completion.content,
+    });
+
+    const parsed = parseStructuredLlmJson(completion.content);
+    const rawDesignMarkdown =
+      (parsed !== null ? readNonEmptyString(parsed, 'designMarkdown') : undefined) ??
+      [
+        `# UI/UX Design Specification — ${context.project.title}`,
+        '',
+        completion.content.trim() || 'Minimalist dark mode design tokens and layout specification.',
+      ].join('\n');
+
+    const designMarkdown = ensureResponsiveViewportSpecs(rawDesignMarkdown);
+
+    await context.sandbox.writeMarkdown('DESIGN.md', designMarkdown);
+
+    const summary =
+      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
+      `UI/UX Designer generated DESIGN.md with tokens and 1440px/390px responsive rules for "${context.project.title}".`;
+
+    return {
+      decision: 'next',
+      summary,
+      stepStatus: 'completed',
+    };
+  }
+}
