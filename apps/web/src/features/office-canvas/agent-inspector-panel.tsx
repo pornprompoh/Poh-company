@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Crosshair,
   Gamepad2,
   Pencil,
   X,
@@ -26,7 +25,6 @@ export interface AgentInspectorPanelProps {
   readonly recentMessages: readonly ProjectMessage[];
   readonly currentIndex: number;
   readonly totalAgents: number;
-  readonly onFocus: () => void;
   readonly onControl?: (agent: Agent) => void;
   readonly onEdit?: (agent: Agent) => void;
   readonly onClose: () => void;
@@ -80,7 +78,6 @@ export function AgentInspectorPanel({
   recentMessages,
   currentIndex,
   totalAgents,
-  onFocus,
   onControl,
   onEdit,
   onClose,
@@ -175,16 +172,6 @@ export function AgentInspectorPanel({
               <span>Control</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={onFocus}
-            title="Focus camera on agent"
-            aria-label="Focus camera on agent"
-            className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-          >
-            <Crosshair className="h-3.5 w-3.5" />
-          </button>
 
           {onEdit !== undefined && (
             <button

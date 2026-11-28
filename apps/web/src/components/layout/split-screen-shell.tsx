@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { type CSSProperties, type ReactNode, useRef, useState } from 'react';
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSplitPane } from '@/components/layout/use-split-pane';
 import { cn } from '@/lib/utils';
 
@@ -12,6 +12,7 @@ export interface SplitScreenShellProps {
   readonly panelLabel?: string;
   readonly storageKey?: string;
   readonly defaultRightWidthPx?: number;
+  readonly toggleCollapseSignal?: number;
   readonly onPanelCollapsedChange?: (collapsed: boolean) => void;
 }
 
@@ -24,10 +25,12 @@ export function SplitScreenShell({
   panelLabel = 'Control',
   storageKey,
   defaultRightWidthPx,
+  toggleCollapseSignal = 0,
   onPanelCollapsedChange,
 }: SplitScreenShellProps) {
   const [mobilePane, setMobilePane] = useState<'stage' | 'panel'>('stage');
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledToggleSignalRef = useRef(toggleCollapseSignal);
 
   const {
     effectiveRightWidthPx,
@@ -38,6 +41,7 @@ export function SplitScreenShell({
     isSnapCollapseHint,
     collapse,
     expand,
+    toggleCollapsed,
     handleSeparatorPointerDown,
     handleSeparatorDoubleClick,
     handleSeparatorKeyDown,
@@ -47,6 +51,13 @@ export function SplitScreenShell({
     defaultRightWidthPx,
     onCollapsedChange: onPanelCollapsedChange,
   });
+
+  useEffect(() => {
+    if (toggleCollapseSignal !== lastHandledToggleSignalRef.current) {
+      lastHandledToggleSignalRef.current = toggleCollapseSignal;
+      toggleCollapsed();
+    }
+  }, [toggleCollapseSignal, toggleCollapsed]);
 
   const panelStyle = {
     '--split-panel-width': `${isCollapsed ? 0 : effectiveRightWidthPx}px`,

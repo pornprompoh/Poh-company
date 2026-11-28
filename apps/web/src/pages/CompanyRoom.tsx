@@ -28,14 +28,32 @@ import {
   useProjectMessages,
   type CreateProjectInput,
 } from '@/features/chat-feed';
+import {
+  CommandPalette,
+  useRoomShortcuts,
+  type CommandPaletteItem,
+} from '@/features/command-bar';
 import { NodeEditorOverlay } from '@/features/node-editor';
 import {
+  DEFAULT_OFFICE_THEME_ID,
+  OFFICE_THEMES,
   OfficeCanvas,
   type FloorSurfaceKind,
+  type LightingMode,
+  type OfficeCanvasHandle,
+  type OfficeCanvasStateSnapshot,
   type OfficeThemeId,
 } from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
-import { attachSoundFxListener, soundFxController } from '@/features/sound-fx';
+import {
+  BGM_TRACK_CATALOG,
+  attachSoundFxListener,
+  bgmPlayer,
+  soundFxController,
+  toggleSoundEnabled,
+  updateSoundPreferences,
+  useSoundPreferences,
+} from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -122,10 +140,21 @@ export function CompanyRoom() {
   const [company, setCompany] = useState<Company | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [panelToggleSignal, setPanelToggleSignal] = useState(0);
   const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
   const [agentRefreshToken, setAgentRefreshToken] = useState(0);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [sideTab, setSideTab] = useState<'feed' | 'preview'>('feed');
+  const [officeSnapshot, setOfficeSnapshot] = useState<OfficeCanvasStateSnapshot>({
+    activeThemeId: DEFAULT_OFFICE_THEME_ID,
+    lightingMode: 'auto',
+    autoDirectorEnabled: false,
+    isControllingAgent: false,
+    orderedAgents: [],
+  });
+  const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
+  const soundPrefs = useSoundPreferences();
 
   const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
   const { workers, availability } = useWorkersRealtime();
@@ -374,8 +403,190 @@ export function CompanyRoom() {
     [updateAgent],
   );
 
+  const handleToggleMasterMuteShortcut = useCallback((): void => {
+    const nextEnabled = toggleSoundEnabled();
+    if (nextEnabled) {
+      void bgmPlayer.unlock();
+      void soundFxController.play('ui:toggle', { bypassCooldown: true });
+    }
+  }, []);
+
+  const handleToggleChatPanelShortcut = useCallback((): void => {
+    setPanelToggleSignal((sig) => sig + 1);
+  }, []);
+
+  const handleToggleCommandPalette = useCallback((): void => {
+    void soundFxController.play('ui:click');
+    setCommandPaletteOpen((open) => !open);
+  }, []);
+
+  const handleFocusAgentShortcut = useCallback((zeroBasedIndex: number): void => {
+    officeCanvasRef.current?.focusAgentByPipelineIndex(zeroBasedIndex);
+  }, []);
+
+  useRoomShortcuts({
+    isCommandPaletteOpen: commandPaletteOpen,
+    isControllingAgent: officeSnapshot.isControllingAgent,
+    onToggleCommandPalette: handleToggleCommandPalette,
+    onToggleChatPanel: handleToggleChatPanelShortcut,
+    onToggleMasterMute: handleToggleMasterMuteShortcut,
+    onFocusAgentIndex: handleFocusAgentShortcut,
+  });
+
+  const commandPaletteItems = useMemo<readonly CommandPaletteItem[]>(() => {
+    const items: CommandPaletteItem[] = [
+      // 1. Quick Actions
+      {
+        id: 'action:toggle-panel',
+        group: 'Quick Actions',
+        label: 'Toggle Chat / Control Panel',
+        keywords: 'collapse expand split pane sidebar feed',
+        shortcut: 'Ctrl+B',
+        onSelect: handleToggleChatPanelShortcut,
+      },
+      {
+        id: 'action:toggle-sound',
+        group: 'Quick Actions',
+        label: soundPrefs.enabled ? 'Mute All Audio (SFX & BGM)' : 'Enable All Audio (SFX & BGM)',
+        keywords: 'sound volume mute unmute audio',
+        shortcut: 'M',
+        active: soundPrefs.enabled,
+        onSelect: handleToggleMasterMuteShortcut,
+      },
+      {
+        id: 'action:toggle-director',
+        group: 'Quick Actions',
+        label: officeSnapshot.autoDirectorEnabled
+          ? 'Disable Auto-Director Camera'
+          : 'Enable Auto-Director Camera (Follow Action)',
+        keywords: 'camera follow director broadcast track',
+        active: officeSnapshot.autoDirectorEnabled,
+        onSelect: () => officeCanvasRef.current?.toggleAutoDirector(),
+      },
+      {
+        id: 'action:toggle-workflow',
+        group: 'Quick Actions',
+        label: workflowOverlayOpen ? 'Close Workflow Node Editor' : 'Open Workflow Node Editor',
+        keywords: 'graph nodes edges workflow pipeline',
+        active: workflowOverlayOpen,
+        onSelect: () => {
+          void soundFxController.play('ui:click');
+          setWorkflowOverlayOpen((open) => !open);
+        },
+      },
+      {
+        id: 'action:reset-camera',
+        group: 'Quick Actions',
+        label: 'Reset Camera Overview',
+        keywords: 'zoom fit view center map reset',
+        onSelect: () => officeCanvasRef.current?.resetCameraOverview(),
+      },
+    ];
+
+    // 2. Base Themes
+    for (const theme of OFFICE_THEMES) {
+      items.push({
+        id: `theme:${theme.id}`,
+        group: 'Base Themes',
+        label: `Theme: ${theme.name}`,
+        keywords: `base theme skin ${theme.id} ${theme.tagline}`,
+        dotColor: theme.previewSwatches[2],
+        active: officeSnapshot.activeThemeId === theme.id,
+        onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
+      });
+    }
+
+    // 3. Lighting
+    const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
+      { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
+      { mode: 'day', label: 'Lighting: Day' },
+      { mode: 'night', label: 'Lighting: Night' },
+    ];
+    for (const entry of lightingEntries) {
+      items.push({
+        id: `lighting:${entry.mode}`,
+        group: 'Lighting',
+        label: entry.label,
+        keywords: `light sun moon day night auto ${entry.mode}`,
+        active: officeSnapshot.lightingMode === entry.mode,
+        onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
+      });
+    }
+
+    // 4. Background Music (BGM)
+    items.push({
+      id: 'bgm:toggle',
+      group: 'Background Music',
+      label: soundPrefs.bgmEnabled ? 'Pause Background Music (BGM)' : 'Play Background Music (BGM)',
+      keywords: 'music bgm audio toggle play pause',
+      active: soundPrefs.bgmEnabled,
+      onSelect: () => {
+        const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+        if (next.enabled && next.bgmEnabled) {
+          void bgmPlayer.unlock();
+        }
+        void soundFxController.play('ui:click');
+      },
+    });
+    for (const track of BGM_TRACK_CATALOG) {
+      items.push({
+        id: `bgm:${track.id}`,
+        group: 'Background Music',
+        label: `Music: ${track.title}`,
+        keywords: `bgm track music lofi synth ${track.mood}`,
+        dotColor: track.accentHex,
+        active: soundPrefs.bgmTrackId === track.id,
+        onSelect: () => {
+          void bgmPlayer.unlock();
+          updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+          void soundFxController.play('ui:click');
+        },
+      });
+    }
+
+    // 5. Agents (Focus & Control)
+    officeSnapshot.orderedAgents.forEach((agent, idx) => {
+      const color = agent.sprite_config.color ?? '#38bdf8';
+      items.push({
+        id: `focus:${agent.id}`,
+        group: 'Focus Agent',
+        label: `Focus: ${agent.name}`,
+        keywords: `agent focus camera inspect ${agent.role_key}`,
+        dotColor: color,
+        ...(idx < 9 ? { shortcut: String(idx + 1) } : {}),
+        onSelect: () => officeCanvasRef.current?.focusAgentById(agent.id),
+      });
+    });
+
+    for (const agent of officeSnapshot.orderedAgents) {
+      const color = agent.sprite_config.color ?? '#34d399';
+      items.push({
+        id: `control:${agent.id}`,
+        group: 'Control Character',
+        label: `Control: ${agent.name}`,
+        keywords: `agent control walk wasd play ${agent.role_key}`,
+        dotColor: color,
+        onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
+      });
+    }
+
+    return items;
+  }, [
+    handleToggleChatPanelShortcut,
+    handleToggleMasterMuteShortcut,
+    officeSnapshot.activeThemeId,
+    officeSnapshot.autoDirectorEnabled,
+    officeSnapshot.lightingMode,
+    officeSnapshot.orderedAgents,
+    soundPrefs.bgmEnabled,
+    soundPrefs.bgmTrackId,
+    soundPrefs.enabled,
+    workflowOverlayOpen,
+  ]);
+
   const officeStageSlot = (
     <OfficeCanvas
+      ref={officeCanvasRef}
       key={officeSyncVersion}
       companyId={company?.id}
       companyDomainType={company?.domain_type}
@@ -393,6 +604,7 @@ export function CompanyRoom() {
       onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
       onFootstepSurface={handleOfficeFootstepSurface}
       onInteractSound={handleOfficeInteractSound}
+      onStateSnapshot={setOfficeSnapshot}
     />
   );
 
@@ -493,7 +705,14 @@ export function CompanyRoom() {
         stageLabel="Office"
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
         storageKey="poh-company:room-split-pane"
+        toggleCollapseSignal={panelToggleSignal}
         onPanelCollapsedChange={handlePanelCollapsedChange}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        items={commandPaletteItems}
+        onClose={() => setCommandPaletteOpen(false)}
       />
 
       <AgentFormDrawer

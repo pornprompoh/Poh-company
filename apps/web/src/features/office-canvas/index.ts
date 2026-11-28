@@ -13,6 +13,10 @@ export {
 } from '@/features/office-canvas/agent-player-controller';
 export { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
 export {
+  AutoDirectorButton,
+  type AutoDirectorButtonProps,
+} from '@/features/office-canvas/auto-director-button';
+export {
   BoardSummaryModal,
   type BoardSummaryModalProps,
 } from '@/features/office-canvas/board-summary-modal';
@@ -43,7 +47,18 @@ export {
   LightingModeSwitcher,
   type LightingModeSwitcherProps,
 } from '@/features/office-canvas/lighting-mode-switcher';
-export { OfficeCanvas, type OfficeCanvasProps } from '@/features/office-canvas/office-canvas';
+export {
+  OfficeCanvas,
+  type OfficeCanvasHandle,
+  type OfficeCanvasProps,
+  type OfficeCanvasStateSnapshot,
+} from '@/features/office-canvas/office-canvas';
+export {
+  PIPELINE_ROLE_ORDER,
+  PipelineProgressBar,
+  sortEntitiesByPipelineOrder,
+  type PipelineProgressBarProps,
+} from '@/features/office-canvas/pipeline-progress-bar';
 export {
   ZONED_OFFICE_FLOORPLAN,
   classifyFloorTileKind,

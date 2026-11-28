@@ -97,6 +97,8 @@ export interface OfficeSceneOptions {
   readonly floorplan?: OfficeFloorplan;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
   readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
+  readonly onAutoDirectorChange?: (enabled: boolean) => void;
+  readonly onVisualStatesChange?: (states: Readonly<Record<string, AgentVisualState>>) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
@@ -136,6 +138,8 @@ export class OfficeScene {
   private readonly floorplan: OfficeFloorplan;
   private readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
   private readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
+  private readonly onAutoDirectorChange?: (enabled: boolean) => void;
+  private readonly onVisualStatesChange?: (states: Readonly<Record<string, AgentVisualState>>) => void;
   private readonly onDoorSound?: (action: 'open' | 'close') => void;
   private readonly onHandoffReceiveSound?: () => void;
   private readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
@@ -193,6 +197,9 @@ export class OfficeScene {
   private hasFittedCameraOnce = false;
   private selectedAgentId: string | null = null;
   private hoveredAgentId: string | null = null;
+  private autoDirectorEnabled = false;
+  private autoDirectorWasTracking = false;
+  private lastEmittedVisualStateSig = '';
 
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
@@ -201,6 +208,8 @@ export class OfficeScene {
     this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
     this.onControlStateChange = options.onControlStateChange;
+    this.onAutoDirectorChange = options.onAutoDirectorChange;
+    this.onVisualStatesChange = options.onVisualStatesChange;
     this.onDoorSound = options.onDoorSound;
     this.onHandoffReceiveSound = options.onHandoffReceiveSound;
     this.onFootstepSurface = options.onFootstepSurface;
@@ -343,6 +352,11 @@ export class OfficeScene {
     this.camera = new CameraController({
       hostElement: this.host,
       worldContainer: this.worldContainer,
+      onManualPanStart: () => {
+        if (this.autoDirectorEnabled) {
+          this.setAutoDirectorEnabled(false);
+        }
+      },
     });
 
     this.unsubscribeBus = this.eventBus.onAny((event, payload) => {
@@ -375,7 +389,10 @@ export class OfficeScene {
     }
   }
 
-  public selectAgent(agentId: string | null): void {
+  public selectAgent(
+    agentId: string | null,
+    options?: { readonly focusCamera?: boolean },
+  ): void {
     if (this.selectedAgentId !== null && this.selectedAgentId !== agentId) {
       this.spritesById.get(this.selectedAgentId)?.setSelected(false);
     }
@@ -400,6 +417,13 @@ export class OfficeScene {
       state: sprite.getState(),
       lastMessage: sprite.getLastMessage(),
     });
+
+    if (options?.focusCamera !== false) {
+      if (this.autoDirectorEnabled) {
+        this.setAutoDirectorEnabled(false);
+      }
+      this.focusAgent(agentId, { inspectorOpen: true });
+    }
   }
 
   public focusAgent(agentId: string, options?: { readonly inspectorOpen?: boolean }): void {
@@ -413,7 +437,7 @@ export class OfficeScene {
     const offsetX = options?.inspectorOpen && viewportWidth >= 680 ? 110 : 0;
 
     this.camera.focusOnPoint(target.x, target.y, {
-      targetScale: Math.max(this.camera.getScale(), 1.15),
+      targetScale: Math.max(this.camera.getScale(), 1.25),
       offsetX,
       offsetY: -12,
     });
@@ -425,6 +449,9 @@ export class OfficeScene {
       return false;
     }
 
+    if (this.autoDirectorEnabled) {
+      this.setAutoDirectorEnabled(false);
+    }
     this.idleBreakScheduler.cancelAgentBreakForControl(agentId);
     this.pendingControlledHandoff = null;
     this.selectAgent(null);
@@ -437,6 +464,19 @@ export class OfficeScene {
       });
     }
     return started;
+  }
+
+  public setAutoDirectorEnabled(enabled: boolean): void {
+    if (this.autoDirectorEnabled === enabled) {
+      return;
+    }
+    this.autoDirectorEnabled = enabled;
+    this.autoDirectorWasTracking = false;
+
+    if (!enabled && !this.playerController.isControlling()) {
+      this.camera?.clearFollowTarget();
+    }
+    this.onAutoDirectorChange?.(enabled);
   }
 
   public setLightingMode(mode: LightingMode): void {
@@ -1508,6 +1548,33 @@ export class OfficeScene {
     if (controlledSprite !== undefined) {
       const focusPt = controlledSprite.getWorldFocusPoint();
       this.camera?.setFollowTarget(focusPt.x, focusPt.y);
+    } else if (this.autoDirectorEnabled) {
+      // Auto-Director priority: walk_handoff -> alert -> working -> smooth return to overview
+      let directorTarget: AgentSprite | null = null;
+      let directorPriority = 0;
+
+      for (const sprite of this.spritesById.values()) {
+        const st = sprite.getState();
+        const prio =
+          st === 'walk_handoff' ? 3 : st === 'alert' ? 2 : st === 'working' ? 1 : 0;
+        if (prio > directorPriority) {
+          directorPriority = prio;
+          directorTarget = sprite;
+        }
+      }
+
+      if (directorTarget !== null && this.camera !== null) {
+        this.autoDirectorWasTracking = true;
+        const focusPt = directorTarget.getWorldFocusPoint();
+        this.camera.setFollowTarget(focusPt.x, focusPt.y, {
+          targetScale: Math.max(this.camera.getScale(), 1.12),
+          lerpRate: 4.2,
+          allowManualPanBreak: true,
+        });
+      } else if (this.autoDirectorWasTracking) {
+        this.autoDirectorWasTracking = false;
+        this.camera?.animateToOverview();
+      }
     }
 
     this.camera?.tick(deltaSec);
@@ -1627,7 +1694,27 @@ export class OfficeScene {
     );
     this.interactionPromptLayer.tick(deltaSec);
     this.renderFxLayer(deltaSec);
+    this.emitVisualStatesIfChanged();
   };
+
+  private emitVisualStatesIfChanged(): void {
+    if (this.onVisualStatesChange === undefined) {
+      return;
+    }
+
+    const parts: string[] = [];
+    const snapshot: Record<string, AgentVisualState> = {};
+    for (const [id, sprite] of this.spritesById.entries()) {
+      const state = sprite.getState();
+      snapshot[id] = state;
+      parts.push(`${id}:${state}`);
+    }
+    const sig = parts.join('|');
+    if (sig !== this.lastEmittedVisualStateSig) {
+      this.lastEmittedVisualStateSig = sig;
+      this.onVisualStatesChange(snapshot);
+    }
+  }
 
   private renderFxLayer(deltaSec: number): void {
     if (this.fxGraphics === null) {
