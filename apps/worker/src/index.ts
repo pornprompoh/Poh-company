@@ -16,6 +16,8 @@ import { CrashRecoveryService } from './engine/crash-recovery.js';
 import { HybridContextService } from './engine/hybrid-context.js';
 import { Orchestrator } from './engine/orchestrator.js';
 import { PauseController } from './engine/pause-controller.js';
+import { DiscordWebhookNotifier } from './extensions/discord-webhook.notifier.js';
+import { NoopPreviewTunnelProvider } from './extensions/preview-tunnel.interface.js';
 import { ModelRouter } from './llm/model-router.js';
 import { OllamaClient } from './llm/ollama-client.js';
 import { RateLimiter } from './llm/rate-limiter.js';
@@ -64,6 +66,17 @@ async function main(): Promise<void> {
   const githubPrTool = new GithubPrTool({
     ...(env.github.token !== undefined ? { token: env.github.token } : {}),
   });
+  const notifier = new DiscordWebhookNotifier({
+    ...(env.discordWebhookUrl !== undefined ? { webhookUrl: env.discordWebhookUrl } : {}),
+  });
+  const previewTunnel = new NoopPreviewTunnelProvider();
+
+  if (notifier.isEnabled()) {
+    console.info('[worker] Discord webhook notifications: enabled');
+  }
+  console.info(
+    `[worker] Max concurrency: ${env.maxConcurrency} | Preview tunnel: ${previewTunnel.name}${env.cloudflareTunnelEnabled ? ' (configured)' : ''}`,
+  );
 
   // Non-blocking startup cleanup for screenshots older than 7 days
   void storageCleanerTool
@@ -117,6 +130,9 @@ async function main(): Promise<void> {
     storageCleanerTool,
     gitManagerTool,
     githubPrTool,
+    notifier,
+    previewTunnel,
+    maxConcurrency: env.maxConcurrency,
     supabase,
   });
 
@@ -149,6 +165,7 @@ async function main(): Promise<void> {
       try {
         await orchestrator.stop();
         await pauseController.stop();
+        await previewTunnel.closeAll();
         await processManager.killAll();
         await hybridContext.close();
         await heartbeat.stop();

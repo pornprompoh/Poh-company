@@ -13,7 +13,10 @@ import { DeleteProjectDialog } from '@/features/chat-feed/delete-project-dialog'
 import { ProjectPromptBar, type PromptBarMode } from '@/features/chat-feed/project-prompt-bar';
 import { QueueStatusPill } from '@/features/chat-feed/queue-status-pill';
 import type { CreateProjectInput } from '@/features/chat-feed/use-company-projects';
-import { useProjectMessages } from '@/features/chat-feed/use-project-messages';
+import {
+  useProjectMessages,
+  type UseProjectMessagesResult,
+} from '@/features/chat-feed/use-project-messages';
 
 const NEW_PROJECT_OPTION_VALUE = '__new_project__';
 
@@ -33,6 +36,7 @@ export interface ChatFeedPanelProps {
   readonly onPauseProject: (project: Project) => Promise<void>;
   readonly onResumeProject: (project: Project) => Promise<void>;
   readonly onDeleteProject: (project: Project) => Promise<void>;
+  readonly prefetchedMessages?: UseProjectMessagesResult;
 }
 
 function getStatusBadgeVariant(status: ProjectStatus): 'online' | 'stale' | 'secondary' {
@@ -61,6 +65,7 @@ export function ChatFeedPanel({
   onPauseProject,
   onResumeProject,
   onDeleteProject,
+  prefetchedMessages,
 }: ChatFeedPanelProps) {
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
 
@@ -74,10 +79,15 @@ export function ChatFeedPanel({
   const activeQueuePosition =
     activeProject !== null ? (queuePositionMap.get(activeProject.id) ?? null) : null;
 
-  // Clear visible messages when composing a new project without touching stored history
-  const { messages, loading: messagesLoading, error: messagesError } = useProjectMessages(
-    activeProject?.id ?? null,
+  // Reuse parent-fetched project messages when provided to avoid duplicate Supabase queries
+  const fallbackMessages = useProjectMessages(
+    prefetchedMessages === undefined ? (activeProject?.id ?? null) : null,
   );
+  const resolvedMessages =
+    activeProject === null
+      ? { messages: [], loading: false, error: null }
+      : (prefetchedMessages ?? fallbackMessages);
+  const { messages, loading: messagesLoading, error: messagesError } = resolvedMessages;
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);

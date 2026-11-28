@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "sampleRate": 22050,
+  "tracks": [
+    {
+      "id": "studio-focus",
+      "title": "Studio Focus",
+      "mood": "Chill 16-bit Tech Lo-Fi",
+      "bpm": 96,
+      "bars": 8,
+      "durationSec": 20,
+      "file": "studio-focus.wav"
+    },
+    {
+      "id": "neon-nightshift",
+      "title": "Neon Nightshift",
+      "mood": "Smooth Synthwave Night",
+      "bpm": 100,
+      "bars": 8,
+      "durationSec": 19.2,
+      "file": "neon-nightshift.wav"
+    },
+    {
+      "id": "warm-coffee-loft",
+      "title": "Warm Coffee Loft",
+      "mood": "Cozy Warm Lo-Fi",
+      "bpm": 84,
+      "bars": 8,
+      "durationSec": 22.86,
+      "file": "warm-coffee-loft.wav"
+    }
+  ]
+}

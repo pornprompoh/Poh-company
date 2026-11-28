@@ -5,19 +5,82 @@ import type {
   ClientEventType,
   DeskPosition,
 } from '@poh-company/shared';
-import { Application, Container, Graphics, type Ticker } from 'pixi.js';
+import {
+  Application,
+  Container,
+  Graphics,
+  Rectangle,
+  Sprite,
+  Text,
+  TextStyle,
+  type FederatedPointerEvent,
+  type PointData,
+  type Texture,
+  type Ticker,
+} from 'pixi.js';
 import type { ClientEventBus } from '@/core/event-bus';
+import {
+  AgentPlayerController,
+  type ControlSessionSnapshot,
+} from '@/features/office-canvas/agent-player-controller';
 import { AgentSprite } from '@/features/office-canvas/agent-sprite';
+import { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
 import { CameraController } from '@/features/office-canvas/camera-controller';
+import {
+  DayNightLighting,
+  type LightingMode,
+} from '@/features/office-canvas/day-night-lighting';
+import { DoorSprite, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+import { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
+import { IdleBreakScheduler } from '@/features/office-canvas/idle-break-scheduler';
+import { InteractionPromptLayer } from '@/features/office-canvas/interaction-prompt-layer';
 import {
   TILE_HEIGHT,
   TILE_WIDTH,
-  computeGridBounds,
   computeIsoDepth,
   computeWorldScreenBounds,
   gridToIso,
+  isoToGrid,
+  type GridBounds,
+  type IsoPoint,
   type WorldScreenBounds,
 } from '@/features/office-canvas/isometric-math';
+import {
+  ZONED_OFFICE_FLOORPLAN,
+  classifyFloorTileKind,
+  computeCorridorWaypoints,
+  resolveAgentSeatOnFloorplan,
+  type FloorplanPartitionSegment,
+  type FloorplanPropPlacement,
+  type OfficeFloorplan,
+  type ResolvedAgentSeat,
+} from '@/features/office-canvas/office-floorplan';
+import {
+  COWORKER_BUMP_RADIUS_TILES,
+  findNearestInteractionTarget,
+  pickCoworkerGreeting,
+  resolveFloorSurface,
+  type BoardTargetInfo,
+  type CoworkerCandidate,
+  type FloorSurfaceKind,
+  type InteractionTarget,
+} from '@/features/office-canvas/office-interaction';
+import {
+  DEFAULT_OFFICE_THEME_ID,
+  parseCssHexToNumber,
+  type OfficeThemeId,
+} from '@/features/office-canvas/office-theme-registry';
+import {
+  OfficeWalkability,
+  type DeskObstacle,
+} from '@/features/office-canvas/office-walkability';
+import {
+  loadOfficeAssetBundle,
+  loadThemeAssetsOnly,
+  type LoadedOfficeAssetBundle,
+  type LoadedThemeAssets,
+} from '@/features/office-canvas/pixel-asset-loader';
+import { SpeechBubbleLayer } from '@/features/office-canvas/speech-bubble-layer';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
 
 export interface SelectedAgentInfo {
@@ -29,14 +92,33 @@ export interface SelectedAgentInfo {
 export interface OfficeSceneOptions {
   readonly hostElement: HTMLElement;
   readonly eventBus: ClientEventBus;
+  readonly themeId?: OfficeThemeId;
+  readonly lightingMode?: LightingMode;
+  readonly floorplan?: OfficeFloorplan;
   readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
+  readonly onAutoDirectorChange?: (enabled: boolean) => void;
+  readonly onVisualStatesChange?: (states: Readonly<Record<string, AgentVisualState>>) => void;
+  readonly onDoorSound?: (action: 'open' | 'close') => void;
+  readonly onHandoffReceiveSound?: () => void;
+  readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
+  readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
 }
 
 interface DeskVisual {
   readonly agentId: string;
   readonly position: DeskPosition;
+  readonly isCeoExecutiveDesk: boolean;
   readonly container: Container;
-  readonly screenGlow: Graphics;
+  readonly deskSprite: Sprite | null;
+  readonly fallbackScreenGlow: Graphics | null;
+  lastRenderedState: AgentVisualState;
+}
+
+interface ThemeSwappableEntitySprite {
+  readonly sprite: Sprite;
+  readonly resolveTexture: (theme: LoadedThemeAssets) => Texture | null;
 }
 
 interface ActiveRipple {
@@ -47,34 +129,159 @@ interface ActiveRipple {
   readonly durationSec: number;
 }
 
+const WALL_BASE_MIDPOINT_ANCHOR_Y = 81 / 96;
+const LOW_PARTITION_BASE_MIDPOINT_ANCHOR_Y = 49 / 64;
+
 export class OfficeScene {
   private readonly host: HTMLElement;
   private readonly eventBus: ClientEventBus;
+  private readonly floorplan: OfficeFloorplan;
   private readonly onAgentSelect?: (info: SelectedAgentInfo | null) => void;
+  private readonly onControlStateChange?: (snapshot: ControlSessionSnapshot) => void;
+  private readonly onAutoDirectorChange?: (enabled: boolean) => void;
+  private readonly onVisualStatesChange?: (states: Readonly<Record<string, AgentVisualState>>) => void;
+  private readonly onDoorSound?: (action: 'open' | 'close') => void;
+  private readonly onHandoffReceiveSound?: () => void;
+  private readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
+  private readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  private readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
+  private readonly playerController: AgentPlayerController;
+  private readonly idleBreakScheduler: IdleBreakScheduler;
+  private readonly dayNightLighting: DayNightLighting;
+  private readonly ambientFxLayer: AmbientFxLayer;
+  private readonly footstepDustLayer: FootstepDustLayer;
+  private readonly speechBubbleLayer: SpeechBubbleLayer;
+  private readonly interactionPromptLayer: InteractionPromptLayer;
+  private readonly coworkerBumpCooldownById = new Map<string, number>();
+  private readonly npcDustTrackById = new Map<
+    string,
+    { lastX: number; lastY: number; strideAcc: number }
+  >();
+  private activeInteractionTarget: InteractionTarget | null = null;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
   private floorLayer: Container | null = null;
+  private wallLayer: Container | null = null;
   private entityLayer: Container | null = null;
-  private fxLayer: Graphics | null = null;
+  private fxLayer: Container | null = null;
+  private fxGraphics: Graphics | null = null;
+  private overlayLabelLayer: Container | null = null;
+
   private camera: CameraController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private walkability: OfficeWalkability;
+  private pendingControlledHandoff: {
+    readonly senderAgentId: string;
+    readonly targetAgentId: string;
+    readonly message?: string;
+  } | null = null;
 
   private readonly spritesById = new Map<string, AgentSprite>();
   private readonly spritesByRoleKey = new Map<string, AgentSprite>();
+  private readonly seatsByAgentId = new Map<string, ResolvedAgentSeat>();
   private readonly desksById = new Map<string, DeskVisual>();
+  private readonly doors: DoorSprite[] = [];
+  private readonly architectureSprites: ThemeSwappableEntitySprite[] = [];
   private readonly ripples: ActiveRipple[] = [];
 
   private unsubscribeBus: (() => void) | null = null;
   private worldBounds: WorldScreenBounds | null = null;
   private pendingEntities: readonly OfficeAgentEntity[] = [];
+  private activeThemeId: OfficeThemeId;
+  private loadedAssets: LoadedOfficeAssetBundle | null = null;
+  private assetLoadGeneration = 0;
+  private themeSwapRequestId = 0;
   private isInitialized = false;
   private isDestroyed = false;
+  private hasFittedCameraOnce = false;
+  private selectedAgentId: string | null = null;
+  private hoveredAgentId: string | null = null;
+  private autoDirectorEnabled = false;
+  private autoDirectorWasTracking = false;
+  private lastEmittedVisualStateSig = '';
 
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
     this.eventBus = options.eventBus;
+    this.floorplan = options.floorplan ?? ZONED_OFFICE_FLOORPLAN;
+    this.activeThemeId = options.themeId ?? DEFAULT_OFFICE_THEME_ID;
     this.onAgentSelect = options.onAgentSelect;
+    this.onControlStateChange = options.onControlStateChange;
+    this.onAutoDirectorChange = options.onAutoDirectorChange;
+    this.onVisualStatesChange = options.onVisualStatesChange;
+    this.onDoorSound = options.onDoorSound;
+    this.onHandoffReceiveSound = options.onHandoffReceiveSound;
+    this.onFootstepSurface = options.onFootstepSurface;
+    this.onInteractSound = options.onInteractSound;
+    this.onOpenBoardSummary = options.onOpenBoardSummary;
+    this.walkability = new OfficeWalkability(this.floorplan);
+    this.dayNightLighting = new DayNightLighting(
+      this.floorplan,
+      options.lightingMode ?? 'auto',
+    );
+    this.ambientFxLayer = new AmbientFxLayer(this.floorplan, this.activeThemeId);
+    this.footstepDustLayer = new FootstepDustLayer(this.activeThemeId);
+    this.speechBubbleLayer = new SpeechBubbleLayer();
+    this.interactionPromptLayer = new InteractionPromptLayer();
+    this.idleBreakScheduler = new IdleBreakScheduler({
+      floorplan: this.floorplan,
+      getWalkability: () => this.walkability,
+      getAllTargets: () => Array.from(this.spritesById.values()),
+      resolveTarget: (agentId) => this.spritesById.get(agentId),
+      onBreakBubble: (agentId, text) => {
+        const sprite = this.spritesById.get(agentId);
+        this.speechBubbleLayer.showBubble({
+          agentId,
+          text,
+          accentColor: sprite?.getAccentColorNumber() ?? 0x94a3b8,
+          durationSec: 2.3,
+        });
+      },
+      onClearBubble: (agentId) => {
+        this.speechBubbleLayer.clearBubble(agentId);
+      },
+    });
+    this.playerController = new AgentPlayerController({
+      resolveTarget: (agentId) => this.spritesById.get(agentId),
+      getWalkability: () => this.walkability,
+      onSessionChange: (snapshot) => {
+        this.onControlStateChange?.(snapshot);
+      },
+      onControlCompleted: (agentId) => {
+        this.activeInteractionTarget = null;
+        this.interactionPromptLayer.setTarget(null);
+        this.camera?.clearFollowTarget();
+        this.camera?.animateToOverview();
+        const queuedHandoff = this.pendingControlledHandoff;
+        if (queuedHandoff !== null && queuedHandoff.senderAgentId === agentId) {
+          this.pendingControlledHandoff = null;
+          this.executeHandoffWalk(
+            queuedHandoff.senderAgentId,
+            queuedHandoff.targetAgentId,
+            queuedHandoff.message,
+          );
+        }
+      },
+      onFootstep: (gridX, gridY) => {
+        const surface = resolveFloorSurface(gridX, gridY, this.floorplan, this.activeThemeId);
+        const controlledId = this.playerController.getControlledAgentId();
+        const controlledSprite =
+          controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+        if (controlledSprite !== undefined) {
+          this.footstepDustLayer.spawnDust(
+            controlledSprite.container.position.x,
+            controlledSprite.container.position.y,
+            surface,
+            false,
+          );
+        }
+        this.onFootstepSurface?.(surface);
+      },
+      onInteractPressed: () => {
+        this.handleInteractPressed();
+      },
+    });
   }
 
   public async init(): Promise<void> {
@@ -82,12 +289,12 @@ export class OfficeScene {
     await app.init({
       resizeTo: this.host,
       backgroundAlpha: 0,
-      antialias: true,
+      antialias: false,
+      roundPixels: true,
       resolution: Math.min(window.devicePixelRatio || 1, 2),
       autoDensity: true,
     });
 
-    // React StrictMode safety: bail out cleanly if destroyed while init() was awaiting
     if (this.isDestroyed) {
       app.destroy(true, { children: true });
       return;
@@ -98,22 +305,57 @@ export class OfficeScene {
     app.canvas.style.display = 'block';
     app.canvas.style.width = '100%';
     app.canvas.style.height = '100%';
+    app.canvas.style.imageRendering = 'pixelated';
     this.host.appendChild(app.canvas);
 
     this.worldContainer = new Container();
     this.floorLayer = new Container();
+    this.wallLayer = new Container();
     this.entityLayer = new Container();
     this.entityLayer.sortableChildren = true;
-    this.fxLayer = new Graphics();
+    this.fxLayer = new Container();
+    this.fxGraphics = new Graphics();
+    this.fxLayer.addChild(this.fxGraphics);
+    this.overlayLabelLayer = new Container();
+    this.overlayLabelLayer.sortableChildren = true;
 
-    this.worldContainer.addChild(this.floorLayer, this.entityLayer, this.fxLayer);
+    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities -> FX -> Footstep Dust -> Day/Night tint -> Ambient Glows & Confetti -> Overlay Labels -> Speech Bubbles -> [E] Interaction Prompt
+    this.worldContainer.addChild(
+      this.floorLayer,
+      this.wallLayer,
+      this.entityLayer,
+      this.fxLayer,
+      this.footstepDustLayer.container,
+      this.dayNightLighting.container,
+      this.ambientFxLayer.container,
+      this.overlayLabelLayer,
+      this.speechBubbleLayer.container,
+      this.interactionPromptLayer.container,
+    );
     app.stage.addChild(this.worldContainer);
+    app.stage.eventMode = 'static';
+    app.stage.hitArea = app.screen;
+    app.stage.on('pointertap', (event: FederatedPointerEvent) => {
+      if (this.camera?.wasDragging()) {
+        return;
+      }
+      if (this.playerController.getMode() === 'manual') {
+        this.handleManualFloorClick(event.global);
+        return;
+      }
+      if (this.playerController.isControlling()) {
+        return;
+      }
+      this.selectAgent(null);
+    });
 
     this.camera = new CameraController({
       hostElement: this.host,
       worldContainer: this.worldContainer,
-      onBackgroundClick: () => {
-        this.onAgentSelect?.(null);
+      onManualPanStart: () => {
+        if (this.autoDirectorEnabled) {
+          this.setAutoDirectorEnabled(false);
+        }
       },
     });
 
@@ -127,19 +369,311 @@ export class OfficeScene {
       if (this.isDestroyed || this.app === null) {
         return;
       }
+      if (this.host.clientWidth <= 0 || this.host.clientHeight <= 0) {
+        return;
+      }
       this.app.resize();
+      this.app.stage.hitArea = this.app.screen;
+      this.app.render();
     });
     this.resizeObserver.observe(this.host);
 
     this.isInitialized = true;
-    this.rebuildWorld(this.pendingEntities);
+    await this.loadAssetsAndRebuild();
   }
 
   public setEntities(entities: readonly OfficeAgentEntity[]): void {
     this.pendingEntities = entities;
     if (this.isInitialized && !this.isDestroyed) {
-      this.rebuildWorld(entities);
+      void this.loadAssetsAndRebuild();
     }
+  }
+
+  public selectAgent(
+    agentId: string | null,
+    options?: { readonly focusCamera?: boolean },
+  ): void {
+    if (this.selectedAgentId !== null && this.selectedAgentId !== agentId) {
+      this.spritesById.get(this.selectedAgentId)?.setSelected(false);
+    }
+
+    if (agentId === null) {
+      this.selectedAgentId = null;
+      this.onAgentSelect?.(null);
+      return;
+    }
+
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined) {
+      this.selectedAgentId = null;
+      this.onAgentSelect?.(null);
+      return;
+    }
+
+    this.selectedAgentId = agentId;
+    sprite.setSelected(true);
+    this.onAgentSelect?.({
+      agent: sprite.agent,
+      state: sprite.getState(),
+      lastMessage: sprite.getLastMessage(),
+    });
+
+    if (options?.focusCamera !== false) {
+      if (this.autoDirectorEnabled) {
+        this.setAutoDirectorEnabled(false);
+      }
+      this.focusAgent(agentId, { inspectorOpen: true });
+    }
+  }
+
+  public focusAgent(agentId: string, options?: { readonly inspectorOpen?: boolean }): void {
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined || this.camera === null) {
+      return;
+    }
+
+    const target = sprite.getWorldFocusPoint();
+    const viewportWidth = this.host.clientWidth;
+    const offsetX = options?.inspectorOpen && viewportWidth >= 680 ? 110 : 0;
+
+    this.camera.focusOnPoint(target.x, target.y, {
+      targetScale: Math.max(this.camera.getScale(), 1.25),
+      offsetX,
+      offsetY: -12,
+    });
+  }
+
+  public startControlAgent(agentId: string): boolean {
+    const sprite = this.spritesById.get(agentId);
+    if (sprite === undefined) {
+      return false;
+    }
+
+    if (this.autoDirectorEnabled) {
+      this.setAutoDirectorEnabled(false);
+    }
+    this.idleBreakScheduler.cancelAgentBreakForControl(agentId);
+    this.pendingControlledHandoff = null;
+    this.selectAgent(null);
+
+    const started = this.playerController.startControl(agentId);
+    if (started && this.camera !== null) {
+      const target = sprite.getWorldFocusPoint();
+      this.camera.setFollowTarget(target.x, target.y, {
+        targetScale: Math.max(this.camera.getScale(), 1.18),
+      });
+    }
+    return started;
+  }
+
+  public setAutoDirectorEnabled(enabled: boolean): void {
+    if (this.autoDirectorEnabled === enabled) {
+      return;
+    }
+    this.autoDirectorEnabled = enabled;
+    this.autoDirectorWasTracking = false;
+
+    if (!enabled && !this.playerController.isControlling()) {
+      this.camera?.clearFollowTarget();
+    }
+    this.onAutoDirectorChange?.(enabled);
+  }
+
+  public setLightingMode(mode: LightingMode): void {
+    this.dayNightLighting.setMode(mode);
+  }
+
+  public showAgentSpeech(agentIdOrRoleKey: string, text: string, accentColor?: number): void {
+    const sprite = this.resolveSprite(agentIdOrRoleKey);
+    if (sprite === undefined) {
+      return;
+    }
+    this.speechBubbleLayer.showBubble({
+      agentId: sprite.agent.id,
+      text,
+      accentColor: accentColor ?? sprite.getAccentColorNumber(),
+    });
+  }
+
+  public exitControlMode(): void {
+    this.playerController.requestManualExit();
+  }
+
+  public forceExitControlMode(): void {
+    this.pendingControlledHandoff = null;
+    this.activeInteractionTarget = null;
+    this.interactionPromptLayer.setTarget(null);
+    const wasControlling = this.playerController.isControlling();
+    this.playerController.forceReset();
+    if (wasControlling) {
+      this.camera?.clearFollowTarget();
+      this.camera?.animateToOverview();
+    }
+  }
+
+  private handleInteractPressed(): void {
+    const target = this.activeInteractionTarget;
+    const controlledId = this.playerController.getControlledAgentId();
+    if (target === null || controlledId === null || this.playerController.getMode() !== 'manual') {
+      return;
+    }
+
+    if (target.kind === 'coffee') {
+      this.playerController.applySpeedBuff('coffee');
+      this.speechBubbleLayer.showBubble({
+        agentId: controlledId,
+        text: '☕ Caffeine Boost!',
+        accentColor: 0xfbbf24,
+        durationSec: 2.6,
+      });
+      this.onInteractSound?.('buff');
+      return;
+    }
+
+    if (target.kind === 'water') {
+      this.playerController.applySpeedBuff('water');
+      this.speechBubbleLayer.showBubble({
+        agentId: controlledId,
+        text: '💧 Refreshed!',
+        accentColor: 0x38bdf8,
+        durationSec: 2.6,
+      });
+      this.onInteractSound?.('buff');
+      return;
+    }
+
+    if (target.kind === 'board' && target.boardInfo !== undefined) {
+      this.onInteractSound?.('greet');
+      this.onOpenBoardSummary?.(target.boardInfo);
+      return;
+    }
+
+    if (target.kind === 'coworker' && target.agentId !== undefined) {
+      this.greetCoworker(target.agentId);
+    }
+  }
+
+  private greetCoworker(coworkerAgentId: string): void {
+    const controlledId = this.playerController.getControlledAgentId();
+    const playerSprite =
+      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+    const coworkerSprite = this.spritesById.get(coworkerAgentId);
+    if (playerSprite === undefined || coworkerSprite === undefined) {
+      return;
+    }
+
+    this.coworkerBumpCooldownById.set(coworkerAgentId, Date.now());
+    const playerGrid = playerSprite.getCurrentGridPosition();
+    coworkerSprite.faceTowardGrid(playerGrid.x, playerGrid.y);
+    coworkerSprite.triggerMiniHop();
+
+    const greeting = pickCoworkerGreeting(coworkerSprite.agent.role_key);
+    this.speechBubbleLayer.showBubble({
+      agentId: coworkerSprite.agent.id,
+      text: greeting,
+      accentColor: coworkerSprite.getAccentColorNumber(),
+      durationSec: 2.8,
+    });
+    this.onInteractSound?.('greet');
+  }
+
+  private handleManualFloorClick(globalPoint: PointData): void {
+    if (this.worldContainer === null || this.playerController.getMode() !== 'manual') {
+      return;
+    }
+    const worldPt = this.worldContainer.toLocal(globalPoint);
+    const gridPt = isoToGrid(worldPt.x, worldPt.y);
+    const clamped = this.walkability.clampToBounds(gridPt);
+    const moved = this.playerController.moveToGridPoint(clamped);
+    if (moved) {
+      const iso = gridToIso(clamped.x, clamped.y);
+      this.ripples.push({
+        x: iso.x,
+        y: iso.y + 4,
+        color: 0x34d399,
+        ageSec: 0,
+        durationSec: 0.45,
+      });
+    }
+  }
+
+  private setHoveredAgent(agentId: string | null): void {
+    if (this.hoveredAgentId === agentId) {
+      return;
+    }
+    if (this.hoveredAgentId !== null) {
+      this.spritesById.get(this.hoveredAgentId)?.setHovered(false);
+    }
+    this.hoveredAgentId = agentId;
+    if (agentId !== null) {
+      this.spritesById.get(agentId)?.setHovered(true);
+    }
+  }
+
+  /**
+   * Live Theme Swap with Race Condition Guard:
+   * Updates floors, outer walls, wall sign, glass walls, auto doors, low partitions,
+   * department props, and CEO/standard desks IN PLACE without resetting camera or interrupting animations.
+   */
+  public async setTheme(themeId: OfficeThemeId): Promise<void> {
+    if (this.activeThemeId === themeId) {
+      return;
+    }
+    this.activeThemeId = themeId;
+
+    if (!this.isInitialized || this.isDestroyed) {
+      return;
+    }
+
+    if (this.loadedAssets === null) {
+      await this.loadAssetsAndRebuild();
+      return;
+    }
+
+    const swapId = ++this.themeSwapRequestId;
+    const nextTheme = await loadThemeAssetsOnly(themeId);
+
+    if (this.isDestroyed || swapId !== this.themeSwapRequestId || this.loadedAssets === null) {
+      return;
+    }
+
+    this.loadedAssets = {
+      ...this.loadedAssets,
+      themeId,
+      theme: nextTheme,
+    };
+
+    // 1. Redraw floor & outer walls (cached textures preserved with texture: false)
+    this.clearBackdropLayers();
+    this.drawFloorGrid(this.floorplan.bounds);
+    this.drawBackWallsAndSign(this.floorplan.bounds);
+
+    // 2. Live-swap textures on all 2.5D depth-sorted partitions & props inside entityLayer
+    for (const item of this.architectureSprites) {
+      const nextTex = item.resolveTexture(nextTheme);
+      if (nextTex !== null) {
+        item.sprite.texture = nextTex;
+        item.sprite.visible = true;
+      } else {
+        item.sprite.visible = false;
+      }
+    }
+
+    // 3. Live-swap 3-frame DoorSprite textures
+    const doorTextures = this.extractDoorTextures(nextTheme);
+    for (const door of this.doors) {
+      door.setTextures(doorTextures);
+    }
+
+    // 4. Live-swap CEO & standard desk textures preserving live agent states
+    for (const desk of this.desksById.values()) {
+      const liveState = this.spritesById.get(desk.agentId)?.getState() ?? 'idle';
+      this.syncDeskVisualState(desk, liveState, true);
+    }
+
+    // 5. Update ambient FX & footstep dust palettes
+    this.ambientFxLayer.setTheme(themeId);
+    this.footstepDustLayer.setTheme(themeId);
   }
 
   public zoomIn(): void {
@@ -159,6 +693,8 @@ export class OfficeScene {
       return;
     }
     this.isDestroyed = true;
+    this.assetLoadGeneration += 1;
+    this.themeSwapRequestId += 1;
 
     this.unsubscribeBus?.();
     this.unsubscribeBus = null;
@@ -166,6 +702,15 @@ export class OfficeScene {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
 
+    this.playerController.destroy();
+    this.idleBreakScheduler.clearAll();
+    this.dayNightLighting.destroy();
+    this.ambientFxLayer.destroy();
+    this.footstepDustLayer.destroy();
+    this.speechBubbleLayer.destroy();
+    this.interactionPromptLayer.destroy();
+    this.coworkerBumpCooldownById.clear();
+    this.npcDustTrackById.clear();
     this.camera?.destroy();
     this.camera = null;
 
@@ -179,81 +724,239 @@ export class OfficeScene {
 
     this.worldContainer = null;
     this.floorLayer = null;
+    this.wallLayer = null;
     this.entityLayer = null;
     this.fxLayer = null;
+    this.fxGraphics = null;
+    this.overlayLabelLayer = null;
+    this.loadedAssets = null;
+  }
+
+  private async loadAssetsAndRebuild(): Promise<void> {
+    const generation = ++this.assetLoadGeneration;
+    const entitiesSnapshot = this.pendingEntities;
+    const themeSnapshot = this.activeThemeId;
+
+    const bundle = await loadOfficeAssetBundle(
+      themeSnapshot,
+      entitiesSnapshot.map((item) => item.agent),
+    );
+
+    if (this.isDestroyed || generation !== this.assetLoadGeneration) {
+      return;
+    }
+
+    this.loadedAssets = bundle;
+    this.rebuildWorld(entitiesSnapshot);
+  }
+
+  private clearBackdropLayers(): void {
+    const destroyOpts = { children: true, texture: false, textureSource: false } as const;
+    this.floorLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+    this.wallLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
   }
 
   private clearEntities(): void {
+    const destroyOpts = { children: true, texture: false, textureSource: false } as const;
+
     for (const sprite of this.spritesById.values()) {
       sprite.destroy();
     }
     this.spritesById.clear();
     this.spritesByRoleKey.clear();
+    this.seatsByAgentId.clear();
 
     for (const desk of this.desksById.values()) {
-      desk.container.destroy({ children: true });
+      desk.container.destroy(destroyOpts);
     }
     this.desksById.clear();
-    this.floorLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+
+    for (const door of this.doors) {
+      door.destroy();
+    }
+    this.doors.length = 0;
+
+    for (const arch of this.architectureSprites) {
+      arch.sprite.removeFromParent();
+      arch.sprite.destroy(destroyOpts);
+    }
+    this.architectureSprites.length = 0;
+
+    this.clearBackdropLayers();
+    this.entityLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+    this.overlayLabelLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+    this.fxGraphics?.clear();
     this.ripples.length = 0;
   }
 
+  private extractDoorTextures(theme: LoadedThemeAssets | undefined): DoorTextureSet {
+    return {
+      closed: theme?.doors.glassDoorClosed ?? null,
+      half: theme?.doors.glassDoorHalf ?? null,
+      open: theme?.doors.glassDoorOpen ?? null,
+    };
+  }
+
   private rebuildWorld(entities: readonly OfficeAgentEntity[]): void {
-    if (this.floorLayer === null || this.entityLayer === null || this.camera === null) {
+    if (
+      this.floorLayer === null ||
+      this.wallLayer === null ||
+      this.entityLayer === null ||
+      this.overlayLabelLayer === null ||
+      this.camera === null
+    ) {
       return;
     }
 
+    const controlledIdBeforeRebuild = this.playerController.getControlledAgentId();
+    const preservedControlledPos =
+      controlledIdBeforeRebuild !== null
+        ? this.spritesById.get(controlledIdBeforeRebuild)?.getCurrentGridPosition()
+        : undefined;
+
+    this.idleBreakScheduler.clearAll();
+    this.speechBubbleLayer.clearAll();
     this.clearEntities();
 
-    const positions = entities.map((item) => item.companyAgent.desk_position);
-    const gridBounds = computeGridBounds(positions, 2);
-    this.worldBounds = computeWorldScreenBounds(gridBounds);
+    const bounds = this.floorplan.bounds;
+    this.worldBounds = computeWorldScreenBounds(bounds);
 
-    this.drawFloorGrid(gridBounds.minX, gridBounds.maxX, gridBounds.minY, gridBounds.maxY);
+    // 1. Zoned floor tiles & outer studio walls + wall sign
+    this.drawFloorGrid(bounds);
+    this.drawBackWallsAndSign(bounds);
+
+    // 2. Depth-sorted 2.5D interior partitions (CEO glass walls & low cubicle dividers)
+    for (const segment of this.floorplan.partitions) {
+      this.mountPartitionSegment(segment);
+    }
+
+    // 3. Interactive 3-frame auto-opening doors
+    const doorTextures = this.extractDoorTextures(this.loadedAssets?.theme);
+    for (const doorSpec of this.floorplan.doors) {
+      const door = new DoorSprite({
+        id: doorSpec.id,
+        axis: doorSpec.axis,
+        gx: doorSpec.gx,
+        gy: doorSpec.gy,
+        triggerRadius: doorSpec.triggerRadius,
+        textures: doorTextures,
+        onDoorStateChange: (action) => {
+          this.onDoorSound?.(action);
+        },
+      });
+      this.entityLayer.addChild(door.container);
+      this.doors.push(door);
+    }
+
+    // 4. Depth-sorted department props (boards, server racks, trophy shelf, plants, water coolers)
+    for (const propSpec of this.floorplan.props) {
+      this.mountDepartmentProp(propSpec);
+    }
+
+    // 5. Minimal department zone plaques on top overlay layer
+    this.drawZoneHeaderPlaques();
+
+    // 6. Place desks & agents on their dedicated zoned seats (with overflow slots for custom Pool agents)
+    const assets = this.loadedAssets;
+    const charAnchor = assets?.theme.manifest.anchors.character;
+    let overflowCounter = 0;
+    const deskObstacles: DeskObstacle[] = [];
 
     for (const entity of entities) {
-      const deskPos = entity.companyAgent.desk_position;
-      const deskVisual = this.createDeskVisual(entity.agent.id, deskPos);
+      const isStandardZone = this.floorplan.zones.some(
+        (z) => z.roleKey === entity.agent.role_key,
+      );
+      const seat = resolveAgentSeatOnFloorplan(
+        entity.agent.role_key,
+        isStandardZone ? 0 : overflowCounter++,
+        this.floorplan,
+      );
+      this.seatsByAgentId.set(entity.agent.id, seat);
+      deskObstacles.push({ agentId: entity.agent.id, position: seat.deskPosition });
+
+      const deskVisual = this.createDeskVisual(
+        entity.agent.id,
+        seat.deskPosition,
+        seat.isCeoExecutiveDesk,
+      );
       this.entityLayer.addChild(deskVisual.container);
       this.desksById.set(entity.agent.id, deskVisual);
 
       const sprite = new AgentSprite({
         agent: entity.agent,
-        homePosition: deskPos,
-        onSelect: (agent, state, lastMessage) => {
-          this.onAgentSelect?.({ agent, state, lastMessage });
+        homePosition: seat.deskPosition,
+        characterTextures: assets?.charactersByAgentId.get(entity.agent.id) ?? null,
+        fxTextures: assets?.fx ?? null,
+        characterAnchor: charAnchor,
+        onSelect: (agent) => {
+          if (this.camera?.wasDragging() || this.playerController.isControlling()) {
+            return;
+          }
+          this.selectAgent(agent.id);
+        },
+        onHoverChange: (agentId, hovered) => {
+          if (hovered) {
+            this.setHoveredAgent(agentId);
+          } else if (this.hoveredAgentId === agentId) {
+            this.setHoveredAgent(null);
+          }
         },
       });
       this.entityLayer.addChild(sprite.container);
+      this.overlayLabelLayer.addChild(sprite.labelContainer);
       this.spritesById.set(entity.agent.id, sprite);
       this.spritesByRoleKey.set(entity.agent.role_key, sprite);
     }
 
-    this.camera.fitToViewport(
-      this.host.clientWidth || 800,
-      this.host.clientHeight || 560,
-      this.worldBounds,
-    );
+    this.walkability = new OfficeWalkability(this.floorplan, deskObstacles);
+    this.idleBreakScheduler.rebuildBreakSpots();
+    this.playerController.syncAfterRebuild(preservedControlledPos);
+
+    if (!this.hasFittedCameraOnce) {
+      this.hasFittedCameraOnce = true;
+      this.camera.fitToViewport(
+        this.host.clientWidth || 800,
+        this.host.clientHeight || 560,
+        this.worldBounds,
+      );
+    }
+
+    // Preserve active selection highlight & refresh inspector metadata after entity updates
+    if (this.selectedAgentId !== null) {
+      const refreshedSprite = this.spritesById.get(this.selectedAgentId);
+      if (refreshedSprite !== undefined) {
+        refreshedSprite.setSelected(true);
+        this.onAgentSelect?.({
+          agent: refreshedSprite.agent,
+          state: refreshedSprite.getState(),
+          lastMessage: refreshedSprite.getLastMessage(),
+        });
+      } else {
+        this.selectedAgentId = null;
+        this.onAgentSelect?.(null);
+      }
+    }
   }
 
-  private drawFloorGrid(minX: number, maxX: number, minY: number, maxY: number): void {
+  private drawFloorGrid(bounds: GridBounds): void {
     if (this.floorLayer === null) {
       return;
     }
 
-    const halfW = TILE_WIDTH / 2;
-    const halfH = TILE_HEIGHT / 2;
-    const floor = new Graphics();
+    const { minX, maxX, minY, maxY } = bounds;
+    const palette = this.loadedAssets?.theme.manifest.palette;
+    const slabLeftColor = parseCssHexToNumber(palette?.slabLeft ?? '#0f131c', 0x0f131c);
+    const slabRightColor = parseCssHexToNumber(palette?.slabRight ?? '#171d2b', 0x171d2b);
+    const rimColor = parseCssHexToNumber(palette?.rimBorder ?? '#3b4760', 0x3b4760);
 
-    // Subtle elevated platform slab under the grid
+    const slab = new Graphics();
     const topCorner = gridToIso(minX, minY);
     const rightCorner = gridToIso(maxX + 1, minY);
     const bottomCorner = gridToIso(maxX + 1, maxY + 1);
     const leftCorner = gridToIso(minX, maxY + 1);
-    const slabThickness = 12;
+    const slabThickness = 16;
 
-    // Left vertical edge of platform
-    floor
+    slab
       .poly([
         leftCorner.x,
         leftCorner.y,
@@ -264,10 +967,9 @@ export class OfficeScene {
         leftCorner.x,
         leftCorner.y + slabThickness,
       ])
-      .fill({ color: 0x0c0c10 });
+      .fill({ color: slabLeftColor });
 
-    // Right vertical edge of platform
-    floor
+    slab
       .poly([
         bottomCorner.x,
         bottomCorner.y,
@@ -278,31 +980,73 @@ export class OfficeScene {
         bottomCorner.x,
         bottomCorner.y + slabThickness,
       ])
-      .fill({ color: 0x131318 });
+      .fill({ color: slabRightColor });
 
-    // Individual isometric tiles
-    for (let gx = minX; gx <= maxX; gx += 1) {
-      for (let gy = minY; gy <= maxY; gy += 1) {
-        const c = gridToIso(gx + 0.5, gy + 0.5);
-        const isChecker = (gx + gy) % 2 === 0;
-        floor
-          .poly([
-            c.x,
-            c.y - halfH,
-            c.x + halfW,
-            c.y,
-            c.x,
-            c.y + halfH,
-            c.x - halfW,
-            c.y,
-          ])
-          .fill({ color: isChecker ? 0x141419 : 0x111116 })
-          .stroke({ color: 0x27272a, width: 0.8, alpha: 0.55 });
+    this.floorLayer.addChild(slab);
+
+    const baseAssets = this.loadedAssets?.theme.base;
+    const floorTex = baseAssets?.floorTile ?? null;
+    const floorAltTex = baseAssets?.floorTileAlt ?? floorTex;
+    const floorCeoTex = baseAssets?.floorCeo ?? floorTex;
+    const floorCorridorTex = baseAssets?.floorCorridor ?? floorTex;
+    const floorAnchor = this.loadedAssets?.theme.manifest.anchors.floor ?? { x: 0.5, y: 0.5 };
+
+    if (floorTex !== null) {
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        for (let gy = minY; gy <= maxY; gy += 1) {
+          const center = gridToIso(gx + 0.5, gy + 0.5);
+          const kind = classifyFloorTileKind(gx, gy, this.floorplan);
+          let chosenTex: Texture = floorTex;
+          if (kind === 'ceo' && floorCeoTex !== null) {
+            chosenTex = floorCeoTex;
+          } else if (kind === 'corridor' && floorCorridorTex !== null) {
+            chosenTex = floorCorridorTex;
+          } else if ((gx + gy) % 2 !== 0 && floorAltTex !== null) {
+            chosenTex = floorAltTex;
+          }
+
+          const tileSprite = new Sprite(chosenTex);
+          tileSprite.anchor.set(floorAnchor.x, floorAnchor.y);
+          tileSprite.position.set(center.x, center.y);
+          this.floorLayer.addChild(tileSprite);
+        }
       }
+    } else {
+      const halfW = TILE_WIDTH / 2;
+      const halfH = TILE_HEIGHT / 2;
+      const fallbackTiles = new Graphics();
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        for (let gy = minY; gy <= maxY; gy += 1) {
+          const c = gridToIso(gx + 0.5, gy + 0.5);
+          const kind = classifyFloorTileKind(gx, gy, this.floorplan);
+          const fillColor =
+            kind === 'ceo'
+              ? 0x3f2d20
+              : kind === 'corridor'
+                ? 0x252f42
+                : (gx + gy) % 2 === 0
+                  ? 0x1e2536
+                  : 0x181e2c;
+          fallbackTiles
+            .poly([
+              c.x,
+              c.y - halfH,
+              c.x + halfW,
+              c.y,
+              c.x,
+              c.y + halfH,
+              c.x - halfW,
+              c.y,
+            ])
+            .fill({ color: fillColor })
+            .stroke({ color: 0x2e374c, width: 0.8, alpha: 0.6 });
+        }
+      }
+      this.floorLayer.addChild(fallbackTiles);
     }
 
-    // Crisp outer rim highlight
-    floor
+    const rim = new Graphics();
+    rim
       .poly([
         topCorner.x,
         topCorner.y,
@@ -313,56 +1057,273 @@ export class OfficeScene {
         leftCorner.x,
         leftCorner.y,
       ])
-      .stroke({ color: 0x3f3f46, width: 1.2, alpha: 0.7 });
-
-    this.floorLayer.addChild(floor);
+      .stroke({ color: rimColor, width: 1.5, alpha: 0.85 });
+    this.floorLayer.addChild(rim);
   }
 
-  private createDeskVisual(agentId: string, pos: DeskPosition): DeskVisual {
+  private drawBackWallsAndSign(bounds: GridBounds): void {
+    if (this.wallLayer === null) {
+      return;
+    }
+
+    const wallLeftTex = this.loadedAssets?.theme.base.wallLeft ?? null;
+    const wallRightTex = this.loadedAssets?.theme.base.wallRight ?? null;
+    const wallSignTex = this.loadedAssets?.theme.base.wallSign ?? null;
+    const { minX, maxX, minY, maxY } = bounds;
+
+    if (wallLeftTex !== null) {
+      for (let gy = minY; gy <= maxY; gy += 1) {
+        const edgeMid = gridToIso(minX, gy + 0.5);
+        const wallSprite = new Sprite(wallLeftTex);
+        wallSprite.anchor.set(0.5, WALL_BASE_MIDPOINT_ANCHOR_Y);
+        wallSprite.position.set(edgeMid.x, edgeMid.y);
+        this.wallLayer.addChild(wallSprite);
+      }
+    }
+
+    if (wallRightTex !== null) {
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        const edgeMid = gridToIso(gx + 0.5, minY);
+        const wallSprite = new Sprite(wallRightTex);
+        wallSprite.anchor.set(0.5, WALL_BASE_MIDPOINT_ANCHOR_Y);
+        wallSprite.position.set(edgeMid.x, edgeMid.y);
+        this.wallLayer.addChild(wallSprite);
+      }
+    }
+
+    // Glowing "POH SOFTWARE HOUSE" wall sign mounted along upper-right studio wall
+    if (wallSignTex !== null) {
+      const signIso = gridToIso(
+        this.floorplan.wallSignPlacement.gx,
+        this.floorplan.wallSignPlacement.gy,
+      );
+      const signSprite = new Sprite(wallSignTex);
+      signSprite.anchor.set(0.5, 0.5);
+      signSprite.position.set(signIso.x + 12, signIso.y - 34);
+      this.wallLayer.addChild(signSprite);
+    }
+  }
+
+  private mountPartitionSegment(segment: FloorplanPartitionSegment): void {
+    if (this.entityLayer === null || this.loadedAssets === null) {
+      return;
+    }
+
+    const resolveTexture = (theme: LoadedThemeAssets): Texture | null => {
+      if (segment.kind === 'glass-left') return theme.partitions.glassWallLeft;
+      if (segment.kind === 'glass-right') return theme.partitions.glassWallRight;
+      if (segment.kind === 'low-left') return theme.partitions.partitionLowLeft;
+      return theme.partitions.partitionLowRight;
+    };
+
+    const initialTex = resolveTexture(this.loadedAssets.theme);
+    if (initialTex === null) {
+      return;
+    }
+
+    const isLeftAxis = segment.kind === 'glass-left' || segment.kind === 'low-left';
+    const isGlass = segment.kind === 'glass-left' || segment.kind === 'glass-right';
+    const edgeMid = isLeftAxis
+      ? gridToIso(segment.gx, segment.gy + 0.5)
+      : gridToIso(segment.gx + 0.5, segment.gy);
+
+    const sprite = new Sprite(initialTex);
+    sprite.anchor.set(
+      0.5,
+      isGlass ? WALL_BASE_MIDPOINT_ANCHOR_Y : LOW_PARTITION_BASE_MIDPOINT_ANCHOR_Y,
+    );
+    sprite.position.set(edgeMid.x, edgeMid.y);
+
+    const depthX = isLeftAxis ? segment.gx - 0.05 : segment.gx + 0.5;
+    const depthY = isLeftAxis ? segment.gy + 0.5 : segment.gy - 0.05;
+    sprite.zIndex = computeIsoDepth(depthX, depthY, isGlass ? 12 : 9);
+
+    this.entityLayer.addChild(sprite);
+    this.architectureSprites.push({ sprite, resolveTexture });
+  }
+
+  private mountDepartmentProp(spec: FloorplanPropPlacement): void {
+    if (this.entityLayer === null || this.loadedAssets === null) {
+      return;
+    }
+
+    const resolveTexture = (theme: LoadedThemeAssets): Texture | null => theme.props[spec.prop];
+    const initialTex = resolveTexture(this.loadedAssets.theme);
+    if (initialTex === null) {
+      return;
+    }
+
+    const propAnchor = this.loadedAssets.theme.manifest.anchors.prop;
+    const iso = gridToIso(spec.gx + 0.5, spec.gy + 0.5);
+    const sprite = new Sprite(initialTex);
+    sprite.anchor.set(propAnchor.x, propAnchor.y);
+    sprite.position.set(iso.x + (spec.offsetX ?? 0), iso.y + 4 + (spec.offsetY ?? 0));
+    sprite.zIndex = computeIsoDepth(spec.gx + 0.5, spec.gy + 0.5, 5);
+
+    this.entityLayer.addChild(sprite);
+    this.architectureSprites.push({ sprite, resolveTexture });
+  }
+
+  private drawZoneHeaderPlaques(): void {
+    if (this.overlayLabelLayer === null) {
+      return;
+    }
+
+    for (const zone of this.floorplan.zones) {
+      const iso = gridToIso(zone.labelAnchor.x, zone.labelAnchor.y);
+      const accent = parseCssHexToNumber(zone.accentHex, 0x94a3b8);
+
+      const plaque = new Container();
+      plaque.position.set(iso.x, iso.y - 26);
+      plaque.zIndex = 1; // Below active agent badges on overlayLabelLayer, above all walls/desks
+
+      const labelText = new Text({
+        text: zone.zoneLabel,
+        style: new TextStyle({
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+          fontSize: 8,
+          fontWeight: '700',
+          fill: 0xd4d4d8,
+          letterSpacing: 0.6,
+        }),
+      });
+      labelText.anchor.set(0.5, 0.5);
+
+      const padX = 6;
+      const w = labelText.width + padX * 2;
+      const h = 13;
+      const bg = new Graphics();
+      bg.roundRect(-w / 2, -h / 2, w, h, 3)
+        .fill({ color: 0x090b10, alpha: 0.72 })
+        .stroke({ color: accent, width: 0.9, alpha: 0.45 });
+
+      plaque.addChild(bg, labelText);
+      this.overlayLabelLayer.addChild(plaque);
+    }
+  }
+
+  private createDeskVisual(
+    agentId: string,
+    pos: DeskPosition,
+    isCeoExecutiveDesk: boolean,
+  ): DeskVisual {
     const container = new Container();
     const iso = gridToIso(pos.x, pos.y);
-    container.position.set(iso.x, iso.y - 6);
-    container.zIndex = computeIsoDepth(pos.x, pos.y, 10);
+    container.position.set(iso.x - 8, iso.y - 4);
+    container.zIndex = computeIsoDepth(pos.x, pos.y, 6);
+    container.eventMode = 'static';
+    container.cursor = 'pointer';
+    container.hitArea = new Rectangle(-36, -34, 72, 54);
+    container.on('pointerover', () => {
+      this.setHoveredAgent(agentId);
+    });
+    container.on('pointerout', () => {
+      if (this.hoveredAgentId === agentId) {
+        this.setHoveredAgent(null);
+      }
+    });
+    container.on('pointertap', (event) => {
+      if (this.camera?.wasDragging()) {
+        return;
+      }
+      if (this.playerController.getMode() === 'manual') {
+        event.stopPropagation();
+        this.handleManualFloorClick(event.global);
+        return;
+      }
+      if (this.playerController.isControlling()) {
+        return;
+      }
+      event.stopPropagation();
+      this.selectAgent(agentId);
+    });
+
+    const furniture = this.loadedAssets?.theme.furniture;
+    const deskIdleTex = isCeoExecutiveDesk
+      ? (furniture?.deskCeoIdle ?? furniture?.deskIdle ?? null)
+      : (furniture?.deskIdle ?? null);
+    const deskAnchor = this.loadedAssets?.theme.manifest.anchors.desk ?? { x: 0.5, y: 0.68 };
+
+    if (deskIdleTex !== null) {
+      const deskSprite = new Sprite(deskIdleTex);
+      deskSprite.anchor.set(deskAnchor.x, deskAnchor.y);
+      container.addChild(deskSprite);
+      return {
+        agentId,
+        position: { ...pos },
+        isCeoExecutiveDesk,
+        container,
+        deskSprite,
+        fallbackScreenGlow: null,
+        lastRenderedState: 'idle',
+      };
+    }
 
     const desk = new Graphics();
     const w = 32;
     const h = 16;
     const depth = 11;
-
-    // Desk drop shadow
     desk.ellipse(0, 6, 30, 14).fill({ color: 0x000000, alpha: 0.35 });
-
-    // Desk front-left face
-    desk
-      .poly([-w, 0, 0, h, 0, h + depth, -w, depth])
-      .fill({ color: 0x1f1f26 });
-
-    // Desk front-right face
-    desk
-      .poly([0, h, w, 0, w, depth, 0, h + depth])
-      .fill({ color: 0x272730 });
-
-    // Desk top diamond
+    desk.poly([-w, 0, 0, h, 0, h + depth, -w, depth]).fill({ color: 0x1f1f26 });
+    desk.poly([0, h, w, 0, w, depth, 0, h + depth]).fill({ color: 0x272730 });
     desk
       .poly([0, -h, w, 0, 0, h, -w, 0])
       .fill({ color: 0x2e2e38 })
       .stroke({ color: 0x52525b, width: 1, alpha: 0.7 });
-
-    // Monitor stand & bezel
     desk.rect(-2, -13, 4, 8).fill({ color: 0x18181b });
     desk
       .roundRect(-11, -24, 22, 13, 2)
       .fill({ color: 0x18181b })
       .stroke({ color: 0x52525b, width: 1 });
 
-    const screenGlow = new Graphics();
-    this.paintMonitorScreen(screenGlow, 'idle');
+    const fallbackScreenGlow = new Graphics();
+    this.paintFallbackMonitorScreen(fallbackScreenGlow, 'idle');
+    container.addChild(desk, fallbackScreenGlow);
 
-    container.addChild(desk, screenGlow);
-    return { agentId, position: { ...pos }, container, screenGlow };
+    return {
+      agentId,
+      position: { ...pos },
+      isCeoExecutiveDesk,
+      container,
+      deskSprite: null,
+      fallbackScreenGlow,
+      lastRenderedState: 'idle',
+    };
   }
 
-  private paintMonitorScreen(glow: Graphics, state: AgentVisualState): void {
+  private syncDeskVisualState(desk: DeskVisual, state: AgentVisualState, force = false): void {
+    if (!force && desk.lastRenderedState === state) {
+      return;
+    }
+    desk.lastRenderedState = state;
+
+    if (desk.deskSprite !== null && this.loadedAssets !== null) {
+      const f = this.loadedAssets.theme.furniture;
+      const idleTex = desk.isCeoExecutiveDesk ? (f.deskCeoIdle ?? f.deskIdle) : f.deskIdle;
+      const workTex = desk.isCeoExecutiveDesk ? (f.deskCeoWorking ?? f.deskWorking) : f.deskWorking;
+      const alertTex = desk.isCeoExecutiveDesk ? (f.deskCeoAlert ?? f.deskAlert) : f.deskAlert;
+      const deskAnchor = this.loadedAssets.theme.manifest.anchors.desk;
+
+      const nextTex =
+        state === 'alert'
+          ? (alertTex ?? idleTex)
+          : state === 'working' || state === 'walk_handoff'
+            ? (workTex ?? idleTex)
+            : idleTex;
+
+      desk.deskSprite.anchor.set(deskAnchor.x, deskAnchor.y);
+      if (nextTex !== null && desk.deskSprite.texture !== nextTex) {
+        desk.deskSprite.texture = nextTex;
+      }
+      return;
+    }
+
+    if (desk.fallbackScreenGlow !== null) {
+      this.paintFallbackMonitorScreen(desk.fallbackScreenGlow, state);
+    }
+  }
+
+  private paintFallbackMonitorScreen(glow: Graphics, state: AgentVisualState): void {
     glow.clear();
     const color =
       state === 'working'
@@ -380,13 +1341,80 @@ export class OfficeScene {
     return this.spritesById.get(agentIdOrRoleKey) ?? this.spritesByRoleKey.get(agentIdOrRoleKey);
   }
 
+  private executeHandoffWalk(
+    senderIdOrRole: string,
+    targetIdOrRole: string,
+    message?: string,
+  ): void {
+    const sprite = this.resolveSprite(senderIdOrRole);
+    const targetSprite = this.resolveSprite(targetIdOrRole);
+    if (sprite === undefined) {
+      return;
+    }
+
+    if (targetSprite !== undefined && targetSprite !== sprite) {
+      const fromSeat = this.seatsByAgentId.get(sprite.agent.id);
+      const toSeat = this.seatsByAgentId.get(targetSprite.agent.id);
+      const corridorPath =
+        fromSeat !== undefined && toSeat !== undefined
+          ? computeCorridorWaypoints(fromSeat, toSeat, this.floorplan)
+          : targetSprite.homePosition;
+
+      sprite.startWalkHandoff(corridorPath, message, () => {
+        this.onHandoffReceiveSound?.();
+        const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
+        this.ripples.push({
+          x: targetIso.x,
+          y: targetIso.y + 4,
+          color: 0x22d3ee,
+          ageSec: 0,
+          durationSec: 0.7,
+        });
+        if (targetSprite.isUnderManualControl()) {
+          targetSprite.setPendingVisualState('working', message);
+          this.playerController.recallForWork('Incoming handoff');
+        } else if (targetSprite.isOnIdleBreak()) {
+          targetSprite.setPendingVisualState('working', message);
+          this.idleBreakScheduler.recallAgentForWork(targetSprite.agent.id);
+        } else if (targetSprite.getState() === 'idle') {
+          targetSprite.setState('working', message);
+        }
+      });
+    } else {
+      sprite.setState('idle', message);
+    }
+  }
+
   private handleBusEvent(event: ClientEventType, payload: AgentRealtimeBroadcastPayload): void {
     if (event === 'task:done') {
+      this.ambientFxLayer.triggerCelebration(this.worldBounds);
+      const celebrateTexts = ['Shipped!', 'Done!', 'All green!'];
+      let idx = 0;
+
       for (const sprite of this.spritesById.values()) {
-        sprite.triggerCelebrate();
+        if (sprite.isUnderManualControl()) {
+          sprite.setPendingVisualState('idle', 'Task completed');
+          continue;
+        }
+        sprite.triggerCelebrateJump(idx * 0.045);
+        if (idx < celebrateTexts.length) {
+          this.speechBubbleLayer.showBubble({
+            agentId: sprite.agent.id,
+            text: celebrateTexts[idx] ?? 'Done!',
+            accentColor: 0x34d399,
+            durationSec: 2.6,
+          });
+        }
         const pos = sprite.getCurrentGridPosition();
         const iso = gridToIso(pos.x, pos.y);
-        this.ripples.push({ x: iso.x, y: iso.y + 4, color: 0x22c55e, ageSec: 0, durationSec: 1.1 });
+        this.ripples.push({
+          x: iso.x,
+          y: iso.y + 4,
+          color: 0x22c55e,
+          ageSec: 0,
+          durationSec: 1.1,
+        });
+        idx += 1;
       }
       return;
     }
@@ -397,19 +1425,61 @@ export class OfficeScene {
     }
 
     if (event === 'agent:idle') {
+      if (sprite.isUnderManualControl() || sprite.isOnIdleBreak()) {
+        sprite.setPendingVisualState('idle', payload.message);
+        return;
+      }
       sprite.setState('idle', payload.message);
       return;
     }
 
     if (event === 'agent:working') {
+      this.speechBubbleLayer.showBubble({
+        agentId: sprite.agent.id,
+        text: payload.message ?? 'Working on task...',
+        accentColor: 0x38bdf8,
+        durationSec: 3.1,
+      });
+      if (sprite.isUnderManualControl()) {
+        sprite.setPendingVisualState('working', payload.message);
+        this.playerController.recallForWork('Incoming task');
+        return;
+      }
+      if (sprite.isOnIdleBreak()) {
+        sprite.setPendingVisualState('working', payload.message);
+        this.idleBreakScheduler.recallAgentForWork(sprite.agent.id);
+        return;
+      }
       sprite.setState('working', payload.message);
       return;
     }
 
     if (event === 'agent:alert') {
-      sprite.setState('alert', payload.message);
+      this.speechBubbleLayer.showBubble({
+        agentId: sprite.agent.id,
+        text: payload.message ?? 'Needs attention!',
+        accentColor: 0xef4444,
+        durationSec: 3.4,
+      });
       const iso = gridToIso(sprite.homePosition.x, sprite.homePosition.y);
-      this.ripples.push({ x: iso.x, y: iso.y + 4, color: 0xef4444, ageSec: 0, durationSec: 0.9 });
+      this.ripples.push({
+        x: iso.x,
+        y: iso.y + 4,
+        color: 0xef4444,
+        ageSec: 0,
+        durationSec: 0.9,
+      });
+      if (sprite.isUnderManualControl()) {
+        sprite.setPendingVisualState('alert', payload.message);
+        this.playerController.recallForWork('Agent alert');
+        return;
+      }
+      if (sprite.isOnIdleBreak()) {
+        sprite.setPendingVisualState('alert', payload.message);
+        this.idleBreakScheduler.recallAgentForWork(sprite.agent.id);
+        return;
+      }
+      sprite.setState('alert', payload.message);
       return;
     }
 
@@ -419,20 +1489,48 @@ export class OfficeScene {
           ? this.resolveSprite(payload.target_agent_id)
           : undefined;
 
+      this.speechBubbleLayer.showBubble({
+        agentId: sprite.agent.id,
+        text:
+          targetSprite !== undefined
+            ? `Handoff -> ${targetSprite.agent.name}`
+            : (payload.message ?? 'Handoff sent'),
+        accentColor: 0x22d3ee,
+        durationSec: 2.9,
+      });
+
+      // If the receiver is currently walking around under player control or on idle break, recall immediately
+      if (targetSprite !== undefined && targetSprite.isUnderManualControl()) {
+        targetSprite.setPendingVisualState('working', payload.message);
+        this.playerController.recallForWork('Incoming handoff');
+      } else if (targetSprite !== undefined && targetSprite.isOnIdleBreak()) {
+        targetSprite.setPendingVisualState('working', payload.message);
+        this.idleBreakScheduler.recallAgentForWork(targetSprite.agent.id);
+      }
+
+      // If the sender is currently walking around under player control, recall first then deliver
+      if (sprite.isUnderManualControl()) {
+        if (targetSprite !== undefined && targetSprite !== sprite) {
+          this.pendingControlledHandoff = {
+            senderAgentId: sprite.agent.id,
+            targetAgentId: targetSprite.agent.id,
+            ...(payload.message !== undefined ? { message: payload.message } : {}),
+          };
+          this.playerController.recallForWork('Outgoing handoff');
+        } else {
+          sprite.setPendingVisualState('idle', payload.message);
+          this.playerController.recallForWork('Incoming task');
+        }
+        return;
+      }
+
+      // If sender was on an idle break, cancel break immediately and deliver handoff
+      if (sprite.isOnIdleBreak()) {
+        this.idleBreakScheduler.cancelAgentBreakForControl(sprite.agent.id);
+      }
+
       if (targetSprite !== undefined && targetSprite !== sprite) {
-        sprite.startWalkHandoff(targetSprite.homePosition, payload.message, () => {
-          const targetIso = gridToIso(targetSprite.homePosition.x, targetSprite.homePosition.y);
-          this.ripples.push({
-            x: targetIso.x,
-            y: targetIso.y + 4,
-            color: 0x22d3ee,
-            ageSec: 0,
-            durationSec: 0.7,
-          });
-          if (targetSprite.getState() === 'idle') {
-            targetSprite.setState('working', payload.message);
-          }
-        });
+        this.executeHandoffWalk(sprite.agent.id, targetSprite.agent.id, payload.message);
       } else {
         sprite.setState('idle', payload.message);
       }
@@ -441,37 +1539,208 @@ export class OfficeScene {
 
   private readonly handleTick = (ticker: Ticker): void => {
     const deltaSec = Math.min(ticker.deltaMS / 1_000, 0.05);
+    this.playerController.tick(deltaSec);
+    this.idleBreakScheduler.tick(deltaSec);
 
-    for (const sprite of this.spritesById.values()) {
-      sprite.tick(deltaSec);
-      const desk = this.desksById.get(sprite.agent.id);
-      if (desk !== undefined) {
-        this.paintMonitorScreen(desk.screenGlow, sprite.getState());
+    const controlledId = this.playerController.getControlledAgentId();
+    const controlledSprite =
+      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+    if (controlledSprite !== undefined) {
+      const focusPt = controlledSprite.getWorldFocusPoint();
+      this.camera?.setFollowTarget(focusPt.x, focusPt.y);
+    } else if (this.autoDirectorEnabled) {
+      // Auto-Director priority: walk_handoff -> alert -> working -> smooth return to overview
+      let directorTarget: AgentSprite | null = null;
+      let directorPriority = 0;
+
+      for (const sprite of this.spritesById.values()) {
+        const st = sprite.getState();
+        const prio =
+          st === 'walk_handoff' ? 3 : st === 'alert' ? 2 : st === 'working' ? 1 : 0;
+        if (prio > directorPriority) {
+          directorPriority = prio;
+          directorTarget = sprite;
+        }
+      }
+
+      if (directorTarget !== null && this.camera !== null) {
+        this.autoDirectorWasTracking = true;
+        const focusPt = directorTarget.getWorldFocusPoint();
+        this.camera.setFollowTarget(focusPt.x, focusPt.y, {
+          targetScale: Math.max(this.camera.getScale(), 1.12),
+          lerpRate: 4.2,
+          allowManualPanBreak: true,
+        });
+      } else if (this.autoDirectorWasTracking) {
+        this.autoDirectorWasTracking = false;
+        this.camera?.animateToOverview();
       }
     }
 
+    this.camera?.tick(deltaSec);
+    this.dayNightLighting.tick(deltaSec);
+    this.ambientFxLayer.setNightIntensity(this.dayNightLighting.getNightIntensity());
+
+    const walkingPositions: DeskPosition[] = [...this.idleBreakScheduler.getActiveWalkingPositions()];
+    const workingDeskPoints: IsoPoint[] = [];
+    const coworkerCandidates: CoworkerCandidate[] = [];
+
+    for (const sprite of this.spritesById.values()) {
+      sprite.tick(deltaSec);
+      const liveState = sprite.getState();
+      const curGrid = sprite.getCurrentGridPosition();
+
+      if (liveState === 'walk_handoff' || sprite.isUnderManualControl()) {
+        walkingPositions.push(curGrid);
+      }
+
+      // Subtle dust puffs beneath walking NPCs (no NPC footstep audio to avoid noise clutter)
+      if (!sprite.isUnderManualControl() && (liveState === 'walk_handoff' || sprite.isOnIdleBreak())) {
+        const tracker = this.npcDustTrackById.get(sprite.agent.id);
+        if (tracker !== undefined) {
+          const moved = Math.hypot(curGrid.x - tracker.lastX, curGrid.y - tracker.lastY);
+          tracker.lastX = curGrid.x;
+          tracker.lastY = curGrid.y;
+          tracker.strideAcc += moved;
+          if (tracker.strideAcc >= 0.72) {
+            tracker.strideAcc %= 0.72;
+            const npcSurface = resolveFloorSurface(
+              curGrid.x,
+              curGrid.y,
+              this.floorplan,
+              this.activeThemeId,
+            );
+            this.footstepDustLayer.spawnDust(
+              sprite.container.position.x,
+              sprite.container.position.y,
+              npcSurface,
+              true,
+            );
+          }
+        } else {
+          this.npcDustTrackById.set(sprite.agent.id, {
+            lastX: curGrid.x,
+            lastY: curGrid.y,
+            strideAcc: 0,
+          });
+        }
+      } else {
+        this.npcDustTrackById.delete(sprite.agent.id);
+      }
+
+      if (controlledId !== null && sprite.agent.id !== controlledId) {
+        coworkerCandidates.push({
+          agent: sprite.agent,
+          gridPosition: curGrid,
+          worldX: sprite.container.position.x,
+          worldY: sprite.container.position.y,
+        });
+      }
+
+      const desk = this.desksById.get(sprite.agent.id);
+      if (desk !== undefined) {
+        this.syncDeskVisualState(desk, liveState);
+        if (liveState === 'working' && !sprite.isUnderManualControl() && !sprite.isOnIdleBreak()) {
+          workingDeskPoints.push({ x: desk.container.position.x, y: desk.container.position.y });
+        }
+      }
+    }
+
+    // Proximity `[E]` target detection & gentle coworker bump greeting during manual control
+    if (this.playerController.getMode() === 'manual' && controlledId !== null && controlledSprite !== undefined) {
+      const playerGrid = controlledSprite.getCurrentGridPosition();
+      const nearest = findNearestInteractionTarget(
+        playerGrid,
+        controlledId,
+        this.floorplan,
+        coworkerCandidates,
+      );
+      this.activeInteractionTarget = nearest;
+      this.interactionPromptLayer.setTarget(nearest);
+      this.playerController.setNearbyInteractionLabel(nearest?.label ?? null);
+
+      const nowMs = Date.now();
+      for (const coworker of coworkerCandidates) {
+        const dist = Math.hypot(
+          playerGrid.x - coworker.gridPosition.x,
+          playerGrid.y - coworker.gridPosition.y,
+        );
+        if (dist <= COWORKER_BUMP_RADIUS_TILES) {
+          const lastGreetedAt = this.coworkerBumpCooldownById.get(coworker.agent.id) ?? 0;
+          if (nowMs - lastGreetedAt >= 4_500) {
+            this.greetCoworker(coworker.agent.id);
+            break;
+          }
+        }
+      }
+    } else {
+      if (this.activeInteractionTarget !== null) {
+        this.activeInteractionTarget = null;
+        this.interactionPromptLayer.setTarget(null);
+        this.playerController.setNearbyInteractionLabel(null);
+      }
+    }
+
+    // Update proximity-triggered 3-frame auto doors (AI handoffs + controlled agent + idle breaks)
+    for (const door of this.doors) {
+      door.tick(deltaSec, walkingPositions);
+    }
+
+    this.footstepDustLayer.tick(deltaSec);
+    this.ambientFxLayer.tick(deltaSec, workingDeskPoints);
+    this.speechBubbleLayer.tick(
+      deltaSec,
+      (agentId) => this.spritesById.get(agentId)?.getHeadAnchorWorldPos() ?? null,
+    );
+    this.interactionPromptLayer.tick(deltaSec);
     this.renderFxLayer(deltaSec);
+    this.emitVisualStatesIfChanged();
   };
 
-  private renderFxLayer(deltaSec: number): void {
-    if (this.fxLayer === null) {
+  private emitVisualStatesIfChanged(): void {
+    if (this.onVisualStatesChange === undefined) {
       return;
     }
-    this.fxLayer.clear();
 
-    // Draw subtle handoff trajectory lines
+    const parts: string[] = [];
+    const snapshot: Record<string, AgentVisualState> = {};
+    for (const [id, sprite] of this.spritesById.entries()) {
+      const state = sprite.getState();
+      snapshot[id] = state;
+      parts.push(`${id}:${state}`);
+    }
+    const sig = parts.join('|');
+    if (sig !== this.lastEmittedVisualStateSig) {
+      this.lastEmittedVisualStateSig = sig;
+      this.onVisualStatesChange(snapshot);
+    }
+  }
+
+  private renderFxLayer(deltaSec: number): void {
+    if (this.fxGraphics === null) {
+      return;
+    }
+    this.fxGraphics.clear();
+
+    const handoffLineColor = parseCssHexToNumber(
+      this.loadedAssets?.theme.manifest.palette.handoffLine ?? '#22d3ee',
+      0x22d3ee,
+    );
+
+    // Draw multi-segment corridor handoff trajectory lines
     for (const sprite of this.spritesById.values()) {
-      const target = sprite.getHandoffTargetGridPosition();
-      if (target !== null) {
-        const fromIso = gridToIso(
+      const remaining = sprite.getRemainingHandoffWaypoints();
+      if (remaining.length > 0) {
+        const currentIso = gridToIso(
           sprite.getCurrentGridPosition().x,
           sprite.getCurrentGridPosition().y,
         );
-        const toIso = gridToIso(target.x, target.y);
-        this.fxLayer
-          .moveTo(fromIso.x, fromIso.y + 4)
-          .lineTo(toIso.x, toIso.y + 4)
-          .stroke({ color: 0x22d3ee, width: 1.5, alpha: 0.45 });
+        this.fxGraphics.moveTo(currentIso.x, currentIso.y + 6);
+        for (const wp of remaining) {
+          const wpIso = gridToIso(wp.x, wp.y);
+          this.fxGraphics.lineTo(wpIso.x, wpIso.y + 6);
+        }
+        this.fxGraphics.stroke({ color: handoffLineColor, width: 1.6, alpha: 0.45 });
       }
     }
 
@@ -491,7 +1760,7 @@ export class OfficeScene {
       const radiusX = 14 + progress * 34;
       const radiusY = 7 + progress * 17;
       const alpha = (1 - progress) * 0.75;
-      this.fxLayer
+      this.fxGraphics
         .ellipse(ripple.x, ripple.y, radiusX, radiusY)
         .stroke({ color: ripple.color, width: 2, alpha });
     }

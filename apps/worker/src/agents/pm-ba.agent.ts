@@ -33,7 +33,7 @@ export class PmBaAgent implements AgentStepHandler {
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "specMarkdown": "<full SPEC.md covering overview, goals, functional & non-functional requirements, user stories, acceptance criteria, and edge cases>",',
+      '  "specMarkdown": "<full SPEC.md covering overview, goals, data entities, core CRUD user flows, acceptance criteria, and edge cases without scope creep>",',
       '  "tasksMarkdown": "<full TASKS.md with prioritized checklists grouped by Architect, UI/UX, Frontend, Backend, QA, Visual Reviewer, DevOps>",',
       '  "summary": "<concise 1-2 sentence handoff summary for System Architect>"',
       '}',

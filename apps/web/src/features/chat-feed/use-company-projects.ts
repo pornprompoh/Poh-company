@@ -8,6 +8,7 @@ import type {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
 import { deleteProjectPermanently } from '@/features/chat-feed/delete-project.service';
+import { soundFxController } from '@/features/sound-fx';
 
 const WORKER_CONTROL_CHANNEL = 'worker-control';
 const WORKER_CONTROL_EVENT = 'control';
@@ -260,6 +261,20 @@ export function useCompanyProjects(
 
           setEntries((prev) => {
             const existing = prev.find((item) => item.project.id === updated.project.id);
+            const prevStatus = existing?.project.status;
+            const nextStatus = updated.project.status;
+
+            if (prevStatus !== undefined && prevStatus !== nextStatus) {
+              if (nextStatus === 'failed') {
+                void soundFxController.play('task:failed');
+              } else if (
+                nextStatus === 'paused' &&
+                (prevStatus === 'running' || prevStatus === 'queued')
+              ) {
+                void soundFxController.play('task:stopped');
+              }
+            }
+
             const preservedEntry: StoredProjectEntry = {
               project: updated.project,
               createdAtMs:
@@ -361,9 +376,11 @@ export function useCompanyProjects(
           created,
           ...prev.filter((item) => item.project.id !== created.project.id),
         ]);
+        void soundFxController.play('task:queued');
         return created.project.id;
       }
 
+      void soundFxController.play('task:queued');
       return isRecord(data) && typeof data.id === 'string' ? data.id : null;
     },
     [companyId, entries],
@@ -402,6 +419,7 @@ export function useCompanyProjects(
       ]);
     }
 
+    void soundFxController.play('task:queued');
     return true;
   }, []);
 
@@ -428,6 +446,7 @@ export function useCompanyProjects(
       );
 
       sendWorkerControlBroadcast(project, 'pause');
+      void soundFxController.play('task:stopped');
       return true;
     },
     [sendWorkerControlBroadcast],

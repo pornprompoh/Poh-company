@@ -7,25 +7,53 @@ import type {
   WorkflowNode,
 } from '@poh-company/shared';
 import { Workflow } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { SplitScreenShell } from '@/components/layout/split-screen-shell';
 import { Button } from '@/components/ui/button';
 import { useCompanyRealtimeBridge } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { getSupabaseClient } from '@/core/supabase-client';
-import { useAgentPool } from '@/features/agent-pool';
+import {
+  AgentFormDrawer,
+  useAgentPool,
+  type CreateAgentInput,
+  type UpdateAgentInput,
+} from '@/features/agent-pool';
 import { useAuth } from '@/features/auth/use-auth';
 import {
   ChatFeedPanel,
   useCompanyProjects,
+  useProjectMessages,
   type CreateProjectInput,
 } from '@/features/chat-feed';
+import {
+  CommandPalette,
+  useRoomShortcuts,
+  type CommandPaletteItem,
+} from '@/features/command-bar';
 import { NodeEditorOverlay } from '@/features/node-editor';
-import { OfficeCanvas } from '@/features/office-canvas';
+import {
+  DEFAULT_OFFICE_THEME_ID,
+  OFFICE_THEMES,
+  OfficeCanvas,
+  type FloorSurfaceKind,
+  type LightingMode,
+  type OfficeCanvasHandle,
+  type OfficeCanvasStateSnapshot,
+  type OfficeThemeId,
+} from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
-import { attachSoundFxListener } from '@/features/sound-fx';
+import {
+  BGM_TRACK_CATALOG,
+  attachSoundFxListener,
+  bgmPlayer,
+  soundFxController,
+  toggleSoundEnabled,
+  updateSoundPreferences,
+  useSoundPreferences,
+} from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -104,17 +132,34 @@ function parseWorkflowGraph(raw: unknown): WorkflowGraph {
 
 export function CompanyRoom() {
   const { slug = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const requestedProjectId = searchParams.get('project');
+  const consumedQueryProjectIdRef = useRef<string | null>(null);
   const { user } = useAuth();
 
   const [company, setCompany] = useState<Company | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [panelToggleSignal, setPanelToggleSignal] = useState(0);
   const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
+  const [agentRefreshToken, setAgentRefreshToken] = useState(0);
+  const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [sideTab, setSideTab] = useState<'feed' | 'preview'>('feed');
+  const [officeSnapshot, setOfficeSnapshot] = useState<OfficeCanvasStateSnapshot>({
+    activeThemeId: DEFAULT_OFFICE_THEME_ID,
+    lightingMode: 'auto',
+    autoDirectorEnabled: false,
+    isControllingAgent: false,
+    orderedAgents: [],
+  });
+  const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
+  const soundPrefs = useSoundPreferences();
 
-  const { agents: poolAgents } = useAgentPool();
-  const { availability } = useWorkersRealtime();
+  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
+  const { workers, availability } = useWorkersRealtime();
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
+  const projectMessagesResult = useProjectMessages(selectedProjectId);
   const {
     projects,
     queuePositionMap,
@@ -205,18 +250,29 @@ export function CompanyRoom() {
     };
   }, [slug]);
 
-  // Keep selectedProjectId valid and auto-select the most recent project
+  // Keep selectedProjectId valid, honoring optional ?project=<id> deep-link first
   useEffect(() => {
     if (projects.length === 0) {
       setSelectedProjectId(null);
       return;
     }
+
+    if (
+      requestedProjectId !== null &&
+      consumedQueryProjectIdRef.current !== requestedProjectId &&
+      projects.some((item) => item.id === requestedProjectId)
+    ) {
+      consumedQueryProjectIdRef.current = requestedProjectId;
+      setSelectedProjectId(requestedProjectId);
+      return;
+    }
+
     setSelectedProjectId((current) =>
       current !== null && projects.some((item) => item.id === current)
         ? current
         : (projects[0]?.id ?? null),
     );
-  }, [projects]);
+  }, [projects, requestedProjectId]);
 
   const agentMap = useMemo<ReadonlyMap<string, Agent>>(() => {
     const map = new Map<string, Agent>();
@@ -225,6 +281,18 @@ export function CompanyRoom() {
     }
     return map;
   }, [poolAgents]);
+
+  const localOllamaModels = useMemo<string[]>(() => {
+    const models = new Set<string>();
+    for (const worker of workers) {
+      for (const model of worker.available_local_models) {
+        if (model.trim().length > 0) {
+          models.add(model.trim());
+        }
+      }
+    }
+    return Array.from(models);
+  }, [workers]);
 
   const selectedProject = useMemo<Project | null>(
     () => projects.find((item) => item.id === selectedProjectId) ?? null,
@@ -274,12 +342,269 @@ export function CompanyRoom() {
     setOfficeSyncVersion((version) => version + 1);
   }, []);
 
+  const handlePanelCollapsedChange = useCallback((): void => {
+    void soundFxController.play('ui:click');
+  }, []);
+
+  const handleSelectAgentSound = useCallback((): void => {
+    void soundFxController.play('ui:click');
+  }, []);
+
+  const handleOfficeThemeChange = useCallback(
+    (themeId: OfficeThemeId, userInitiated: boolean): void => {
+      soundFxController.setActiveTheme(themeId);
+      if (userInitiated) {
+        void soundFxController.play('theme:switch', { themeOverride: themeId });
+      }
+    },
+    [],
+  );
+
+  const handleOfficeDoorSound = useCallback((action: 'open' | 'close'): void => {
+    void soundFxController.play(action === 'open' ? 'door:open' : 'door:close');
+  }, []);
+
+  const handleOfficeHandoffReceiveSound = useCallback((): void => {
+    void soundFxController.play('handoff:receive');
+  }, []);
+
+  const handleOfficeFootstepSurface = useCallback((surface: FloorSurfaceKind): void => {
+    void soundFxController.play(surface === 'wood' ? 'footstep:wood' : 'footstep:tile');
+  }, []);
+
+  const handleOfficeInteractSound = useCallback((kind: 'buff' | 'greet'): void => {
+    void soundFxController.play(kind === 'buff' ? 'interact:buff' : 'interact:greet');
+  }, []);
+
+  const handleEditAgentFromInspector = useCallback((agent: Agent): void => {
+    void soundFxController.play('ui:click');
+    setEditingAgent(agent);
+  }, []);
+
+  const handleCreateAgentFromRoom = useCallback(
+    async (input: CreateAgentInput): Promise<Agent | null> => {
+      const created = await createAgent(input);
+      if (created !== null) {
+        setAgentRefreshToken((token) => token + 1);
+      }
+      return created;
+    },
+    [createAgent],
+  );
+
+  const handleUpdateAgentFromRoom = useCallback(
+    async (id: string, input: UpdateAgentInput): Promise<Agent | null> => {
+      const updated = await updateAgent(id, input);
+      if (updated !== null) {
+        setAgentRefreshToken((token) => token + 1);
+      }
+      return updated;
+    },
+    [updateAgent],
+  );
+
+  const handleToggleMasterMuteShortcut = useCallback((): void => {
+    const nextEnabled = toggleSoundEnabled();
+    if (nextEnabled) {
+      void bgmPlayer.unlock();
+      void soundFxController.play('ui:toggle', { bypassCooldown: true });
+    }
+  }, []);
+
+  const handleToggleChatPanelShortcut = useCallback((): void => {
+    setPanelToggleSignal((sig) => sig + 1);
+  }, []);
+
+  const handleToggleCommandPalette = useCallback((): void => {
+    void soundFxController.play('ui:click');
+    setCommandPaletteOpen((open) => !open);
+  }, []);
+
+  const handleFocusAgentShortcut = useCallback((zeroBasedIndex: number): void => {
+    officeCanvasRef.current?.focusAgentByPipelineIndex(zeroBasedIndex);
+  }, []);
+
+  useRoomShortcuts({
+    isCommandPaletteOpen: commandPaletteOpen,
+    isControllingAgent: officeSnapshot.isControllingAgent,
+    onToggleCommandPalette: handleToggleCommandPalette,
+    onToggleChatPanel: handleToggleChatPanelShortcut,
+    onToggleMasterMute: handleToggleMasterMuteShortcut,
+    onFocusAgentIndex: handleFocusAgentShortcut,
+  });
+
+  const commandPaletteItems = useMemo<readonly CommandPaletteItem[]>(() => {
+    const items: CommandPaletteItem[] = [
+      // 1. Quick Actions
+      {
+        id: 'action:toggle-panel',
+        group: 'Quick Actions',
+        label: 'Toggle Chat / Control Panel',
+        keywords: 'collapse expand split pane sidebar feed',
+        shortcut: 'Ctrl+B',
+        onSelect: handleToggleChatPanelShortcut,
+      },
+      {
+        id: 'action:toggle-sound',
+        group: 'Quick Actions',
+        label: soundPrefs.enabled ? 'Mute All Audio (SFX & BGM)' : 'Enable All Audio (SFX & BGM)',
+        keywords: 'sound volume mute unmute audio',
+        shortcut: 'M',
+        active: soundPrefs.enabled,
+        onSelect: handleToggleMasterMuteShortcut,
+      },
+      {
+        id: 'action:toggle-director',
+        group: 'Quick Actions',
+        label: officeSnapshot.autoDirectorEnabled
+          ? 'Disable Auto-Director Camera'
+          : 'Enable Auto-Director Camera (Follow Action)',
+        keywords: 'camera follow director broadcast track',
+        active: officeSnapshot.autoDirectorEnabled,
+        onSelect: () => officeCanvasRef.current?.toggleAutoDirector(),
+      },
+      {
+        id: 'action:toggle-workflow',
+        group: 'Quick Actions',
+        label: workflowOverlayOpen ? 'Close Workflow Node Editor' : 'Open Workflow Node Editor',
+        keywords: 'graph nodes edges workflow pipeline',
+        active: workflowOverlayOpen,
+        onSelect: () => {
+          void soundFxController.play('ui:click');
+          setWorkflowOverlayOpen((open) => !open);
+        },
+      },
+      {
+        id: 'action:reset-camera',
+        group: 'Quick Actions',
+        label: 'Reset Camera Overview',
+        keywords: 'zoom fit view center map reset',
+        onSelect: () => officeCanvasRef.current?.resetCameraOverview(),
+      },
+    ];
+
+    // 2. Base Themes
+    for (const theme of OFFICE_THEMES) {
+      items.push({
+        id: `theme:${theme.id}`,
+        group: 'Base Themes',
+        label: `Theme: ${theme.name}`,
+        keywords: `base theme skin ${theme.id} ${theme.tagline}`,
+        dotColor: theme.previewSwatches[2],
+        active: officeSnapshot.activeThemeId === theme.id,
+        onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
+      });
+    }
+
+    // 3. Lighting
+    const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
+      { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
+      { mode: 'day', label: 'Lighting: Day' },
+      { mode: 'night', label: 'Lighting: Night' },
+    ];
+    for (const entry of lightingEntries) {
+      items.push({
+        id: `lighting:${entry.mode}`,
+        group: 'Lighting',
+        label: entry.label,
+        keywords: `light sun moon day night auto ${entry.mode}`,
+        active: officeSnapshot.lightingMode === entry.mode,
+        onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
+      });
+    }
+
+    // 4. Background Music (BGM)
+    items.push({
+      id: 'bgm:toggle',
+      group: 'Background Music',
+      label: soundPrefs.bgmEnabled ? 'Pause Background Music (BGM)' : 'Play Background Music (BGM)',
+      keywords: 'music bgm audio toggle play pause',
+      active: soundPrefs.bgmEnabled,
+      onSelect: () => {
+        const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+        if (next.enabled && next.bgmEnabled) {
+          void bgmPlayer.unlock();
+        }
+        void soundFxController.play('ui:click');
+      },
+    });
+    for (const track of BGM_TRACK_CATALOG) {
+      items.push({
+        id: `bgm:${track.id}`,
+        group: 'Background Music',
+        label: `Music: ${track.title}`,
+        keywords: `bgm track music lofi synth ${track.mood}`,
+        dotColor: track.accentHex,
+        active: soundPrefs.bgmTrackId === track.id,
+        onSelect: () => {
+          void bgmPlayer.unlock();
+          updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+          void soundFxController.play('ui:click');
+        },
+      });
+    }
+
+    // 5. Agents (Focus & Control)
+    officeSnapshot.orderedAgents.forEach((agent, idx) => {
+      const color = agent.sprite_config.color ?? '#38bdf8';
+      items.push({
+        id: `focus:${agent.id}`,
+        group: 'Focus Agent',
+        label: `Focus: ${agent.name}`,
+        keywords: `agent focus camera inspect ${agent.role_key}`,
+        dotColor: color,
+        ...(idx < 9 ? { shortcut: String(idx + 1) } : {}),
+        onSelect: () => officeCanvasRef.current?.focusAgentById(agent.id),
+      });
+    });
+
+    for (const agent of officeSnapshot.orderedAgents) {
+      const color = agent.sprite_config.color ?? '#34d399';
+      items.push({
+        id: `control:${agent.id}`,
+        group: 'Control Character',
+        label: `Control: ${agent.name}`,
+        keywords: `agent control walk wasd play ${agent.role_key}`,
+        dotColor: color,
+        onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
+      });
+    }
+
+    return items;
+  }, [
+    handleToggleChatPanelShortcut,
+    handleToggleMasterMuteShortcut,
+    officeSnapshot.activeThemeId,
+    officeSnapshot.autoDirectorEnabled,
+    officeSnapshot.lightingMode,
+    officeSnapshot.orderedAgents,
+    soundPrefs.bgmEnabled,
+    soundPrefs.bgmTrackId,
+    soundPrefs.enabled,
+    workflowOverlayOpen,
+  ]);
+
   const officeStageSlot = (
     <OfficeCanvas
+      ref={officeCanvasRef}
       key={officeSyncVersion}
       companyId={company?.id}
+      companyDomainType={company?.domain_type}
+      companySlug={company?.slug ?? slug}
       realtimeStatus={realtimeStatus}
       lastEvent={lastEvent}
+      activeProject={selectedProject}
+      recentMessages={projectMessagesResult.messages}
+      overlayOpen={workflowOverlayOpen}
+      agentRefreshToken={agentRefreshToken}
+      onEditAgent={handleEditAgentFromInspector}
+      onSelectSound={handleSelectAgentSound}
+      onThemeChange={handleOfficeThemeChange}
+      onDoorSound={handleOfficeDoorSound}
+      onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
+      onFootstepSurface={handleOfficeFootstepSurface}
+      onInteractSound={handleOfficeInteractSound}
+      onStateSnapshot={setOfficeSnapshot}
     />
   );
 
@@ -345,6 +670,7 @@ export function CompanyRoom() {
             onPauseProject={handlePauseProject}
             onResumeProject={handleResumeProject}
             onDeleteProject={handleDeleteProject}
+            prefetchedMessages={projectMessagesResult}
           />
         ) : (
           <PreviewPanel project={selectedProject} />
@@ -378,6 +704,24 @@ export function CompanyRoom() {
         overlayOpen={workflowOverlayOpen}
         stageLabel="Office"
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
+        storageKey="poh-company:room-split-pane"
+        toggleCollapseSignal={panelToggleSignal}
+        onPanelCollapsedChange={handlePanelCollapsedChange}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        items={commandPaletteItems}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+
+      <AgentFormDrawer
+        open={editingAgent !== null}
+        agent={editingAgent}
+        localOllamaModels={localOllamaModels}
+        onClose={() => setEditingAgent(null)}
+        onCreate={handleCreateAgentFromRoom}
+        onUpdate={handleUpdateAgentFromRoom}
       />
     </div>
   );

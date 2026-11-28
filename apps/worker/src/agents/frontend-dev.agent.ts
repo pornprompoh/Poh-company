@@ -106,8 +106,9 @@ export class FrontendDevAgent implements AgentStepHandler {
       '  "notes": "<short implementation notes for QA>"',
       '}',
       'Rules:',
-      '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px. Keep 1 file = 1 responsibility. No any.',
-      '2. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages or bundlers (no express/vite/webpack/jest unless node_modules exists). Prefer clean semantic HTML/CSS/vanilla JS in public/ and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
+      '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px (zero horizontal overflow on 390px, include loading/empty/error states). Keep 1 file = 1 responsibility. No any.',
+      '2. STRICT API CONTRACT RULE: Match the exact Route Path, HTTP Method, and JSON field names specified in ARCHITECTURE.md and BACKEND_HANDOFF.md. Always call relative API URLs ("/api/...") when served from the same server.',
+      '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Prefer clean semantic HTML/CSS/vanilla JS in public/ and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
     ].join('\n');
 
     const completion = await context.modelRouter.complete({

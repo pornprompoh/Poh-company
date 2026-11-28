@@ -1,0 +1,24 @@
+{
+  "id": "cozy-loft",
+  "name": "Cozy Warm Loft",
+  "style": "Warm Lo-Fi Rhodes & Marimba",
+  "sampleRate": 22050,
+  "cues": {
+    "intro": "intro/startup-intro.wav",
+    "agent:working": "agents/agent-working.wav",
+    "handoff:send": "agents/handoff-send.wav",
+    "handoff:receive": "agents/handoff-receive.wav",
+    "agent:alert": "agents/agent-alert.wav",
+    "task:queued": "tasks/task-queued.wav",
+    "task:done": "tasks/task-done.wav",
+    "task:failed": "tasks/task-failed.wav",
+    "task:stopped": "tasks/task-stopped.wav",
+    "door:open": "environment/door-open.wav",
+    "door:close": "environment/door-close.wav",
+    "theme:switch": "environment/theme-switch.wav",
+    "footstep:wood": "environment/footstep-wood.wav",
+    "footstep:tile": "environment/footstep-tile.wav",
+    "interact:buff": "environment/interact-buff.wav",
+    "interact:greet": "environment/interact-greet.wav"
+  }
+}

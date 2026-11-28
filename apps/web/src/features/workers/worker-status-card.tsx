@@ -38,7 +38,7 @@ export function WorkerStatusCard({ worker }: WorkerStatusCardProps) {
   const statusLabel = isOnline ? 'Online' : worker.isStale ? 'Offline (Stale)' : 'Offline';
 
   return (
-    <Card className="transition-colors hover:border-zinc-700">
+    <Card className="w-full border-zinc-800/80 bg-zinc-900/60 transition-colors hover:border-zinc-700">
       <CardHeader className="flex-row items-start justify-between gap-3 space-y-0 pb-3">
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-2">

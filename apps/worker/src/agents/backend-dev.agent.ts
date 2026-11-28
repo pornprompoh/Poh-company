@@ -124,10 +124,10 @@ export class BackendDevAgent implements AgentStepHandler {
       '  "notes": "<short API endpoints & run instructions for QA>"',
       '}',
       'Rules:',
-      '1. CRITICAL ZERO-DEPENDENCY RULE: Do NOT import uninstalled third-party npm packages (NEVER import express, cors, body-parser, sqlite3, jest, vitest, etc.) because node_modules is not installed in the sandbox. Use ONLY Node.js built-in modules (node:http, node:fs, node:path, node:url, node:test, node:assert/strict).',
+      '1. CRITICAL ZERO-DEPENDENCY RULE: Do NOT import uninstalled third-party npm packages (NEVER import express, cors, body-parser, sqlite3, jest, vitest, etc.) because node_modules is not installed in the sandbox. Use ONLY Node.js built-in modules (node:http, node:fs, node:path, node:url, node:test, node:assert/strict, and optional local SQLite or persistent JSON/in-memory store matching db/migrations/*.sql columns).',
       '2. Read Number(process.env.PORT) || 4100 and bind to 127.0.0.1 so QA ProcessManagerTool can inject ports 4100-4199.',
-      '3. Serve the frontend static files (index.html, .css, .js from public/, dist/, or project root) at "/" with HTTP 200 and proper Content-Type headers, plus "/api/health" returning 200 JSON.',
-      '4. Ensure package.json scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf).',
+      '3. Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md, serve static frontend files (index.html, .css, .js from public/, dist/, or project root) at "/" with HTTP 200 and proper Content-Type headers, and expose GET /api/health returning HTTP 200 JSON { "ok": true }.',
+      '4. Ensure package.json scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf), and include passing API tests via node --test.',
       '5. If static-only landing page, set requiresBackend: false and files: [].',
     ].join('\n');
 

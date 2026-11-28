@@ -20,6 +20,10 @@ const DEFAULT_GITHUB_REPO_PREFIX = 'poh-ai-';
 const DEFAULT_GITHUB_NEW_REPO_PRIVATE = true;
 const DEFAULT_GIT_AUTHOR_NAME = 'Poh-company AI';
 const DEFAULT_GIT_AUTHOR_EMAIL = 'ai-worker@poh-company.local';
+const DEFAULT_WORKER_MAX_CONCURRENCY = 1;
+const MIN_WORKER_MAX_CONCURRENCY = 1;
+const MAX_WORKER_MAX_CONCURRENCY = 3;
+const DEFAULT_CLOUDFLARE_TUNNEL_ENABLED = false;
 
 export type GitHubRepoMode = 'auto_create' | 'single_repo';
 
@@ -69,6 +73,9 @@ export interface WorkerEnvConfig {
   readonly llmModels: LlmModelOverrides;
   readonly llmRequestTimeoutMs: number;
   readonly github: GitHubReleaseConfig;
+  readonly discordWebhookUrl?: string;
+  readonly maxConcurrency: number;
+  readonly cloudflareTunnelEnabled: boolean;
 }
 
 function sanitizeHostname(hostname: string): string {
@@ -178,6 +185,22 @@ function parsePositiveIntWithMin(
     );
   }
 
+  return parsed;
+}
+
+function parseIntInRange(
+  key: string,
+  rawValue: string | undefined,
+  defaultValue: number,
+  minValue: number,
+  maxValue: number,
+): number {
+  const parsed = parsePositiveIntWithMin(key, rawValue, defaultValue, minValue);
+  if (parsed > maxValue) {
+    throw new Error(
+      `Invalid environment variable ${key}="${rawValue ?? String(parsed)}". Expected an integer between ${minValue} and ${maxValue}.`,
+    );
+  }
   return parsed;
 }
 
@@ -328,6 +351,24 @@ export function loadEnv(): WorkerEnvConfig {
       readTrimmedEnv('OLLAMA_LIGHTWEIGHT_MODEL') ?? DEFAULT_LLM_MODELS.ollamaLightweight,
   };
 
+  const rawDiscordWebhookUrl = readTrimmedEnv('DISCORD_WEBHOOK_URL');
+  const discordWebhookUrl =
+    rawDiscordWebhookUrl !== undefined
+      ? validateUrl('DISCORD_WEBHOOK_URL', rawDiscordWebhookUrl)
+      : undefined;
+  const maxConcurrency = parseIntInRange(
+    'WORKER_MAX_CONCURRENCY',
+    readTrimmedEnv('WORKER_MAX_CONCURRENCY'),
+    DEFAULT_WORKER_MAX_CONCURRENCY,
+    MIN_WORKER_MAX_CONCURRENCY,
+    MAX_WORKER_MAX_CONCURRENCY,
+  );
+  const cloudflareTunnelEnabled = parseBooleanEnv(
+    'CLOUDFLARE_TUNNEL_ENABLED',
+    readTrimmedEnv('CLOUDFLARE_TUNNEL_ENABLED'),
+    DEFAULT_CLOUDFLARE_TUNNEL_ENABLED,
+  );
+
   return {
     supabaseUrl,
     supabaseServiceRoleKey,
@@ -342,5 +383,8 @@ export function loadEnv(): WorkerEnvConfig {
     llmModels,
     llmRequestTimeoutMs,
     github,
+    ...(discordWebhookUrl !== undefined ? { discordWebhookUrl } : {}),
+    maxConcurrency,
+    cloudflareTunnelEnabled,
   };
 }

@@ -254,6 +254,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '  "issues": [{ "viewport": "1440" | "390" | "both", "severity": "high" | "medium" | "low", "description": "...", "suggestedFix": "..." }],',
       '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
       '}',
+      'Rule: Fail ("passed": false) ONLY for real visual/usability defects (overlapping layout, horizontal overflow on 390px, unreadable contrast, broken components, or runtime errors); avoid nitpicking minor subjective spacing.',
     ].join('\n');
 
     const completion = await context.modelRouter.complete({

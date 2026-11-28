@@ -5,7 +5,7 @@ import type {
   CompanyAgent,
   DeskPosition,
 } from '@poh-company/shared';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
 
 export interface OfficeAgentEntity {
@@ -17,6 +17,7 @@ export interface UseCompanyAgentsResult {
   readonly entities: readonly OfficeAgentEntity[];
   readonly loading: boolean;
   readonly error: string | null;
+  readonly refetch: () => Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -121,6 +122,40 @@ export function useCompanyAgents(companyId: string | undefined): UseCompanyAgent
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const loadAgents = useCallback(async (): Promise<void> => {
+    if (companyId === undefined || companyId.length === 0) {
+      setEntities([]);
+      setLoading(false);
+      return;
+    }
+
+    const supabase = getSupabaseClient();
+    const { data, error: queryError } = await supabase
+      .from('company_agents')
+      .select(
+        'id, company_id, agent_id, desk_position, agents (id, role_key, name, system_prompt, primary_model, fallback_model, allowed_tools, sprite_config)',
+      )
+      .eq('company_id', companyId);
+
+    if (queryError) {
+      setError(queryError.message);
+      setLoading(false);
+      return;
+    }
+
+    const parsed = (data ?? [])
+      .map((row: unknown) => parseCompanyAgentJoinRow(row))
+      .filter((item): item is OfficeAgentEntity => item !== null)
+      .sort((a, b) => {
+        const dy = a.companyAgent.desk_position.y - b.companyAgent.desk_position.y;
+        return dy !== 0 ? dy : a.companyAgent.desk_position.x - b.companyAgent.desk_position.x;
+      });
+
+    setEntities(parsed);
+    setError(null);
+    setLoading(false);
+  }, [companyId]);
+
   useEffect(() => {
     if (companyId === undefined || companyId.length === 0) {
       setEntities([]);
@@ -129,39 +164,6 @@ export function useCompanyAgents(companyId: string | undefined): UseCompanyAgent
     }
 
     const supabase = getSupabaseClient();
-    let active = true;
-
-    const loadAgents = async (): Promise<void> => {
-      const { data, error: queryError } = await supabase
-        .from('company_agents')
-        .select(
-          'id, company_id, agent_id, desk_position, agents (id, role_key, name, system_prompt, primary_model, fallback_model, allowed_tools, sprite_config)',
-        )
-        .eq('company_id', companyId);
-
-      if (!active) {
-        return;
-      }
-
-      if (queryError) {
-        setError(queryError.message);
-        setLoading(false);
-        return;
-      }
-
-      const parsed = (data ?? [])
-        .map((row: unknown) => parseCompanyAgentJoinRow(row))
-        .filter((item): item is OfficeAgentEntity => item !== null)
-        .sort((a, b) => {
-          const dy = a.companyAgent.desk_position.y - b.companyAgent.desk_position.y;
-          return dy !== 0 ? dy : a.companyAgent.desk_position.x - b.companyAgent.desk_position.x;
-        });
-
-      setEntities(parsed);
-      setError(null);
-      setLoading(false);
-    };
-
     setLoading(true);
     void loadAgents();
 
@@ -179,13 +181,23 @@ export function useCompanyAgents(companyId: string | undefined): UseCompanyAgent
           void loadAgents();
         },
       )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'agents',
+        },
+        () => {
+          void loadAgents();
+        },
+      )
       .subscribe();
 
     return () => {
-      active = false;
       void supabase.removeChannel(channel);
     };
-  }, [companyId]);
+  }, [companyId, loadAgents]);
 
-  return { entities, loading, error };
+  return { entities, loading, error, refetch: loadAgents };
 }

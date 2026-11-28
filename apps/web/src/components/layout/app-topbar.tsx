@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/features/auth/use-auth';
+import { SoundToggleButton } from '@/features/sound-fx';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -110,6 +111,8 @@ export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps)
               {user.email}
             </span>
           )}
+
+          <SoundToggleButton />
 
           <Button
             variant="ghost"
