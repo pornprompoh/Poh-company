@@ -5,16 +5,30 @@ import type {
 } from '../engine/orchestrator.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
 import {
+  ROLE_MASTERY_PROFILES,
+  composeSpecialistSystemPrompt,
+} from './role-mastery.js';
+import {
+  MAX_INTERNAL_SELF_HEAL_ATTEMPTS,
+  buildTargetedDiagnosticHint,
+  listWorkspaceTreeSummary,
+  normalizeErrorFingerprint,
+  summarizeCommandFailure,
+} from './self-heal-helper.js';
+import {
   assertAgentToolAllowed,
   isRecord,
   parseStructuredCodePatch,
 } from './tool-guard.js';
+
+type ParsedCodePatch = NonNullable<ReturnType<typeof parseStructuredCodePatch>>;
 
 const BACKEND_CONTEXT_MARKDOWN = [
   'BRIEF.md',
   'SPEC.md',
   'TASKS.md',
   'ARCHITECTURE.md',
+  'FRONTEND_HANDOFF.md',
   'QA_REPORT.md',
 ] as const;
 
@@ -77,6 +91,51 @@ async function hasRunnablePackageTestScript(context: AgentStepContext): Promise<
   }
 }
 
+async function readFilesForRepairPrompt(
+  context: AgentStepContext,
+  candidatePaths: readonly string[],
+): Promise<string> {
+  const uniquePaths = Array.from(new Set(candidatePaths)).slice(0, MAX_EXISTING_FILES);
+  const blocks: string[] = [];
+  for (const filePath of uniquePaths) {
+    if (await context.sandbox.exists(filePath)) {
+      const content = await context.sandbox.readFile(filePath);
+      const clipped =
+        content.length > MAX_EXISTING_FILE_CHARS
+          ? `${content.slice(0, MAX_EXISTING_FILE_CHARS)}\n/* ...truncated */`
+          : content;
+      blocks.push(`### CURRENT FILE: ${filePath}\n\`\`\`\n${clipped}\n\`\`\``);
+    }
+  }
+  return blocks.join('\n\n');
+}
+
+async function runBackendTestSafely(
+  context: AgentStepContext,
+  patch: ParsedCodePatch | null,
+): Promise<{ readonly result: TerminalCommandResult | null; readonly errorMessage: string | null }> {
+  const shouldRunTest =
+    patch?.testCommand !== undefined || (await hasRunnablePackageTestScript(context));
+  if (!shouldRunTest) {
+    return { result: null, errorMessage: null };
+  }
+
+  assertAgentToolAllowed(context.agent, 'run_test', context.roleKey);
+  try {
+    const result =
+      patch?.testCommand !== undefined
+        ? await context.terminalWhitelist.runCommand({
+            command: patch.testCommand.command,
+            args: patch.testCommand.args,
+          })
+        : await context.terminalWhitelist.runTest();
+    return { result, errorMessage: null };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { result: null, errorMessage: message };
+  }
+}
+
 export class BackendDevAgent implements AgentStepHandler {
   public async execute(context: AgentStepContext): Promise<AgentStepResult> {
     assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
@@ -86,6 +145,7 @@ export class BackendDevAgent implements AgentStepHandler {
       context.sandbox,
       BACKEND_CONTEXT_MARKDOWN,
     );
+    const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
     const { sqlFiles, codeFiles } = await readExistingBackendAndSqlFiles(context);
 
     const isFixOrRevision =
@@ -104,9 +164,18 @@ export class BackendDevAgent implements AgentStepHandler {
       .map(([name, content]) => `### EXISTING FILE: ${name}\n\`\`\`\n${content}\n\`\`\``)
       .join('\n\n');
 
+    const htmlHintLine =
+      workspaceTree.htmlFiles.length > 0
+        ? `Detected HTML entry file(s) to serve at GET "/": ${workspaceTree.htmlFiles.join(', ')}`
+        : 'Detected HTML entry file(s): none yet (serve public/index.html, dist/index.html, or index.html if present).';
+
     const userPrompt = [
       `Project: ${context.project.title}`,
       `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing backend files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
+      '',
+      'Workspace File Tree:',
+      workspaceTree.treeText,
+      htmlHintLine,
       '',
       'Context Documents:',
       mdBlock || '(no markdown docs yet)',
@@ -125,22 +194,28 @@ export class BackendDevAgent implements AgentStepHandler {
       '}',
       'Rules:',
       '1. CRITICAL ZERO-DEPENDENCY RULE: Do NOT import uninstalled third-party npm packages (NEVER import express, cors, body-parser, sqlite3, jest, vitest, etc.) because node_modules is not installed in the sandbox. Use ONLY Node.js built-in modules (node:http, node:fs, node:path, node:url, node:test, node:assert/strict, and optional local SQLite or persistent JSON/in-memory store matching db/migrations/*.sql columns).',
-      '2. Read Number(process.env.PORT) || 4100 and bind to 127.0.0.1 so QA ProcessManagerTool can inject ports 4100-4199.',
-      '3. Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md, serve static frontend files (index.html, .css, .js from public/, dist/, or project root) at "/" with HTTP 200 and proper Content-Type headers, and expose GET /api/health returning HTTP 200 JSON { "ok": true }.',
-      '4. Ensure package.json scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf), and include passing API tests via node --test.',
-      '5. If static-only landing page, set requiresBackend: false and files: [].',
+      '2. PORT & IMPORT SAFETY: Export `createAppServer()` from `server.mjs`, read `Number(process.env.PORT) || 4100` bound to `127.0.0.1`, and ONLY call `server.listen(...)` when executed directly (`if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))`).',
+      '3. STATIC FRONTEND & HEALTH: Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md. Serve static frontend files from the ACTUAL HTML directory shown in Workspace File Tree (searching `public/`, `dist/`, and project root via `path.dirname(fileURLToPath(import.meta.url))`) so `GET /` ALWAYS returns HTTP 200 with `text/html` and `.css`/`.js` return proper MIME types, AND expose `GET /api/health` returning HTTP 200 JSON `{ "ok": true }`.',
+      '4. SELF-CONTAINED TESTS: `node --test` runs with NO external server running. In `server.test.mjs`, import `createAppServer()`, start it on ephemeral port `0` (`await new Promise((r) => server.listen(0, "127.0.0.1", r))`), verify BOTH `GET /api/health` (HTTP 200) AND `GET /` (HTTP 200 HTML when HTML exists) plus CRUD routes against `http://127.0.0.1:${server.address().port}`, and ALWAYS close the server in `finally` / `after()`. NEVER hardcode port 4100 in tests.',
+      '5. CROSS-PLATFORM SCRIPTS: Ensure `package.json` scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf).',
+      '6. If static-only landing page, set requiresBackend: false and files: [].',
     ].join('\n');
 
+    const mastery = ROLE_MASTERY_PROFILES.backend_dev;
+    const specialistSystemPrompt = composeSpecialistSystemPrompt(
+      'backend_dev',
+      agent.system_prompt,
+    );
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
       messages: [
-        { role: 'system', content: agent.system_prompt },
+        { role: 'system', content: specialistSystemPrompt },
         { role: 'user', content: userPrompt },
       ],
       jsonMode: true,
-      temperature: 0.2,
-      maxTokens: 3_500,
+      temperature: mastery.temperature,
+      maxTokens: mastery.maxTokens,
     });
 
     await context.hybridContext.writeRawLog(context.sandbox, {
@@ -162,16 +237,16 @@ export class BackendDevAgent implements AgentStepHandler {
       rawOutput: completion.content,
     });
 
-    const patch = parseStructuredCodePatch(completion.content);
-    const requiresBackend = patch?.requiresBackend ?? true;
+    let activePatch = parseStructuredCodePatch(completion.content);
+    const requiresBackend = activePatch?.requiresBackend ?? true;
 
-    if (!requiresBackend && (patch === null || patch.files.length === 0)) {
+    if (!requiresBackend && (activePatch === null || activePatch.files.length === 0)) {
       const staticHandoff = [
         '# Backend Dev Handoff',
         '',
         `- Project: ${context.project.title}`,
         '- Backend Required: No (static/client-only project)',
-        patch?.notes !== undefined ? `\n## Notes\n${patch.notes}\n` : '',
+        activePatch?.notes !== undefined ? `\n## Notes\n${activePatch.notes}\n` : '',
       ].join('\n');
 
       await context.hybridContext.writeContextMarkdown(
@@ -183,54 +258,197 @@ export class BackendDevAgent implements AgentStepHandler {
       return {
         decision: 'next',
         summary:
-          patch?.summary ??
+          activePatch?.summary ??
           `Backend Dev confirmed "${context.project.title}" is static-only; skipped server creation.`,
         stepStatus: 'completed',
       };
     }
 
-    const writtenFiles: string[] = [];
-    if (patch !== null && patch.files.length > 0) {
-      assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
-      for (const file of patch.files) {
-        const result = await context.sandbox.writeFile(file.path, file.content);
-        writtenFiles.push(result.path);
+    const writtenFilesSet = new Set<string>();
+    const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<void> => {
+      if (patchToApply === null || patchToApply.files.length === 0) {
+        return;
       }
-    }
+      assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
+      for (const file of patchToApply.files) {
+        const result = await context.sandbox.writeFile(file.path, file.content);
+        writtenFilesSet.add(result.path);
+      }
+    };
 
-    let testResult: TerminalCommandResult | null = null;
-    const shouldRunTest =
-      patch?.testCommand !== undefined || (await hasRunnablePackageTestScript(context));
+    await applyPatchFiles(activePatch);
 
-    if (shouldRunTest) {
-      assertAgentToolAllowed(context.agent, 'run_test', context.roleKey);
-      testResult =
-        patch?.testCommand !== undefined
-          ? await context.terminalWhitelist.runCommand({
-              command: patch.testCommand.command,
-              args: patch.testCommand.args,
-            })
-          : await context.terminalWhitelist.runTest();
-
+    let testRun = await runBackendTestSafely(context, activePatch);
+    if (testRun.result !== null || testRun.errorMessage !== null) {
       await context.hybridContext.writeRawLog(context.sandbox, {
         projectId: context.project.id,
         nodeId: context.node.id,
         roleKey: context.roleKey,
         event: 'backend_dev_test_check',
-        rawOutput: `exitCode=${String(testResult.exitCode)}\nSTDOUT:\n${testResult.stdout}\nSTDERR:\n${testResult.stderr}`,
+        rawOutput:
+          testRun.result !== null
+            ? `exitCode=${String(testRun.result.exitCode)}\nSTDOUT:\n${testRun.result.stdout}\nSTDERR:\n${testRun.result.stderr}`
+            : `ERROR:\n${testRun.errorMessage ?? 'unknown error'}`,
       });
     }
 
+    // ------------------------------------------------------------------------
+    // Internal Self-Healing Repair Loop (fixes test/syntax/import/404 bugs
+    // inside this turn without burning Orchestrator QA retry budget!)
+    // Includes a Repeat-Error Circuit Breaker so identical errors stop early.
+    // ------------------------------------------------------------------------
+    let selfHealAttempts = 0;
+    let selfHealed = false;
+    let lastErrorFingerprint: string | null = null;
+    let stoppedByRepeatBreaker = false;
+
+    const isTestFailing = (): boolean =>
+      testRun.errorMessage !== null ||
+      (testRun.result !== null && (testRun.result.exitCode !== 0 || testRun.result.timedOut));
+
+    while (
+      isTestFailing() &&
+      selfHealAttempts < MAX_INTERNAL_SELF_HEAL_ATTEMPTS &&
+      !context.abortSignal.aborted
+    ) {
+      const failureDetail =
+        testRun.errorMessage !== null
+          ? `Test runner error: ${testRun.errorMessage}`
+          : summarizeCommandFailure(testRun.result!);
+
+      const currentFingerprint = normalizeErrorFingerprint(failureDetail);
+      if (lastErrorFingerprint !== null && currentFingerprint === lastErrorFingerprint) {
+        stoppedByRepeatBreaker = true;
+        await context.hybridContext.writeRawLog(context.sandbox, {
+          projectId: context.project.id,
+          nodeId: context.node.id,
+          roleKey: context.roleKey,
+          event: 'backend_dev_self_heal_stopped_repeat',
+          note: `Identical test error repeated (${currentFingerprint.slice(0, 120)}); stopping internal repair loop.`,
+        });
+        break;
+      }
+      lastErrorFingerprint = currentFingerprint;
+      selfHealAttempts += 1;
+
+      const latestTree = await listWorkspaceTreeSummary(context.sandbox);
+      const diagnosticHints = buildTargetedDiagnosticHint(failureDetail, latestTree.allFiles);
+      const currentFilesBlock = await readFilesForRepairPrompt(context, [
+        ...writtenFilesSet,
+        'package.json',
+        'server.mjs',
+        'server.test.mjs',
+      ]);
+
+      const repairPrompt = [
+        `Project: ${context.project.title}`,
+        `SELF-HEALING REPAIR PASS (${selfHealAttempts}/${MAX_INTERNAL_SELF_HEAL_ATTEMPTS})`,
+        'Your backend test verification FAILED. Fix the root cause cleanly right now so `node --test` passes with exit code 0.',
+        '',
+        '### Exact Failure Output',
+        failureDetail,
+        '',
+        '### Targeted Root-Cause Diagnosis',
+        diagnosticHints,
+        '',
+        '### Current Workspace File Tree',
+        latestTree.treeText,
+        latestTree.htmlFiles.length > 0
+          ? `HTML entry file(s) to serve at GET "/": ${latestTree.htmlFiles.join(', ')}`
+          : '',
+        '',
+        currentFilesBlock.length > 0 ? `### Current Files\n${currentFilesBlock}` : '',
+        '',
+        'Respond with ONLY a valid JSON object matching:',
+        '{',
+        '  "requiresBackend": true,',
+        '  "summary": "<concise 1-2 sentence summary of what you fixed>",',
+        '  "files": [{ "path": "relative/path.mjs", "content": "<full updated file contents>" }],',
+        '  "testCommand": { "command": "node", "args": ["--test", "server.test.mjs"] },',
+        '  "startCommand": { "command": "node", "args": ["server.mjs"] },',
+        '  "healthPath": "/api/health",',
+        '  "notes": "<short updated notes for QA>"',
+        '}',
+      ].join('\n');
+
+      const repairCompletion = await context.modelRouter.complete({
+        primaryModel: agent.primary_model,
+        fallbackModel: agent.fallback_model,
+        messages: [
+          { role: 'system', content: specialistSystemPrompt },
+          { role: 'user', content: repairPrompt },
+        ],
+        jsonMode: true,
+        temperature: 0.12,
+        maxTokens: mastery.maxTokens,
+      });
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: `backend_dev_self_heal_attempt_${selfHealAttempts}`,
+        model: {
+          provider: repairCompletion.provider,
+          requestedModel: repairCompletion.requestedModel,
+          actualModel: repairCompletion.actualModel,
+          usedFallback: repairCompletion.usedFallback,
+          ...(repairCompletion.fallbackReason !== undefined
+            ? { fallbackReason: repairCompletion.fallbackReason }
+            : {}),
+          durationMs: repairCompletion.durationMs,
+        },
+        rawPrompt: repairPrompt,
+        rawOutput: repairCompletion.content,
+      });
+
+      const repairPatch = parseStructuredCodePatch(repairCompletion.content);
+      if (repairPatch === null || repairPatch.files.length === 0) {
+        break;
+      }
+
+      activePatch = {
+        ...activePatch,
+        ...repairPatch,
+        testCommand: repairPatch.testCommand ?? activePatch?.testCommand,
+        startCommand: repairPatch.startCommand ?? activePatch?.startCommand,
+        healthPath: repairPatch.healthPath ?? activePatch?.healthPath,
+      };
+      await applyPatchFiles(repairPatch);
+
+      testRun = await runBackendTestSafely(context, activePatch);
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: `backend_dev_self_heal_verify_${selfHealAttempts}`,
+        rawOutput:
+          testRun.result !== null
+            ? `exitCode=${String(testRun.result.exitCode)}\nSTDOUT:\n${testRun.result.stdout}\nSTDERR:\n${testRun.result.stderr}`
+            : `ERROR:\n${testRun.errorMessage ?? 'unknown error'}`,
+      });
+
+      if (!isTestFailing()) {
+        selfHealed = true;
+      }
+    }
+
+    const writtenFiles = Array.from(writtenFilesSet);
+    const testResult = testRun.result;
+    const testFailedFinal = isTestFailing();
+
     const testStatusLine =
-      testResult === null
-        ? 'Not run (no test script detected)'
-        : testResult.exitCode === 0
-          ? `PASS (exit 0 in ${testResult.durationMs}ms)`
-          : `FAIL (exit ${String(testResult.exitCode)})`;
+      testRun.errorMessage !== null
+        ? `FAIL (${testRun.errorMessage.slice(0, 120)})`
+        : testResult === null
+          ? 'Not run (no test script detected)'
+          : testResult.exitCode === 0 && !testResult.timedOut
+            ? `PASS (exit 0 in ${testResult.durationMs}ms${selfHealed ? `, self-healed in ${selfHealAttempts} pass(es)` : ''})`
+            : `FAIL (exit ${String(testResult.exitCode)})`;
 
     const startCommandLine =
-      patch?.startCommand !== undefined
-        ? `${patch.startCommand.command} ${patch.startCommand.args.join(' ')}`.trim()
+      activePatch?.startCommand !== undefined
+        ? `${activePatch.startCommand.command} ${activePatch.startCommand.args.join(' ')}`.trim()
         : 'auto-detect from package.json';
 
     const handoffMarkdown = [
@@ -239,14 +457,19 @@ export class BackendDevAgent implements AgentStepHandler {
       `- Project: ${context.project.title}`,
       `- Mode: ${isFixOrRevision ? 'Fix / Revision' : 'Initial Build'}`,
       `- Test Verification: ${testStatusLine}`,
+      ...(selfHealAttempts > 0
+        ? [
+            `- Internal Self-Heal Passes: ${selfHealAttempts} (${selfHealed ? 'Resolved' : stoppedByRepeatBreaker ? 'Stopped by Repeat-Error Breaker' : 'Still Failing'})`,
+          ]
+        : []),
       `- Start Command: \`${startCommandLine}\``,
-      `- Health Path: \`${patch?.healthPath ?? '/'}\``,
+      `- Health Path: \`${activePatch?.healthPath ?? '/'}\``,
       '',
       '## Files Written',
       writtenFiles.length > 0
         ? writtenFiles.map((file) => `- \`${file}\``).join('\n')
         : '- (no files changed)',
-      patch?.notes !== undefined ? `\n## Notes\n${patch.notes}\n` : '',
+      activePatch?.notes !== undefined ? `\n## Notes\n${activePatch.notes}\n` : '',
     ].join('\n');
 
     await context.hybridContext.writeContextMarkdown(
@@ -257,12 +480,15 @@ export class BackendDevAgent implements AgentStepHandler {
 
     const defaultSummary =
       `Backend Dev updated ${writtenFiles.length} file(s); test: ${testStatusLine}.`;
-    const summary = patch?.summary ?? defaultSummary;
+    const baseSummary = activePatch?.summary ?? defaultSummary;
+    const summary = selfHealed
+      ? `${baseSummary} (Self-healed test failure in ${selfHealAttempts} internal pass(es)).`
+      : baseSummary;
 
     return {
       decision: 'next',
       summary,
-      stepStatus: testResult !== null && testResult.exitCode !== 0 ? 'warning' : 'completed',
+      stepStatus: testFailedFinal ? 'warning' : 'completed',
     };
   }
 }

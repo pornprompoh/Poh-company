@@ -7,6 +7,10 @@ import type {
 import type { GitCommitLogEntry } from '../tools/git-manager.tool.js';
 import { buildSafeRepoName } from '../tools/github-pr.tool.js';
 import {
+  ROLE_MASTERY_PROFILES,
+  composeSpecialistSystemPrompt,
+} from './role-mastery.js';
+import {
   assertAgentToolAllowed,
   parseStructuredLlmJson,
   readNonEmptyString,
@@ -146,16 +150,20 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
     let llmSummary: string | undefined;
 
     try {
+      const mastery = ROLE_MASTERY_PROFILES.devops_release;
       const completion = await context.modelRouter.complete({
         primaryModel: agent.primary_model,
         fallbackModel: agent.fallback_model,
         messages: [
-          { role: 'system', content: agent.system_prompt },
+          {
+            role: 'system',
+            content: composeSpecialistSystemPrompt('devops_release', agent.system_prompt),
+          },
           { role: 'user', content: userPrompt },
         ],
         jsonMode: true,
-        temperature: 0.2,
-        maxTokens: 1_200,
+        temperature: mastery.temperature,
+        maxTokens: mastery.maxTokens,
       });
 
       await context.hybridContext.writeRawLog(context.sandbox, {

@@ -5,6 +5,10 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import {
+  ROLE_MASTERY_PROFILES,
+  composeSpecialistSystemPrompt,
+} from './role-mastery.js';
+import {
   assertAgentToolAllowed,
   parseStructuredLlmJson,
   readNonEmptyString,
@@ -115,16 +119,20 @@ export class CeoManagerAgent implements AgentStepHandler {
       `Rules: Never exceed ${this.maxRetries} retries (return "pause" if stuck). Do not write application code.`,
     ].join('\n');
 
+    const mastery = ROLE_MASTERY_PROFILES.ceo_manager;
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
       messages: [
-        { role: 'system', content: agent.system_prompt },
+        {
+          role: 'system',
+          content: composeSpecialistSystemPrompt('ceo_manager', agent.system_prompt),
+        },
         { role: 'user', content: userPrompt },
       ],
       jsonMode: true,
-      temperature: 0.2,
-      maxTokens: 700,
+      temperature: mastery.temperature,
+      maxTokens: mastery.maxTokens,
     });
 
     await context.hybridContext.writeRawLog(context.sandbox, {
