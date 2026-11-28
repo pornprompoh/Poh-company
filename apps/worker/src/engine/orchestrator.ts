@@ -1,0 +1,966 @@
+import {
+  LOOP_GUARDRAILS,
+  type Agent,
+  type Company,
+  type Project,
+  type ProjectStatus,
+  type WorkflowEdge,
+  type WorkflowGraph,
+  type WorkflowNode,
+} from '@poh-company/shared';
+import type { SupabaseAdminClient } from '../core/supabase-admin.js';
+import type { ModelRouter } from '../llm/model-router.js';
+import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
+import type { ProcessManagerTool } from '../tools/process-manager.tool.js';
+import type { HybridContextService } from './hybrid-context.js';
+import type { PauseController } from './pause-controller.js';
+
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const CORE_CONTEXT_MARKDOWN_FILES = [
+  'BRIEF.md',
+  'SPEC.md',
+  'TASKS.md',
+  'ARCHITECTURE.md',
+  'DESIGN.md',
+  'HANDOFF.md',
+] as const;
+
+export type StepOutcomeDecision = 'next' | 'retry' | 'done' | 'pause';
+
+export interface AgentStepContext {
+  readonly project: Project;
+  readonly company: Company;
+  readonly node: WorkflowNode;
+  readonly agent: Agent | null;
+  readonly roleKey: string;
+  readonly stepIndex: number;
+  readonly sandbox: FileSandboxTool;
+  readonly hybridContext: HybridContextService;
+  readonly modelRouter: ModelRouter;
+  readonly processManager: ProcessManagerTool;
+  readonly abortSignal: AbortSignal;
+}
+
+export interface AgentStepResult {
+  readonly decision: StepOutcomeDecision;
+  readonly summary: string;
+  readonly nextNodeId?: string;
+  readonly retryTargetNodeId?: string;
+  readonly stepStatus?: string;
+  readonly markdownOutputs?: Readonly<Record<string, string>>;
+}
+
+export interface AgentStepHandler {
+  execute(context: AgentStepContext): Promise<AgentStepResult>;
+}
+
+export interface ProjectStatusPatch {
+  readonly status?: ProjectStatus;
+  readonly worker_id?: string | null;
+  readonly current_node_id?: string | null;
+  readonly retry_count?: number;
+  readonly branch_name?: string | null;
+  readonly pr_url?: string | null;
+  readonly local_port?: number | null;
+}
+
+export interface OrchestratorStore {
+  claimNextQueuedProject(workerId: string): Promise<Project | null>;
+  loadCompany(companyId: string): Promise<Company | null>;
+  loadCompanyAgents(companyId: string): Promise<readonly Agent[]>;
+  updateProject(projectId: string, patch: ProjectStatusPatch): Promise<void>;
+  subscribeQueuedProjects(onQueued: () => void): Promise<() => Promise<void>>;
+}
+
+export interface OrchestratorOptions {
+  readonly workerId: string;
+  readonly workspaceRoot: string;
+  readonly hybridContext: HybridContextService;
+  readonly pauseController: PauseController;
+  readonly modelRouter: ModelRouter;
+  readonly processManager: ProcessManagerTool;
+  readonly supabase?: SupabaseAdminClient;
+  readonly store?: OrchestratorStore;
+  readonly pollIntervalMs?: number;
+  readonly maxRetries?: number;
+  readonly defaultStepHandler?: AgentStepHandler;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function clampLoopRetries(requested?: number): number {
+  const value = requested ?? LOOP_GUARDRAILS.defaultMaxRetries;
+  if (value < LOOP_GUARDRAILS.minRetries) {
+    return LOOP_GUARDRAILS.minRetries;
+  }
+  if (value > LOOP_GUARDRAILS.maxRetriesCeiling) {
+    return LOOP_GUARDRAILS.maxRetriesCeiling;
+  }
+  return value;
+}
+
+function isRetryEdge(edge: WorkflowEdge): boolean {
+  return isRecord(edge.data) && edge.data.kind === 'retry';
+}
+
+function buildTopologicalOrder(graph: WorkflowGraph): WorkflowNode[] {
+  const nodeMap = new Map<string, WorkflowNode>();
+  const inDegree = new Map<string, number>();
+  const adjacency = new Map<string, string[]>();
+
+  for (const node of graph.nodes) {
+    nodeMap.set(node.id, node);
+    inDegree.set(node.id, 0);
+    adjacency.set(node.id, []);
+  }
+
+  for (const edge of graph.edges) {
+    if (isRetryEdge(edge)) {
+      continue;
+    }
+    if (!nodeMap.has(edge.source) || !nodeMap.has(edge.target)) {
+      continue;
+    }
+    adjacency.get(edge.source)?.push(edge.target);
+    inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
+  }
+
+  const queue: string[] = [];
+  for (const node of graph.nodes) {
+    if ((inDegree.get(node.id) ?? 0) === 0) {
+      queue.push(node.id);
+    }
+  }
+
+  const ordered: WorkflowNode[] = [];
+  const visited = new Set<string>();
+
+  while (queue.length > 0) {
+    const currentId = queue.shift();
+    if (currentId === undefined || visited.has(currentId)) {
+      continue;
+    }
+    visited.add(currentId);
+    const node = nodeMap.get(currentId);
+    if (node !== undefined) {
+      ordered.push(node);
+    }
+
+    for (const neighbor of adjacency.get(currentId) ?? []) {
+      const nextDegree = (inDegree.get(neighbor) ?? 1) - 1;
+      inDegree.set(neighbor, nextDegree);
+      if (nextDegree <= 0 && !visited.has(neighbor)) {
+        queue.push(neighbor);
+      }
+    }
+  }
+
+  for (const node of graph.nodes) {
+    if (!visited.has(node.id)) {
+      ordered.push(node);
+    }
+  }
+
+  return ordered;
+}
+
+export function resolveEntryNode(graph: WorkflowGraph): WorkflowNode | null {
+  if (graph.nodes.length === 0) {
+    return null;
+  }
+
+  const ceoNode = graph.nodes.find(
+    (node) => node.id === 'ceo_manager' || node.data.role_key === 'ceo_manager',
+  );
+  if (ceoNode !== undefined) {
+    return ceoNode;
+  }
+
+  const ordered = buildTopologicalOrder(graph);
+  return ordered[0] ?? graph.nodes[0] ?? null;
+}
+
+export function routeNextNode(
+  graph: WorkflowGraph,
+  currentNodeId: string,
+  options: {
+    readonly decision?: StepOutcomeDecision;
+    readonly explicitNextNodeId?: string;
+    readonly retryTargetNodeId?: string;
+  } = {},
+): WorkflowNode | null {
+  const decision = options.decision ?? 'next';
+  if (decision === 'done' || decision === 'pause') {
+    return null;
+  }
+
+  const nodeMap = new Map<string, WorkflowNode>(graph.nodes.map((node) => [node.id, node]));
+
+  if (decision === 'retry') {
+    if (options.retryTargetNodeId !== undefined) {
+      const explicitTarget = nodeMap.get(options.retryTargetNodeId);
+      if (explicitTarget !== undefined) {
+        return explicitTarget;
+      }
+    }
+
+    const retryEdge = graph.edges.find(
+      (edge) => edge.source === currentNodeId && isRetryEdge(edge),
+    );
+    if (retryEdge !== undefined) {
+      return nodeMap.get(retryEdge.target) ?? null;
+    }
+    return nodeMap.get(currentNodeId) ?? null;
+  }
+
+  if (options.explicitNextNodeId !== undefined) {
+    const explicitNext = nodeMap.get(options.explicitNextNodeId);
+    if (explicitNext !== undefined) {
+      return explicitNext;
+    }
+  }
+
+  const ordered = buildTopologicalOrder(graph);
+  const currentIdx = ordered.findIndex((node) => node.id === currentNodeId);
+  if (currentIdx === -1) {
+    return null;
+  }
+
+  return ordered[currentIdx + 1] ?? null;
+}
+
+export class DefaultSkeletonStepHandler implements AgentStepHandler {
+  public async execute(context: AgentStepContext): Promise<AgentStepResult> {
+    const existingContext = await context.hybridContext.readRelevantMarkdown(
+      context.sandbox,
+      CORE_CONTEXT_MARKDOWN_FILES,
+    );
+
+    const roleName = context.agent?.name ?? context.node.data.label ?? context.roleKey;
+    const primaryModel = context.agent?.primary_model ?? 'ollama/qwen';
+    const fallbackModel = context.agent?.fallback_model ?? 'ollama/qwen';
+
+    const contextPreview = Object.entries(existingContext)
+      .map(([name, body]) => `## ${name}\n${body}`)
+      .join('\n\n');
+
+    const userPrompt =
+      `Project: ${context.project.title}\n` +
+      `Role: ${roleName} (${context.roleKey})\n` +
+      `Task Prompt: ${context.project.prompt}\n\n` +
+      `Existing Context:\n${contextPreview || '(none)'}\n\n` +
+      `Produce a concise markdown progress note for this step.`;
+
+    let markdownBody = '';
+    let summary = '';
+
+    try {
+      const completion = await context.modelRouter.complete({
+        primaryModel,
+        fallbackModel,
+        messages: [
+          {
+            role: 'system',
+            content:
+              context.agent?.system_prompt ??
+              `You are ${roleName}. Produce concise markdown output for your single responsibility.`,
+          },
+          { role: 'user', content: userPrompt },
+        ],
+        maxTokens: 512,
+        temperature: 0.2,
+      });
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'skeleton_step_llm_complete',
+        model: {
+          provider: completion.provider,
+          requestedModel: completion.requestedModel,
+          actualModel: completion.actualModel,
+          usedFallback: completion.usedFallback,
+          ...(completion.fallbackReason !== undefined
+            ? { fallbackReason: completion.fallbackReason }
+            : {}),
+          durationMs: completion.durationMs,
+        },
+        rawPrompt: userPrompt,
+        rawOutput: completion.content,
+      });
+
+      if (completion.mode === 'dom_check_queue') {
+        markdownBody =
+          `# ${roleName} (DOM Check Queue Fallback)\n\n` +
+          `Vision quota unavailable (${completion.fallbackReason ?? 'rate limited'}). ` +
+          `Queued for DOM/Console check in Phase 3.\n`;
+        summary = `${roleName}: Vision quota unavailable; switched to dom_check_queue fallback.`;
+      } else {
+        markdownBody = `# ${roleName}\n\n${completion.content.trim()}\n`;
+        summary = `${roleName} completed step using ${completion.actualModel}${
+          completion.usedFallback ? ' (fallback)' : ''
+        }.`;
+      }
+    } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'skeleton_step_offline_fallback',
+        rawPrompt: userPrompt,
+        note: `LLM unavailable in Phase 2 skeleton mode (${reason}). Generated deterministic placeholder note.`,
+      });
+
+      markdownBody =
+        `# ${roleName} (Skeleton Step)\n\n` +
+        `- Project: ${context.project.title}\n` +
+        `- Node: \`${context.node.id}\`\n` +
+        `- Note: Offline skeleton execution (no Cloud API key or local Ollama model active).\n`;
+      summary = `${roleName} completed skeleton step (offline placeholder; details logged in worker-run.log).`;
+    }
+
+    const stepFile = `steps/${String(context.stepIndex).padStart(2, '0')}-${context.roleKey}.md`;
+    await context.hybridContext.writeContextMarkdown(context.sandbox, stepFile, markdownBody);
+    await context.hybridContext.writeContextMarkdown(
+      context.sandbox,
+      'HANDOFF.md',
+      `# Latest Handoff\n\n- From: ${roleName} (\`${context.roleKey}\`)\n- Output: \`${stepFile}\`\n- Summary: ${summary}\n`,
+    );
+
+    return {
+      decision: 'next',
+      summary,
+      stepStatus: 'completed',
+    };
+  }
+}
+
+function parseProjectRow(row: unknown): Project | null {
+  if (!isRecord(row)) {
+    return null;
+  }
+
+  const {
+    id,
+    company_id,
+    worker_id,
+    slug,
+    title,
+    prompt,
+    status,
+    current_node_id,
+    retry_count,
+    branch_name,
+    pr_url,
+    local_port,
+  } = row;
+
+  if (
+    typeof id !== 'string' ||
+    typeof company_id !== 'string' ||
+    typeof slug !== 'string' ||
+    typeof title !== 'string' ||
+    typeof prompt !== 'string' ||
+    typeof status !== 'string'
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    company_id,
+    worker_id: typeof worker_id === 'string' ? worker_id : null,
+    slug,
+    title,
+    prompt,
+    status: status as ProjectStatus,
+    current_node_id: typeof current_node_id === 'string' ? current_node_id : null,
+    retry_count: typeof retry_count === 'number' ? retry_count : 0,
+    branch_name: typeof branch_name === 'string' ? branch_name : null,
+    pr_url: typeof pr_url === 'string' ? pr_url : null,
+    local_port: typeof local_port === 'number' ? local_port : null,
+  };
+}
+
+function parseCompanyRow(row: unknown): Company | null {
+  if (!isRecord(row)) {
+    return null;
+  }
+
+  const { id, slug, name, domain_type, workflow_graph } = row;
+  if (
+    typeof id !== 'string' ||
+    typeof slug !== 'string' ||
+    typeof name !== 'string' ||
+    typeof domain_type !== 'string' ||
+    !isRecord(workflow_graph) ||
+    !Array.isArray(workflow_graph.nodes) ||
+    !Array.isArray(workflow_graph.edges)
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    slug,
+    name,
+    domain_type,
+    workflow_graph: workflow_graph as unknown as WorkflowGraph,
+  };
+}
+
+function parseAgentRow(row: unknown): Agent | null {
+  if (!isRecord(row)) {
+    return null;
+  }
+
+  const {
+    id,
+    role_key,
+    name,
+    system_prompt,
+    primary_model,
+    fallback_model,
+    allowed_tools,
+    sprite_config,
+  } = row;
+
+  if (
+    typeof id !== 'string' ||
+    typeof role_key !== 'string' ||
+    typeof name !== 'string' ||
+    typeof system_prompt !== 'string' ||
+    typeof primary_model !== 'string' ||
+    typeof fallback_model !== 'string'
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    role_key,
+    name,
+    system_prompt,
+    primary_model,
+    fallback_model,
+    allowed_tools: Array.isArray(allowed_tools) ? (allowed_tools as Agent['allowed_tools']) : [],
+    sprite_config: isRecord(sprite_config) ? (sprite_config as Agent['sprite_config']) : {},
+  };
+}
+
+export function createSupabaseOrchestratorStore(supabase: SupabaseAdminClient): OrchestratorStore {
+  return {
+    async claimNextQueuedProject(workerId: string): Promise<Project | null> {
+      const { data: candidates, error: selectError } = await supabase
+        .from('projects')
+        .select(
+          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port',
+        )
+        .eq('status', 'queued')
+        .or(`worker_id.is.null,worker_id.eq.${workerId}`)
+        .order('created_at', { ascending: true })
+        .limit(1);
+
+      if (selectError) {
+        throw new Error(`Failed to query queued projects: ${selectError.message}`);
+      }
+
+      const candidate = parseProjectRow(candidates?.[0]);
+      if (candidate === null) {
+        return null;
+      }
+
+      const { data: claimedRows, error: claimError } = await supabase
+        .from('projects')
+        .update({
+          status: 'running',
+          worker_id: workerId,
+        })
+        .eq('id', candidate.id)
+        .eq('status', 'queued')
+        .select(
+          'id, company_id, worker_id, slug, title, prompt, status, current_node_id, retry_count, branch_name, pr_url, local_port',
+        );
+
+      if (claimError) {
+        throw new Error(`Failed to claim project "${candidate.id}": ${claimError.message}`);
+      }
+
+      return parseProjectRow(claimedRows?.[0]);
+    },
+
+    async loadCompany(companyId: string): Promise<Company | null> {
+      const { data, error } = await supabase
+        .from('companies')
+        .select('id, slug, name, domain_type, workflow_graph')
+        .eq('id', companyId)
+        .maybeSingle();
+
+      if (error) {
+        throw new Error(`Failed to load company "${companyId}": ${error.message}`);
+      }
+
+      return parseCompanyRow(data);
+    },
+
+    async loadCompanyAgents(companyId: string): Promise<readonly Agent[]> {
+      const { data: bindings, error: bindError } = await supabase
+        .from('company_agents')
+        .select('agent_id')
+        .eq('company_id', companyId);
+
+      if (bindError) {
+        throw new Error(`Failed to load company_agents for "${companyId}": ${bindError.message}`);
+      }
+
+      const agentIds = (bindings ?? [])
+        .map((row: unknown) => (isRecord(row) && typeof row.agent_id === 'string' ? row.agent_id : null))
+        .filter((id): id is string => id !== null);
+
+      if (agentIds.length === 0) {
+        return [];
+      }
+
+      const { data: agents, error: agentError } = await supabase
+        .from('agents')
+        .select(
+          'id, role_key, name, system_prompt, primary_model, fallback_model, allowed_tools, sprite_config',
+        )
+        .in('id', agentIds);
+
+      if (agentError) {
+        throw new Error(`Failed to load agents for "${companyId}": ${agentError.message}`);
+      }
+
+      return (agents ?? [])
+        .map((row: unknown) => parseAgentRow(row))
+        .filter((agent): agent is Agent => agent !== null);
+    },
+
+    async updateProject(projectId: string, patch: ProjectStatusPatch): Promise<void> {
+      const { error } = await supabase.from('projects').update(patch).eq('id', projectId);
+      if (error) {
+        throw new Error(`Failed to update project "${projectId}": ${error.message}`);
+      }
+    },
+
+    async subscribeQueuedProjects(onQueued: () => void): Promise<() => Promise<void>> {
+      const channel = supabase
+        .channel('worker-projects-queue')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'projects' },
+          (payload) => {
+            if (isRecord(payload.new) && payload.new.status === 'queued') {
+              onQueued();
+            }
+          },
+        )
+        .subscribe();
+
+      return async () => {
+        await supabase.removeChannel(channel);
+      };
+    },
+  };
+}
+
+export class Orchestrator {
+  private readonly workerId: string;
+  private readonly workspaceRoot: string;
+  private readonly hybridContext: HybridContextService;
+  private readonly pauseController: PauseController;
+  private readonly modelRouter: ModelRouter;
+  private readonly processManager: ProcessManagerTool;
+  private readonly store: OrchestratorStore;
+  private readonly pollIntervalMs: number;
+  private readonly maxRetries: number;
+  private readonly defaultStepHandler: AgentStepHandler;
+  private readonly agentHandlers = new Map<string, AgentStepHandler>();
+
+  private isStarted = false;
+  private isStopping = false;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubscribeFn: (() => Promise<void>) | null = null;
+  private activeRunPromise: Promise<void> | null = null;
+  private activeProjectId: string | null = null;
+
+  public constructor(options: OrchestratorOptions) {
+    this.workerId = options.workerId;
+    this.workspaceRoot = options.workspaceRoot;
+    this.hybridContext = options.hybridContext;
+    this.pauseController = options.pauseController;
+    this.modelRouter = options.modelRouter;
+    this.processManager = options.processManager;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.maxRetries = clampLoopRetries(options.maxRetries);
+    this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
+
+    if (options.store !== undefined) {
+      this.store = options.store;
+    } else if (options.supabase !== undefined) {
+      this.store = createSupabaseOrchestratorStore(options.supabase);
+    } else {
+      throw new Error('Orchestrator requires either "store" or "supabase".');
+    }
+  }
+
+  public registerAgentHandler(roleKey: string, handler: AgentStepHandler): void {
+    this.agentHandlers.set(roleKey, handler);
+  }
+
+  public routeNext(
+    graph: WorkflowGraph,
+    currentNodeId: string,
+    options?: {
+      readonly decision?: StepOutcomeDecision;
+      readonly explicitNextNodeId?: string;
+      readonly retryTargetNodeId?: string;
+    },
+  ): WorkflowNode | null {
+    return routeNextNode(graph, currentNodeId, options);
+  }
+
+  public async updateProjectStatus(projectId: string, patch: ProjectStatusPatch): Promise<void> {
+    await this.store.updateProject(projectId, patch);
+  }
+
+  public async start(): Promise<void> {
+    if (this.isStarted) {
+      return;
+    }
+
+    this.isStarted = true;
+    this.isStopping = false;
+
+    this.unsubscribeFn = await this.store.subscribeQueuedProjects(() => {
+      this.triggerPoll();
+    });
+
+    this.pollTimer = setInterval(() => {
+      this.triggerPoll();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+
+    this.triggerPoll();
+  }
+
+  public async stop(): Promise<void> {
+    if (!this.isStarted) {
+      return;
+    }
+
+    this.isStopping = true;
+    this.isStarted = false;
+
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+
+    if (this.unsubscribeFn !== null) {
+      const unsub = this.unsubscribeFn;
+      this.unsubscribeFn = null;
+      await unsub();
+    }
+
+    if (this.activeProjectId !== null) {
+      await this.pauseController.requestPause(this.activeProjectId, 'WORKER_SHUTTING_DOWN');
+    }
+
+    if (this.activeRunPromise !== null) {
+      await this.activeRunPromise;
+    }
+  }
+
+  public triggerPoll(): void {
+    if (this.isStopping || this.activeRunPromise !== null) {
+      return;
+    }
+
+    this.activeRunPromise = this.processNextQueuedProject()
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[orchestrator] Queue cycle error: ${reason}`);
+      })
+      .finally(() => {
+        this.activeRunPromise = null;
+        this.activeProjectId = null;
+      });
+  }
+
+  public async processNextQueuedProject(): Promise<boolean> {
+    if (this.isStopping) {
+      return false;
+    }
+
+    const project = await this.store.claimNextQueuedProject(this.workerId);
+    if (project === null) {
+      return false;
+    }
+
+    this.activeProjectId = project.id;
+    const abortSignal = this.pauseController.registerActiveProject(project.id);
+
+    try {
+      await this.executeProjectWorkflow(project, abortSignal);
+      return true;
+    } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
+
+      await this.processManager.stop(project.id);
+      await this.updateProjectStatus(project.id, {
+        status: 'failed',
+        local_port: null,
+      });
+      await this.hybridContext.postSummaryMessage({
+        projectId: project.id,
+        senderAgentId: null,
+        receiverAgentId: null,
+        summaryText: `Project failed: ${reason}`,
+        stepStatus: 'failed',
+      });
+      return true;
+    } finally {
+      this.pauseController.unregisterActiveProject(project.id);
+      this.activeProjectId = null;
+    }
+  }
+
+  private async executeProjectWorkflow(
+    initialProject: Project,
+    abortSignal: AbortSignal,
+  ): Promise<void> {
+    const company = await this.store.loadCompany(initialProject.company_id);
+    if (company === null) {
+      throw new Error(`Company "${initialProject.company_id}" not found.`);
+    }
+
+    const agents = await this.store.loadCompanyAgents(company.id);
+    const agentByRole = new Map<string, Agent>(agents.map((agent) => [agent.role_key, agent]));
+    const agentById = new Map<string, Agent>(agents.map((agent) => [agent.id, agent]));
+
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: this.workspaceRoot,
+      companySlug: company.slug,
+      projectSlug: initialProject.slug,
+    });
+    await sandbox.ensureProjectDir();
+
+    if (!(await sandbox.exists('BRIEF.md'))) {
+      await this.hybridContext.writeContextMarkdown(
+        sandbox,
+        'BRIEF.md',
+        `# ${initialProject.title}\n\n${initialProject.prompt}\n`,
+      );
+    }
+
+    let project: Project = { ...initialProject };
+    let currentNode: WorkflowNode | null =
+      project.current_node_id !== null
+        ? company.workflow_graph.nodes.find((n) => n.id === project.current_node_id) ??
+          resolveEntryNode(company.workflow_graph)
+        : resolveEntryNode(company.workflow_graph);
+
+    if (currentNode === null) {
+      throw new Error(`Company "${company.slug}" workflow_graph has no nodes.`);
+    }
+
+    let stepIndex = 1;
+    const maxStepsGuard = Math.max(company.workflow_graph.nodes.length * (this.maxRetries + 2), 20);
+
+    while (currentNode !== null && stepIndex <= maxStepsGuard) {
+      if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
+        await this.handlePausedExit(project, currentNode.id);
+        return;
+      }
+
+      if (project.current_node_id !== currentNode.id) {
+        project = { ...project, current_node_id: currentNode.id };
+        await this.updateProjectStatus(project.id, { current_node_id: currentNode.id });
+      }
+
+      const roleKey =
+        typeof currentNode.data.role_key === 'string' && currentNode.data.role_key.length > 0
+          ? currentNode.data.role_key
+          : currentNode.id;
+
+      const agent =
+        (typeof currentNode.data.agent_id === 'string'
+          ? agentById.get(currentNode.data.agent_id)
+          : undefined) ??
+        agentByRole.get(roleKey) ??
+        null;
+
+      const agentIdForBroadcast = agent?.id ?? roleKey;
+
+      await this.hybridContext.broadcastAgentEvent({
+        company_id: company.id,
+        project_id: project.id,
+        agent_id: agentIdForBroadcast,
+        event: 'agent:working',
+        message: `Running ${roleKey}`,
+        timestamp: new Date().toISOString(),
+      });
+
+      const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
+      const outcome = await handler.execute({
+        project,
+        company,
+        node: currentNode,
+        agent,
+        roleKey,
+        stepIndex,
+        sandbox,
+        hybridContext: this.hybridContext,
+        modelRouter: this.modelRouter,
+        processManager: this.processManager,
+        abortSignal,
+      });
+
+      if (outcome.markdownOutputs !== undefined) {
+        for (const [fileName, content] of Object.entries(outcome.markdownOutputs)) {
+          await this.hybridContext.writeContextMarkdown(sandbox, fileName, content);
+        }
+      }
+
+      if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
+        await this.handlePausedExit(project, currentNode.id);
+        return;
+      }
+
+      if (outcome.decision === 'pause') {
+        await this.hybridContext.postSummaryMessage({
+          projectId: project.id,
+          senderAgentId: agent?.id ?? null,
+          receiverAgentId: null,
+          summaryText: outcome.summary,
+          stepStatus: outcome.stepStatus ?? 'paused',
+        });
+        await this.pauseController.requestPause(project.id, 'PAUSED_BY_AGENT');
+        await this.hybridContext.broadcastAgentEvent({
+          company_id: company.id,
+          project_id: project.id,
+          agent_id: agentIdForBroadcast,
+          event: 'agent:alert',
+          message: outcome.summary,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (outcome.decision === 'retry') {
+        const nextRetryCount = project.retry_count + 1;
+        project = { ...project, retry_count: nextRetryCount };
+        await this.updateProjectStatus(project.id, { retry_count: nextRetryCount });
+
+        if (nextRetryCount >= this.maxRetries) {
+          const alertMessage =
+            `Loop ceiling reached (${nextRetryCount}/${this.maxRetries} retries) at "${roleKey}". ` +
+            `Auto-paused for Owner review. Last note: ${outcome.summary}`;
+
+          await this.hybridContext.writeRawLog(sandbox, {
+            projectId: project.id,
+            nodeId: currentNode.id,
+            roleKey,
+            event: 'loop_ceiling_auto_pause',
+            note: alertMessage,
+          });
+          await this.hybridContext.postSummaryMessage({
+            projectId: project.id,
+            senderAgentId: agent?.id ?? null,
+            receiverAgentId: null,
+            summaryText: alertMessage,
+            stepStatus: 'paused',
+          });
+          await this.pauseController.requestPause(project.id, 'LOOP_CEILING_REACHED');
+          await this.hybridContext.broadcastAgentEvent({
+            company_id: company.id,
+            project_id: project.id,
+            agent_id: agentIdForBroadcast,
+            event: 'agent:alert',
+            message: alertMessage,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+      }
+
+      const nextNode = this.routeNext(company.workflow_graph, currentNode.id, {
+        decision: outcome.decision,
+        explicitNextNodeId: outcome.nextNodeId,
+        retryTargetNodeId: outcome.retryTargetNodeId,
+      });
+
+      const nextRoleKey =
+        nextNode !== null && typeof nextNode.data.role_key === 'string'
+          ? nextNode.data.role_key
+          : nextNode?.id;
+      const nextAgent =
+        nextRoleKey !== undefined ? agentByRole.get(nextRoleKey) ?? null : null;
+
+      await this.hybridContext.postSummaryMessage({
+        projectId: project.id,
+        senderAgentId: agent?.id ?? null,
+        receiverAgentId: nextAgent?.id ?? null,
+        summaryText: outcome.summary,
+        stepStatus: outcome.stepStatus ?? (outcome.decision === 'retry' ? 'retry' : 'completed'),
+      });
+
+      if (nextNode !== null) {
+        await this.hybridContext.broadcastAgentEvent({
+          company_id: company.id,
+          project_id: project.id,
+          agent_id: agentIdForBroadcast,
+          target_agent_id: nextAgent?.id ?? nextNode.id,
+          event: 'agent:handoff',
+          message: outcome.summary,
+          timestamp: new Date().toISOString(),
+        });
+
+        project = { ...project, current_node_id: nextNode.id };
+        await this.updateProjectStatus(project.id, { current_node_id: nextNode.id });
+      } else {
+        await this.hybridContext.broadcastAgentEvent({
+          company_id: company.id,
+          project_id: project.id,
+          agent_id: agentIdForBroadcast,
+          event: 'agent:idle',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      currentNode = nextNode;
+      stepIndex += 1;
+    }
+
+    await this.processManager.stop(project.id);
+    await this.updateProjectStatus(project.id, {
+      status: 'done',
+      local_port: null,
+    });
+    await this.hybridContext.broadcastAgentEvent({
+      company_id: company.id,
+      project_id: project.id,
+      agent_id: this.workerId,
+      event: 'task:done',
+      message: `Project "${project.title}" completed.`,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private async handlePausedExit(project: Project, currentNodeId: string): Promise<void> {
+    await this.processManager.stop(project.id);
+    await this.updateProjectStatus(project.id, {
+      status: 'paused',
+      current_node_id: currentNodeId,
+      local_port: null,
+    });
+  }
+}

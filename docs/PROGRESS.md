@@ -9,7 +9,7 @@
 | Milestone | เป้าหมายหลัก | สถานะ |
 | :---: | --- | :---: |
 | **M1** | **Skeleton & Heartbeat Ready** — Monorepo, Guardrails, Supabase Cloud DB (7 Tables + RLS + Seed), Headless Worker Heartbeat & Web Dashboard (Google Auth Owner-only) | 🟢 Code & Build Complete (รอยืนยันทดสอบจริงบน Localhost/Vercel + Google Login) |
-| **M2** | Worker Engine, Sandboxed Tools, LLM Router (Rate Limit + Ollama Fallback) & Crash Recovery | ⬜ Pending |
+| **M2** | **Headless Loop & Guardrails Verified** — Sandboxed Tools, LLM Free-Tier Resilience (Rate Limiter + Ollama Fallback), Crash Recovery, Pause/Resume Control & Core Orchestrator | 🟢 Code & Tests Complete (รอยืนยันทดสอบจริงหน้าเว็บ + จำลอง Crash Recovery) |
 | **M3** | Web Dashboard Shell, Google Auth (Owner-only), Company/Agent CRUD & React Flow Workflow Editor | ⬜ Pending |
 | **M4** | PixiJS Pixel Office (Placeholder Sprites), Supabase Realtime Broadcast & Thin E2E Flow | ⬜ Pending |
 | **M5** | Pixel Art Polish, Playwright Visual Reviewer (WebP + Retention), Git/PR Release & Hardening | ⬜ Pending |
@@ -30,11 +30,10 @@
 - [x] **Step 1.6 (Vercel Production Deployment — ปิด Milestone M1):** เชื่อมต่อและ Deploy `apps/web` บน Vercel สำเร็จ (`https://poh-company.vercel.app`) พร้อม Monorepo Project Settings (`Root Directory: apps/web`, `Build Command`, `Output Directory: dist`) และ Environment Variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`) ครบทั้ง `production` และ `preview` *(รอเพิ่ม Redirect URL ใน Supabase Auth และทดสอบล็อกอิน Google + Live Heartbeat จริงเพื่อปิด M1 สมบูรณ์)*
 - [x] **Step 1.7 (GitHub Actions CI):** ตั้งค่า `.github/workflows/ci.yml` (Trigger `push`/`pull_request` บน `main` & `dev` + `workflow_dispatch`, `permissions: contents: read`, `concurrency` cancel-in-progress, Node.js 22 + `pnpm` cache, `--frozen-lockfile`, `shared build` → `typecheck` → `build`) และจำลองรัน Clean CI Build Gate บนเครื่องผ่าน 0 errors พร้อมอัปเดต `docs/ARCHITECTURE_RULES.md`
 
-### Phase 2: Worker Core, Tools & LLM Routing (M2)
-- [ ] **Step 2.1:** สร้างโครงสร้าง `apps/worker` + Worker Heartbeat + Crash Recovery (`running` → `paused`)
-- [ ] **Step 2.2:** พัฒนา Sandboxed Tools (`file-sandbox.tool.ts`, `terminal-whitelist.tool.ts`, `process-manager.tool.ts`) พร้อม Auto-Port `4100–4199` และ Auto-Kill
-- [ ] **Step 2.3:** พัฒนา LLM Router + Rate Limiter + Ollama Fallback (`apps/worker/src/llm/`)
-- [ ] **Step 2.4:** พัฒนา Orchestrator Engine (`engine/orchestrator.ts`) + Anti-Loop Guardrails (`3–5` รอบ + Auto-Pause) + Realtime Control (`pause`/`resume`)
+### Phase 2: Worker Core, Sandbox Guardrails & Free-Tier Resilience (M2)
+- [x] **Step 2.1:** พัฒนา 3 เครื่องมือความปลอดภัยและการคุมโปรเซสใน `apps/worker/src/tools/` (`file-sandbox.tool.ts`, `terminal-whitelist.tool.ts`, `process-manager.tool.ts`) พร้อม Path/Symlink Sandbox, Terminal Whitelist + Secret Env Filtering, Auto-Port `4100–4199` + Cross-platform Auto-Kill Process Tree และชุดทดสอบ `security-tools.test.ts` (ผ่าน 5/5 เคส + Build Gate 0 errors)
+- [x] **Step 2.2:** พัฒนา LLM Free-Tier Resilience Layer ใน `apps/worker/src/llm/` (`rate-limiter.ts`, `ollama-client.ts`, `model-router.ts`) รองรับครบทุกคู่ Primary/Fallback ของพนักงาน 9 ตำแหน่งใน `supabase/seed.sql` รวมถึง `dom_check_queue`, Per-provider Queue + Cooldown หลัง 429, OpenAI-compatible Ollama Local-Only Client, Optional LLM Env Config และชุดทดสอบ `llm-resilience.test.ts` (ผ่านรวม 12/12 เคส + Build Gate 0 errors)
+- [x] **Step 2.3 (ปิด Milestone M2 — Headless Loop & Guardrails Verified):** พัฒนา Core Engine ใน `apps/worker/src/engine/` (`crash-recovery.ts`, `pause-controller.ts`, `hybrid-context.ts`, `orchestrator.ts` พร้อม Pluggable Agent Registry + Skeleton Executor + Loop Ceiling 3–5 รอบ), เชื่อม Startup/Graceful Shutdown ใน `apps/worker/src/index.ts`, เพิ่มแผงควบคุมชั่วคราวสำหรับทดสอบ M2 ใน `apps/web/src/pages/CompanyRoom.tsx` และชุดทดสอบ `core-engine.test.ts` (ผ่านรวม 16/16 เคส + Build Gate 0 errors) *(รอผู้ใช้ยืนยันการทดสอบจริงบนหน้าเว็บ + จำลองปิด/เปิด Worker)*
 
 ### Phase 3: Web App, Auth & Workflow Studio (M3)
 - [ ] **Step 3.1:** สร้างโครงสร้าง `apps/web` (Split-Screen Dark Mode) + Supabase Google Auth (Owner-only)

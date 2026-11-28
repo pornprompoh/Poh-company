@@ -7,6 +7,28 @@ import dotenv from 'dotenv';
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
+const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 60_000;
+const MIN_LLM_REQUEST_TIMEOUT_MS = 5_000;
+
+export const DEFAULT_LLM_MODELS = {
+  geminiFlash: 'gemini-2.5-flash',
+  geminiPro: 'gemini-2.5-pro',
+  geminiVision: 'gemini-2.5-flash',
+  groqDefault: 'llama-3.3-70b-versatile',
+  ollamaQwen: 'qwen2.5:7b',
+  ollamaCoder: 'qwen2.5-coder:7b',
+  ollamaLightweight: 'qwen2.5:3b',
+} as const;
+
+export interface LlmModelOverrides {
+  readonly geminiFlash: string;
+  readonly geminiPro: string;
+  readonly geminiVision: string;
+  readonly groqDefault: string;
+  readonly ollamaQwen: string;
+  readonly ollamaCoder: string;
+  readonly ollamaLightweight: string;
+}
 
 export interface WorkerEnvConfig {
   readonly supabaseUrl: string;
@@ -16,6 +38,10 @@ export interface WorkerEnvConfig {
   readonly workspaceRoot: string;
   readonly ollamaBaseUrl: string;
   readonly heartbeatIntervalMs: number;
+  readonly geminiApiKey?: string;
+  readonly groqApiKey?: string;
+  readonly llmModels: LlmModelOverrides;
+  readonly llmRequestTimeoutMs: number;
 }
 
 function sanitizeHostname(hostname: string): string {
@@ -108,15 +134,20 @@ function validateOllamaLocalUrl(rawUrl: string): string {
   return normalized;
 }
 
-function parseHeartbeatInterval(rawValue: string | undefined): number {
+function parsePositiveIntWithMin(
+  key: string,
+  rawValue: string | undefined,
+  defaultValue: number,
+  minValue: number,
+): number {
   if (rawValue === undefined) {
-    return DEFAULT_HEARTBEAT_INTERVAL_MS;
+    return defaultValue;
   }
 
   const parsed = Number.parseInt(rawValue, 10);
-  if (!Number.isFinite(parsed) || String(parsed) !== rawValue || parsed < MIN_HEARTBEAT_INTERVAL_MS) {
+  if (!Number.isFinite(parsed) || String(parsed) !== rawValue || parsed < minValue) {
     throw new Error(
-      `Invalid environment variable HEARTBEAT_INTERVAL_MS="${rawValue}". Expected an integer >= ${MIN_HEARTBEAT_INTERVAL_MS}.`,
+      `Invalid environment variable ${key}="${rawValue}". Expected an integer >= ${minValue}.`,
     );
   }
 
@@ -168,7 +199,33 @@ export function loadEnv(): WorkerEnvConfig {
   const ollamaBaseUrl = validateOllamaLocalUrl(
     readTrimmedEnv('OLLAMA_BASE_URL') ?? DEFAULT_OLLAMA_BASE_URL,
   );
-  const heartbeatIntervalMs = parseHeartbeatInterval(readTrimmedEnv('HEARTBEAT_INTERVAL_MS'));
+  const heartbeatIntervalMs = parsePositiveIntWithMin(
+    'HEARTBEAT_INTERVAL_MS',
+    readTrimmedEnv('HEARTBEAT_INTERVAL_MS'),
+    DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_HEARTBEAT_INTERVAL_MS,
+  );
+
+  const llmRequestTimeoutMs = parsePositiveIntWithMin(
+    'LLM_REQUEST_TIMEOUT_MS',
+    readTrimmedEnv('LLM_REQUEST_TIMEOUT_MS'),
+    DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+    MIN_LLM_REQUEST_TIMEOUT_MS,
+  );
+
+  const geminiApiKey = readTrimmedEnv('GEMINI_API_KEY');
+  const groqApiKey = readTrimmedEnv('GROQ_API_KEY');
+
+  const llmModels: LlmModelOverrides = {
+    geminiFlash: readTrimmedEnv('GEMINI_FLASH_MODEL') ?? DEFAULT_LLM_MODELS.geminiFlash,
+    geminiPro: readTrimmedEnv('GEMINI_PRO_MODEL') ?? DEFAULT_LLM_MODELS.geminiPro,
+    geminiVision: readTrimmedEnv('GEMINI_VISION_MODEL') ?? DEFAULT_LLM_MODELS.geminiVision,
+    groqDefault: readTrimmedEnv('GROQ_DEFAULT_MODEL') ?? DEFAULT_LLM_MODELS.groqDefault,
+    ollamaQwen: readTrimmedEnv('OLLAMA_QWEN_MODEL') ?? DEFAULT_LLM_MODELS.ollamaQwen,
+    ollamaCoder: readTrimmedEnv('OLLAMA_CODER_MODEL') ?? DEFAULT_LLM_MODELS.ollamaCoder,
+    ollamaLightweight:
+      readTrimmedEnv('OLLAMA_LIGHTWEIGHT_MODEL') ?? DEFAULT_LLM_MODELS.ollamaLightweight,
+  };
 
   return {
     supabaseUrl,
@@ -178,5 +235,9 @@ export function loadEnv(): WorkerEnvConfig {
     workspaceRoot,
     ollamaBaseUrl,
     heartbeatIntervalMs,
+    ...(geminiApiKey !== undefined ? { geminiApiKey } : {}),
+    ...(groqApiKey !== undefined ? { groqApiKey } : {}),
+    llmModels,
+    llmRequestTimeoutMs,
   };
 }

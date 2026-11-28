@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ModelRouter } from '../model-router.js';
+import { OllamaClient } from '../ollama-client.js';
+import { RateLimiter } from '../rate-limiter.js';
+
+function createJsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+}
+
+function createOpenAiBody(content: string): Record<string, unknown> {
+  return {
+    id: 'chatcmpl-test',
+    choices: [{ index: 0, message: { role: 'assistant', content } }],
+    usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+  };
+}
+
+describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
+  describe('RateLimiter', () => {
+    it('enforces per-provider spacing and tracks cooldown after 429', async () => {
+      let virtualNow = 10_000;
+      const sleptDurations: number[] = [];
+
+      const limiter = new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 1_000, requestsPerMinute: 10, defaultCooldownMs: 30_000 },
+        },
+        now: () => virtualNow,
+        sleep: async (ms: number) => {
+          sleptDurations.push(ms);
+          virtualNow += ms;
+        },
+      });
+
+      const executionOrder: number[] = [];
+      await Promise.all([
+        limiter.schedule('gemini', async () => {
+          executionOrder.push(1);
+        }),
+        limiter.schedule('gemini', async () => {
+          executionOrder.push(2);
+        }),
+      ]);
+
+      assert.deepEqual(executionOrder, [1, 2]);
+      assert.deepEqual(sleptDurations, [1_000]);
+
+      assert.equal(limiter.isInCooldown('gemini'), false);
+      limiter.markRateLimited('gemini', 45_000);
+      assert.equal(limiter.isInCooldown('gemini'), true);
+      assert.equal(limiter.getRemainingCooldownMs('gemini'), 45_000);
+
+      virtualNow += 45_000;
+      assert.equal(limiter.isInCooldown('gemini'), false);
+    });
+  });
+
+  describe('OllamaClient', () => {
+    it('sends OpenAI-compatible /v1/chat/completions payload and resolves closest local model', async () => {
+      let capturedUrl = '';
+      let capturedBody: Record<string, unknown> = {};
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        capturedUrl = typeof input === 'string' ? input : input.toString();
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return createJsonResponse(createOpenAiBody('local ollama reply'));
+      };
+
+      const client = new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen2.5-coder:14b', 'llama3.2:3b', 'qwen3:cloud'],
+      });
+
+      const res = await client.chat({
+        model: 'qwen2.5-coder:7b',
+        messages: [{ role: 'user', content: 'hello local' }],
+        temperature: 0.2,
+      });
+
+      assert.equal(capturedUrl, 'http://127.0.0.1:11434/v1/chat/completions');
+      assert.equal(capturedBody.model, 'qwen2.5-coder:14b');
+      assert.equal(capturedBody.stream, false);
+      assert.equal(res.provider, 'ollama');
+      assert.equal(res.model, 'qwen2.5-coder:14b');
+      assert.equal(res.content, 'local ollama reply');
+      assert.equal(res.usage?.totalTokens, 30);
+    });
+  });
+
+  describe('ModelRouter', () => {
+    const createFastLimiter = (): RateLimiter =>
+      new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 60_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 60_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 15_000 },
+        },
+      });
+
+    it('resolves all 9 seeded agent primary/fallback aliases accurately', () => {
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          listLocalModels: async () => ['qwen2.5:7b'],
+        }),
+      });
+
+      assert.deepEqual(router.resolveModelAlias('gemini-flash'), {
+        kind: 'llm',
+        provider: 'gemini',
+        modelId: 'gemini-2.5-flash',
+      });
+      assert.deepEqual(router.resolveModelAlias('gemini-pro-free'), {
+        kind: 'llm',
+        provider: 'gemini',
+        modelId: 'gemini-2.5-pro',
+      });
+      assert.deepEqual(router.resolveModelAlias('gemini-vision'), {
+        kind: 'llm',
+        provider: 'gemini',
+        modelId: 'gemini-2.5-flash',
+      });
+      assert.deepEqual(router.resolveModelAlias('groq'), {
+        kind: 'llm',
+        provider: 'groq',
+        modelId: 'llama-3.3-70b-versatile',
+      });
+      assert.deepEqual(router.resolveModelAlias('ollama/qwen'), {
+        kind: 'llm',
+        provider: 'ollama',
+        modelId: 'qwen2.5:7b',
+      });
+      assert.deepEqual(router.resolveModelAlias('ollama/coder'), {
+        kind: 'llm',
+        provider: 'ollama',
+        modelId: 'qwen2.5-coder:7b',
+      });
+      assert.deepEqual(router.resolveModelAlias('ollama/lightweight'), {
+        kind: 'llm',
+        provider: 'ollama',
+        modelId: 'qwen2.5:3b',
+      });
+      assert.deepEqual(router.resolveModelAlias('dom_check_queue'), {
+        kind: 'dom_check_queue',
+      });
+    });
+
+    it('calls primary Gemini/Groq model directly when healthy (usedFallback: false)', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        calledUrls.push(typeof input === 'string' ? input : input.toString());
+        return createJsonResponse(createOpenAiBody('gemini primary ok'));
+      };
+
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => ['qwen2.5:7b'],
+        }),
+        geminiApiKey: 'test-gemini-key',
+        groqApiKey: 'test-groq-key',
+        fetchFn: mockFetch,
+      });
+
+      const result = await router.complete({
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'write spec' }],
+      });
+
+      assert.equal(result.mode, 'llm');
+      assert.equal(result.provider, 'gemini');
+      assert.equal(result.usedFallback, false);
+      assert.equal(result.content, 'gemini primary ok');
+      assert.equal(calledUrls.length, 1);
+      assert.ok(calledUrls[0]?.includes('generativelanguage.googleapis.com'));
+    });
+
+    it('records cooldown on 429, switches to fallback, and skips primary on subsequent request', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        calledUrls.push(url);
+
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return createJsonResponse(
+            { error: { message: 'RESOURCE_EXHAUSTED: free tier quota exceeded' } },
+            429,
+            { 'Retry-After': '60' },
+          );
+        }
+        return createJsonResponse(createOpenAiBody('groq fallback ok'));
+      };
+
+      const limiter = createFastLimiter();
+      const router = new ModelRouter({
+        rateLimiter: limiter,
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => ['qwen2.5:7b'],
+        }),
+        geminiApiKey: 'test-gemini-key',
+        groqApiKey: 'test-groq-key',
+        fetchFn: mockFetch,
+      });
+
+      // First call: tries Gemini -> 429 -> marks cooldown -> falls back to Groq
+      const first = await router.complete({
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'task 1' }],
+      });
+      assert.equal(first.provider, 'groq');
+      assert.equal(first.usedFallback, true);
+      assert.equal(first.content, 'groq fallback ok');
+      assert.equal(limiter.isInCooldown('gemini'), true);
+      assert.equal(calledUrls.length, 2);
+
+      // Second call: Gemini is in cooldown -> skips Gemini completely -> hits Groq directly
+      const second = await router.complete({
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'task 2' }],
+      });
+      assert.equal(second.provider, 'groq');
+      assert.equal(second.usedFallback, true);
+      assert.ok(second.fallbackReason?.includes('cooldown'));
+      assert.equal(calledUrls.length, 3);
+      assert.ok(calledUrls[2]?.includes('api.groq.com'));
+    });
+
+    it('returns dom_check_queue mode when gemini-vision hits 429 quota limit', async () => {
+      const mockFetch: typeof fetch = async () =>
+        createJsonResponse({ error: { message: 'Quota exceeded' } }, 429);
+
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => [],
+        }),
+        geminiApiKey: 'test-gemini-key',
+        fetchFn: mockFetch,
+      });
+
+      const result = await router.complete({
+        primaryModel: 'gemini-vision',
+        fallbackModel: 'dom_check_queue',
+        messages: [{ role: 'user', content: 'inspect screenshot' }],
+        imagesBase64Webp: ['UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA='],
+      });
+
+      assert.equal(result.mode, 'dom_check_queue');
+      assert.equal(result.provider, 'dom_check_queue');
+      assert.equal(result.actualModel, 'dom_check_queue');
+      assert.equal(result.usedFallback, true);
+      assert.ok(result.fallbackReason !== undefined);
+    });
+
+    it('skips missing Cloud API key and falls back to Ollama automatically without crashing', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        calledUrls.push(url);
+        return createJsonResponse(createOpenAiBody('ollama local fallback ok'));
+      };
+
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => ['qwen2.5-coder:7b'],
+        }),
+        // Intentionally omit geminiApiKey and groqApiKey
+        fetchFn: mockFetch,
+      });
+
+      const result = await router.complete({
+        primaryModel: 'gemini-pro-free',
+        fallbackModel: 'ollama/coder',
+        messages: [{ role: 'user', content: 'design schema' }],
+      });
+
+      assert.equal(result.mode, 'llm');
+      assert.equal(result.provider, 'ollama');
+      assert.equal(result.actualModel, 'qwen2.5-coder:7b');
+      assert.equal(result.usedFallback, true);
+      assert.ok(result.fallbackReason?.includes('Missing GEMINI_API_KEY'));
+      assert.equal(calledUrls.length, 1);
+      assert.ok(calledUrls[0]?.includes('127.0.0.1:11434/v1/chat/completions'));
+    });
+  });
+});
