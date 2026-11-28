@@ -114,22 +114,22 @@ describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
       assert.deepEqual(router.resolveModelAlias('gemini-flash'), {
         kind: 'llm',
         provider: 'gemini',
-        modelId: 'gemini-2.5-flash',
+        modelId: 'gemini-3.1-flash-lite',
       });
       assert.deepEqual(router.resolveModelAlias('gemini-pro-free'), {
         kind: 'llm',
         provider: 'gemini',
-        modelId: 'gemini-2.5-pro',
+        modelId: 'gemini-3.5-flash',
       });
       assert.deepEqual(router.resolveModelAlias('gemini-vision'), {
         kind: 'llm',
         provider: 'gemini',
-        modelId: 'gemini-2.5-flash',
+        modelId: 'gemini-3.1-flash-lite',
       });
       assert.deepEqual(router.resolveModelAlias('groq'), {
         kind: 'llm',
         provider: 'groq',
-        modelId: 'llama-3.3-70b-versatile',
+        modelId: 'openai/gpt-oss-120b',
       });
       assert.deepEqual(router.resolveModelAlias('ollama/qwen'), {
         kind: 'llm',
@@ -299,6 +299,42 @@ describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
       assert.ok(result.fallbackReason?.includes('Missing GEMINI_API_KEY'));
       assert.equal(calledUrls.length, 1);
       assert.ok(calledUrls[0]?.includes('127.0.0.1:11434/v1/chat/completions'));
+    });
+
+    it('falls back to cross-cloud Groq when Gemini returns HTTP 404/503 and local Ollama is offline', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        calledUrls.push(url);
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return createJsonResponse({ error: { message: 'Model no longer available' } }, 404);
+        }
+        return createJsonResponse(createOpenAiBody('groq cross-cloud ok'));
+      };
+
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => [], // Ollama offline / no local models
+        }),
+        geminiApiKey: 'test-gemini-key',
+        groqApiKey: 'test-groq-key',
+        fetchFn: mockFetch,
+      });
+
+      const result = await router.complete({
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'ollama/qwen',
+        messages: [{ role: 'user', content: 'route task' }],
+      });
+
+      assert.equal(result.mode, 'llm');
+      assert.equal(result.provider, 'groq');
+      assert.equal(result.usedFallback, true);
+      assert.equal(result.content, 'groq cross-cloud ok');
+      assert.ok(calledUrls.some((u) => u.includes('api.groq.com')));
     });
   });
 });

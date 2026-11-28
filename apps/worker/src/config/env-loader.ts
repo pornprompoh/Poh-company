@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  type WorkspaceLayout,
+} from './workspace-path.js';
 
+const DEFAULT_WINDOWS_WORKSPACE_ROOT = 'D:\\poh-company';
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -23,10 +28,10 @@ export interface GitHubReleaseConfig {
 }
 
 export const DEFAULT_LLM_MODELS = {
-  geminiFlash: 'gemini-2.5-flash',
-  geminiPro: 'gemini-2.5-pro',
-  geminiVision: 'gemini-2.5-flash',
-  groqDefault: 'llama-3.3-70b-versatile',
+  geminiFlash: 'gemini-3.1-flash-lite',
+  geminiPro: 'gemini-3.5-flash',
+  geminiVision: 'gemini-3.1-flash-lite',
+  groqDefault: 'openai/gpt-oss-120b',
   ollamaQwen: 'qwen2.5:7b',
   ollamaCoder: 'qwen2.5-coder:7b',
   ollamaLightweight: 'qwen2.5:3b',
@@ -48,6 +53,7 @@ export interface WorkerEnvConfig {
   readonly workerId: string;
   readonly workerName: string;
   readonly workspaceRoot: string;
+  readonly workspaceLayout: WorkspaceLayout;
   readonly ollamaBaseUrl: string;
   readonly heartbeatIntervalMs: number;
   readonly geminiApiKey?: string;
@@ -167,7 +173,23 @@ function parsePositiveIntWithMin(
   return parsed;
 }
 
+function parseWorkspaceLayout(rawValue: string | undefined): WorkspaceLayout {
+  if (rawValue === undefined) {
+    return DEFAULT_WORKSPACE_LAYOUT;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'flat' || normalized === 'nested') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable WORKSPACE_LAYOUT="${rawValue}". Expected "flat" or "nested".`,
+  );
+}
+
 function resolveDefaultWorkspaceRoot(repoRootDir: string): string {
+  if (process.platform === 'win32') {
+    return DEFAULT_WINDOWS_WORKSPACE_ROOT;
+  }
   const workspaceManifest = path.join(repoRootDir, 'pnpm-workspace.yaml');
   if (existsSync(workspaceManifest)) {
     return path.join(repoRootDir, 'workspaces');
@@ -208,6 +230,7 @@ export function loadEnv(): WorkerEnvConfig {
   const workspaceRoot = rawWorkspaceRoot
     ? path.resolve(rawWorkspaceRoot)
     : resolveDefaultWorkspaceRoot(repoRootDir);
+  const workspaceLayout = parseWorkspaceLayout(readTrimmedEnv('WORKSPACE_LAYOUT'));
 
   const ollamaBaseUrl = validateOllamaLocalUrl(
     readTrimmedEnv('OLLAMA_BASE_URL') ?? DEFAULT_OLLAMA_BASE_URL,
@@ -258,6 +281,7 @@ export function loadEnv(): WorkerEnvConfig {
     workerId,
     workerName,
     workspaceRoot,
+    workspaceLayout,
     ollamaBaseUrl,
     heartbeatIntervalMs,
     ...(geminiApiKey !== undefined ? { geminiApiKey } : {}),

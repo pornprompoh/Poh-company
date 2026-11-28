@@ -9,7 +9,11 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { resolveProjectWorkspace } from '../config/workspace-path.js';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  resolveProjectWorkspace,
+  type WorkspaceLayout,
+} from '../config/workspace-path.js';
 
 const IGNORED_DIRECTORIES = new Set(['node_modules', '.git']);
 
@@ -24,6 +28,7 @@ export interface FileSandboxOptions {
   readonly workspaceRoot: string;
   readonly companySlug: string;
   readonly projectSlug: string;
+  readonly layout?: WorkspaceLayout;
 }
 
 export interface WriteFileResult {
@@ -78,11 +83,26 @@ export class FileSandboxTool {
       options.workspaceRoot,
       options.companySlug,
       options.projectSlug,
+      options.layout ?? DEFAULT_WORKSPACE_LAYOUT,
     );
   }
 
   public async ensureProjectDir(): Promise<string> {
-    await mkdir(this.projectRoot, { recursive: true });
+    try {
+      await mkdir(this.projectRoot, { recursive: true });
+    } catch (error: unknown) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined;
+      if (code === 'ENOENT' || code === 'EINVAL') {
+        throw new FileSandboxError(
+          `Unable to create project directory "${this.projectRoot}". ` +
+            `Ensure the target drive exists or configure WORKSPACE_ROOT in apps/worker/.env.`,
+        );
+      }
+      throw error;
+    }
     return this.projectRoot;
   }
 

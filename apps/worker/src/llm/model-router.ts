@@ -164,6 +164,9 @@ function isFallbackEligibleError(error: LlmProviderError): boolean {
   if (error.isRateLimit || error.isTimeout || error.isNetworkError || error.isAuthError) {
     return true;
   }
+  if (error.statusCode === 404) {
+    return true;
+  }
   return error.statusCode !== undefined && error.statusCode >= 500;
 }
 
@@ -296,12 +299,19 @@ export class ModelRouter {
       });
     }
 
-    return this.executeFallback(request, messages, fallbackReason, startTime);
+    return this.executeFallback(
+      request,
+      messages,
+      primaryTarget.provider,
+      fallbackReason,
+      startTime,
+    );
   }
 
   private async executeFallback(
     request: LlmCompletionRequest,
     messages: readonly LlmMessage[],
+    primaryTargetProvider: LlmProvider,
     primaryFailureReason: string,
     startTime: number,
   ): Promise<LlmCompletionResult> {
@@ -345,6 +355,17 @@ export class ModelRouter {
         }
 
         if (!allowEmergency || fallbackTarget.provider === 'ollama') {
+          const crossCloud = await this.tryCrossCloudFallback(
+            request,
+            messages,
+            primaryTargetProvider,
+            `${primaryFailureReason}; fallback ${fallbackAlias} failed: ${providerError.message}`,
+            startTime,
+          );
+          if (crossCloud !== null) {
+            return crossCloud;
+          }
+
           throw new LlmProviderError({
             provider: providerError.provider,
             ...(providerError.statusCode !== undefined
@@ -386,6 +407,51 @@ export class ModelRouter {
       provider: fallbackTarget.provider,
       message: `${primaryFailureReason}; fallback ${fallbackAlias} unavailable: ${fallbackSkipReason}`,
     });
+  }
+
+  private async tryCrossCloudFallback(
+    request: LlmCompletionRequest,
+    messages: readonly LlmMessage[],
+    failedPrimaryProvider: LlmProvider,
+    combinedReason: string,
+    startTime: number,
+  ): Promise<LlmCompletionResult | null> {
+    const hasImages =
+      request.imagesBase64Webp !== undefined && request.imagesBase64Webp.length > 0;
+
+    // Cross-cloud free fallback when local Ollama is offline:
+    // Gemini (non-vision) -> Groq, or Groq -> Gemini Flash
+    const candidateTarget: Extract<ModelAliasTarget, { kind: 'llm' }> | null =
+      failedPrimaryProvider === 'gemini' && !hasImages
+        ? { kind: 'llm', provider: 'groq', modelId: this.models.groqDefault }
+        : failedPrimaryProvider === 'groq'
+          ? { kind: 'llm', provider: 'gemini', modelId: this.models.geminiFlash }
+          : null;
+
+    if (candidateTarget === null) {
+      return null;
+    }
+
+    if (this.getPreflightSkipReason(candidateTarget.provider) !== undefined) {
+      return null;
+    }
+
+    try {
+      const result = await this.invokeLlmTarget(candidateTarget, messages, request);
+      return {
+        mode: 'llm',
+        content: result.content,
+        provider: candidateTarget.provider,
+        requestedModel: request.primaryModel,
+        actualModel: result.actualModel,
+        usedFallback: true,
+        fallbackReason: combinedReason,
+        ...(result.usage !== undefined ? { usage: result.usage } : {}),
+        durationMs: Date.now() - startTime,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private async executeOllamaEmergencyFallback(

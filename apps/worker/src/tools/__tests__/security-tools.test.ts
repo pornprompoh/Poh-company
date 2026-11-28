@@ -4,6 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { WORKER_PORT_RANGE } from '@poh-company/shared';
+import {
+  resolveProjectWorkspace,
+  sanitizeFolderSegment,
+} from '../../config/workspace-path.js';
 import { FileSandboxError, FileSandboxTool } from '../file-sandbox.tool.js';
 import { ProcessManagerTool, findAvailablePort } from '../process-manager.tool.js';
 import { TerminalSecurityError, TerminalWhitelistTool } from '../terminal-whitelist.tool.js';
@@ -80,6 +84,42 @@ describe('Phase 2 Step 2.1 — Worker Security & Process Tools', () => {
         () => sandbox.appendLog('logs/not-log.txt', 'nope'),
         FileSandboxError,
       );
+    });
+
+    it('resolves flat layout by default, supports nested layout, and blocks illegal/reserved folder names', () => {
+      const flatPath = resolveProjectWorkspace(tempWorkspaceRoot, 'software-house', 'todo-app');
+      assert.equal(flatPath, path.resolve(tempWorkspaceRoot, 'todo-app'));
+
+      const nestedPath = resolveProjectWorkspace(
+        tempWorkspaceRoot,
+        'software-house',
+        'todo-app',
+        'nested',
+      );
+      assert.equal(nestedPath, path.resolve(tempWorkspaceRoot, 'software-house', 'todo-app'));
+
+      assert.equal(sanitizeFolderSegment('landing-page-v1'), 'landing-page-v1');
+
+      for (const badName of [
+        '../escape',
+        'a/b',
+        'a\\b',
+        'CON',
+        'NUL',
+        'com1.txt',
+        'a:b',
+        'a*b',
+        'a?b',
+        'apps',
+        '.git',
+        'node_modules',
+      ]) {
+        assert.throws(
+          () => resolveProjectWorkspace(tempWorkspaceRoot, 'software-house', badName),
+          /Invalid projectSlug/,
+          `Expected "${badName}" to be rejected`,
+        );
+      }
     });
   });
 

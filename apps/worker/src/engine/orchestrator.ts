@@ -9,6 +9,10 @@ import {
   type WorkflowNode,
 } from '@poh-company/shared';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  type WorkspaceLayout,
+} from '../config/workspace-path.js';
 import type { ModelRouter } from '../llm/model-router.js';
 import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import type { GitManagerTool } from '../tools/git-manager.tool.js';
@@ -107,6 +111,7 @@ export interface OrchestratorStore {
 export interface OrchestratorOptions {
   readonly workerId: string;
   readonly workspaceRoot: string;
+  readonly workspaceLayout?: WorkspaceLayout;
   readonly hybridContext: HybridContextService;
   readonly pauseController: PauseController;
   readonly modelRouter: ModelRouter;
@@ -612,6 +617,7 @@ export function createSupabaseOrchestratorStore(supabase: SupabaseAdminClient): 
 export class Orchestrator {
   private readonly workerId: string;
   private readonly workspaceRoot: string;
+  private readonly workspaceLayout: WorkspaceLayout;
   private readonly hybridContext: HybridContextService;
   private readonly pauseController: PauseController;
   private readonly modelRouter: ModelRouter;
@@ -637,6 +643,7 @@ export class Orchestrator {
   public constructor(options: OrchestratorOptions) {
     this.workerId = options.workerId;
     this.workspaceRoot = options.workspaceRoot;
+    this.workspaceLayout = options.workspaceLayout ?? DEFAULT_WORKSPACE_LAYOUT;
     this.hybridContext = options.hybridContext;
     this.pauseController = options.pauseController;
     this.modelRouter = options.modelRouter;
@@ -810,6 +817,7 @@ export class Orchestrator {
       workspaceRoot: this.workspaceRoot,
       companySlug: company.slug,
       projectSlug: initialProject.slug,
+      layout: this.workspaceLayout,
     });
     await sandbox.ensureProjectDir();
     const terminalWhitelist = new TerminalWhitelistTool(sandbox);

@@ -739,7 +739,6 @@ describe('Phase 4 Step 4.5 — Full Offline Edit & FIFO Queue Execution', () => 
     // Verify custom agent wrote <role_key>-handoff.md in sandbox
     const handoffFilePath = path.join(
       tempWorkspaceRoot,
-      'software-house',
       'custom-agent-app',
       'security_auditor-handoff.md',
     );

@@ -31,7 +31,7 @@ async function main(): Promise<void> {
 
   console.info('[worker] Starting Poh-company Headless Worker...');
   console.info(`[worker] ID: ${env.workerId} | Name: ${env.workerName}`);
-  console.info(`[worker] Workspace root: ${workspaceRoot}`);
+  console.info(`[worker] Workspace root: ${workspaceRoot} (layout: ${env.workspaceLayout})`);
   console.info(
     `[worker] Heartbeat interval: ${env.heartbeatIntervalMs}ms | Ollama: ${env.ollamaBaseUrl}`,
   );
@@ -108,6 +108,7 @@ async function main(): Promise<void> {
   const orchestrator = new Orchestrator({
     workerId: env.workerId,
     workspaceRoot,
+    workspaceLayout: env.workspaceLayout,
     hybridContext,
     pauseController,
     modelRouter,

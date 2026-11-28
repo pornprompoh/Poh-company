@@ -106,14 +106,73 @@ function parseProjectEntry(row: unknown): StoredProjectEntry | null {
   };
 }
 
-function slugifyProjectTitle(title: string): string {
-  const base = title
+const RESERVED_FOLDER_SLUGS = new Set<string>([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+  'apps',
+  'packages',
+  'supabase',
+  'docs',
+  'node_modules',
+]);
+
+function formatTimestampSlug(now: Date = new Date()): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const y = now.getFullYear();
+  const m = pad(now.getMonth() + 1);
+  const d = pad(now.getDate());
+  const h = pad(now.getHours());
+  const min = pad(now.getMinutes());
+  return `project-${y}${m}${d}-${h}${min}`;
+}
+
+export function buildCleanProjectSlug(
+  title: string,
+  existingSlugs: ReadonlySet<string>,
+  now: Date = new Date(),
+): string {
+  const asciiBase = title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  const suffix = Date.now().toString(36).slice(-5);
-  return `${base.length > 0 ? base : 'project'}-${suffix}`;
+    .slice(0, 48);
+
+  let base = asciiBase.length > 0 ? asciiBase : formatTimestampSlug(now);
+  if (RESERVED_FOLDER_SLUGS.has(base)) {
+    base = `project-${base}`;
+  }
+
+  if (!existingSlugs.has(base)) {
+    return base;
+  }
+
+  let suffix = 2;
+  while (existingSlugs.has(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
 }
 
 export function useCompanyProjects(
@@ -253,12 +312,15 @@ export function useCompanyProjects(
       }
 
       setError(null);
+      const existingSlugs = new Set<string>(entries.map((item) => item.project.slug));
+      const cleanSlug = buildCleanProjectSlug(cleanTitle, existingSlugs);
+
       const supabase = getSupabaseClient();
       const { data, error: insertError } = await supabase
         .from('projects')
         .insert({
           company_id: companyId,
-          slug: slugifyProjectTitle(cleanTitle),
+          slug: cleanSlug,
           title: cleanTitle,
           prompt: cleanPrompt,
           status: 'queued',
@@ -282,7 +344,7 @@ export function useCompanyProjects(
 
       return isRecord(data) && typeof data.id === 'string' ? data.id : null;
     },
-    [companyId],
+    [companyId, entries],
   );
 
   const submitRevision = useCallback(async (input: SubmitRevisionInput): Promise<boolean> => {
