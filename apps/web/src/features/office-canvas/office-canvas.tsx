@@ -6,7 +6,13 @@ import { Button } from '@/components/ui/button';
 import type { RealtimeBridgeStatus } from '@/core/company-realtime-bridge';
 import { clientEventBus } from '@/core/event-bus';
 import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
-import { resolveCompanyThemeId } from '@/features/office-canvas/office-theme-registry';
+import {
+  getStoredCompanyThemeId,
+  resolveCompanyThemeId,
+  setStoredCompanyThemeId,
+  type OfficeThemeId,
+} from '@/features/office-canvas/office-theme-registry';
+import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
 import { cn } from '@/lib/utils';
 
@@ -40,10 +46,17 @@ export function OfficeCanvas({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<OfficeScene | null>(null);
 
-  const resolvedThemeId = resolveCompanyThemeId({
+  const companyKey = companySlug ?? companyId ?? null;
+  const defaultCompanyThemeId = resolveCompanyThemeId({
     domain_type: companyDomainType,
     slug: companySlug,
   });
+
+  const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(
+    () => getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId,
+  );
+  const [isThemeSwitching, setIsThemeSwitching] = useState(false);
+
   const { entities, loading, error } = useCompanyAgents(companyId);
   const [selectedAgent, setSelectedAgent] = useState<SelectedAgentInfo | null>(null);
 
@@ -54,10 +67,11 @@ export function OfficeCanvas({
       return;
     }
 
+    const initialThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
     const scene = new OfficeScene({
       hostElement,
       eventBus: clientEventBus,
-      themeId: resolvedThemeId,
+      themeId: initialThemeId,
       onAgentSelect: (info) => {
         setSelectedAgent(info);
       },
@@ -73,10 +87,27 @@ export function OfficeCanvas({
     };
   }, []);
 
-  // Sync company theme id when switching companies (future Multi-Theme support)
+  // Re-resolve stored per-company theme when switching between companies
   useEffect(() => {
-    sceneRef.current?.setTheme(resolvedThemeId);
-  }, [resolvedThemeId]);
+    const nextThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
+    setActiveThemeId(nextThemeId);
+    void sceneRef.current?.setTheme(nextThemeId);
+  }, [companyKey, defaultCompanyThemeId]);
+
+  const handleSelectTheme = (nextThemeId: OfficeThemeId): void => {
+    setActiveThemeId(nextThemeId);
+    setStoredCompanyThemeId(companyKey, nextThemeId);
+
+    const scene = sceneRef.current;
+    if (scene === null) {
+      return;
+    }
+
+    setIsThemeSwitching(true);
+    void scene.setTheme(nextThemeId).finally(() => {
+      setIsThemeSwitching(false);
+    });
+  };
 
   // Push latest company agents + desk positions into PixiJS scene
   useEffect(() => {
@@ -151,6 +182,13 @@ export function OfficeCanvas({
           </div>
         )}
       </div>
+
+      {/* Minimal Top-Right Base Theme Switcher HUD */}
+      <ThemeSwitcher
+        activeThemeId={activeThemeId}
+        isSwitching={isThemeSwitching}
+        onSelectTheme={handleSelectTheme}
+      />
 
       {/* Loading / Error / Empty Overlay */}
       {loading && (

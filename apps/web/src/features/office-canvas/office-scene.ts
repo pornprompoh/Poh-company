@@ -300,7 +300,16 @@ export class OfficeScene {
     this.rebuildWorld(entitiesSnapshot);
   }
 
+  private clearEnvironmentLayers(): void {
+    const destroyOpts = { children: true, texture: false, textureSource: false } as const;
+    this.floorLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+    this.wallLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+    this.propsLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
+  }
+
   private clearEntities(): void {
+    const destroyOpts = { children: true, texture: false, textureSource: false } as const;
+
     for (const sprite of this.spritesById.values()) {
       sprite.destroy();
     }
@@ -308,14 +317,12 @@ export class OfficeScene {
     this.spritesByRoleKey.clear();
 
     for (const desk of this.desksById.values()) {
-      desk.container.destroy({ children: true });
+      desk.container.destroy(destroyOpts);
     }
     this.desksById.clear();
 
-    this.floorLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
-    this.wallLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
-    this.propsLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
-    this.overlayLabelLayer?.removeChildren().forEach((child) => child.destroy({ children: true }));
+    this.clearEnvironmentLayers();
+    this.overlayLabelLayer?.removeChildren().forEach((child) => child.destroy(destroyOpts));
     this.fxGraphics?.clear();
     this.ripples.length = 0;
   }
@@ -336,6 +343,8 @@ export class OfficeScene {
 
     const positions = entities.map((item) => item.companyAgent.desk_position);
     const gridBounds = computeGridBounds(positions, 2);
+    this.lastGridBounds = gridBounds;
+    this.lastDeskPositions = positions;
     this.worldBounds = computeWorldScreenBounds(gridBounds);
 
     this.drawFloorGrid(gridBounds);
@@ -607,20 +616,22 @@ export class OfficeScene {
     };
   }
 
-  private syncDeskVisualState(desk: DeskVisual, state: AgentVisualState): void {
-    if (desk.lastRenderedState === state) {
+  private syncDeskVisualState(desk: DeskVisual, state: AgentVisualState, force = false): void {
+    if (!force && desk.lastRenderedState === state) {
       return;
     }
     desk.lastRenderedState = state;
 
     if (desk.deskSprite !== null && this.loadedAssets !== null) {
       const { deskIdle, deskWorking, deskAlert } = this.loadedAssets.theme.furniture;
+      const deskAnchor = this.loadedAssets.theme.manifest.anchors.desk;
       const nextTex =
         state === 'alert'
           ? (deskAlert ?? deskIdle)
           : state === 'working' || state === 'walk_handoff'
             ? (deskWorking ?? deskIdle)
             : deskIdle;
+      desk.deskSprite.anchor.set(deskAnchor.x, deskAnchor.y);
       if (nextTex !== null && desk.deskSprite.texture !== nextTex) {
         desk.deskSprite.texture = nextTex;
       }

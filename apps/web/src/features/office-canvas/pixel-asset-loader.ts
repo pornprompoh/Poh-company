@@ -17,18 +17,40 @@ export interface LoadedThemeAssets {
   readonly base: {
     readonly floorTile: Texture | null;
     readonly floorTileAlt: Texture | null;
+    readonly floorCeo: Texture | null;
+    readonly floorCorridor: Texture | null;
     readonly wallLeft: Texture | null;
     readonly wallRight: Texture | null;
+    readonly wallSign: Texture | null;
+  };
+  readonly partitions: {
+    readonly glassWallLeft: Texture | null;
+    readonly glassWallRight: Texture | null;
+    readonly partitionLowLeft: Texture | null;
+    readonly partitionLowRight: Texture | null;
+  };
+  readonly doors: {
+    readonly glassDoorClosed: Texture | null;
+    readonly glassDoorHalf: Texture | null;
+    readonly glassDoorOpen: Texture | null;
   };
   readonly furniture: {
     readonly deskIdle: Texture | null;
     readonly deskWorking: Texture | null;
     readonly deskAlert: Texture | null;
+    readonly deskCeoIdle: Texture | null;
+    readonly deskCeoWorking: Texture | null;
+    readonly deskCeoAlert: Texture | null;
   };
   readonly props: {
     readonly serverRack: Texture | null;
     readonly plant: Texture | null;
     readonly coffeeStation: Texture | null;
+    readonly whiteboardKanban: Texture | null;
+    readonly whiteboardWireframe: Texture | null;
+    readonly blueprintBoard: Texture | null;
+    readonly waterCooler: Texture | null;
+    readonly trophyShelf: Texture | null;
   };
 }
 
@@ -65,10 +87,6 @@ function enforceNearestScaleMode(texture: Texture): Texture {
   return texture;
 }
 
-/**
- * Loads a single PNG texture via PixiJS Assets.load() with nearest-neighbor scaling.
- * Returns null safely on missing/corrupt files so callers can fall back cleanly.
- */
 export async function loadPixelTexture(url: string): Promise<Texture | null> {
   if (textureCache.has(url)) {
     const cached = textureCache.get(url) ?? null;
@@ -145,37 +163,110 @@ export async function loadThemeAssetsOnly(themeId: OfficeThemeId): Promise<Loade
   }
 
   const manifest = await loadThemeManifest(themeId);
+  const a = manifest.assets;
 
   const [
     floorTile,
     floorTileAlt,
+    floorCeo,
+    floorCorridor,
     wallLeft,
     wallRight,
+    wallSign,
+    glassWallLeft,
+    glassWallRight,
+    partitionLowLeft,
+    partitionLowRight,
+    glassDoorClosed,
+    glassDoorHalf,
+    glassDoorOpen,
     deskIdle,
     deskWorking,
     deskAlert,
+    deskCeoIdle,
+    deskCeoWorking,
+    deskCeoAlert,
     serverRack,
     plant,
     coffeeStation,
+    whiteboardKanban,
+    whiteboardWireframe,
+    blueprintBoard,
+    waterCooler,
+    trophyShelf,
   ] = await Promise.all([
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.floorTile)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.floorTileAlt)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.wallLeft)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.base.wallRight)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskIdle)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskWorking)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.furniture.deskAlert)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.serverRack)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.plant)),
-    loadPixelTexture(getThemeAssetUrl(themeId, manifest.assets.props.coffeeStation)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorTile)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorTileAlt)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorCeo)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorCorridor)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.wallLeft)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.wallRight)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.base.wallSign)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.partitions.glassWallLeft)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.partitions.glassWallRight)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.partitions.partitionLowLeft)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.partitions.partitionLowRight)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.doors.glassDoorClosed)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.doors.glassDoorHalf)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.doors.glassDoorOpen)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskIdle)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskWorking)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskAlert)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskCeoIdle)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskCeoWorking)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.furniture.deskCeoAlert)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.serverRack)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.plant)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.coffeeStation)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.whiteboardKanban)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.whiteboardWireframe)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.blueprintBoard)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.waterCooler)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.trophyShelf)),
   ]);
 
   const loaded: LoadedThemeAssets = {
     manifest,
-    base: { floorTile, floorTileAlt, wallLeft, wallRight },
-    furniture: { deskIdle, deskWorking, deskAlert },
-    props: { serverRack, plant, coffeeStation },
+    base: {
+      floorTile,
+      floorTileAlt,
+      floorCeo,
+      floorCorridor,
+      wallLeft,
+      wallRight,
+      wallSign,
+    },
+    partitions: {
+      glassWallLeft,
+      glassWallRight,
+      partitionLowLeft,
+      partitionLowRight,
+    },
+    doors: {
+      glassDoorClosed,
+      glassDoorHalf,
+      glassDoorOpen,
+    },
+    furniture: {
+      deskIdle,
+      deskWorking,
+      deskAlert,
+      deskCeoIdle,
+      deskCeoWorking,
+      deskCeoAlert,
+    },
+    props: {
+      serverRack,
+      plant,
+      coffeeStation,
+      whiteboardKanban,
+      whiteboardWireframe,
+      blueprintBoard,
+      waterCooler,
+      trophyShelf,
+    },
   };
+
   themeBundleCache.set(themeId, loaded);
   return loaded;
 }

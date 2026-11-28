@@ -7,7 +7,15 @@ export const OFFICE_ASSETS_BASE_URL = '/assets/office';
 export const OFFICE_THEME_STORAGE_PREFIX = 'poh-company:office-theme:';
 
 export type CharacterPoseKey = 'idle' | 'working' | 'alert' | 'walk';
-export type OfficePropKey = 'serverRack' | 'plant' | 'coffeeStation';
+export type OfficePropKey =
+  | 'serverRack'
+  | 'plant'
+  | 'coffeeStation'
+  | 'whiteboardKanban'
+  | 'whiteboardWireframe'
+  | 'blueprintBoard'
+  | 'waterCooler'
+  | 'trophyShelf';
 export type OfficeDecorEdge = 'top-left' | 'top-right' | 'back-left' | 'back-right';
 
 export interface OfficeThemeCatalogItem {
@@ -64,18 +72,40 @@ export interface OfficeThemeAssetMap {
   readonly base: {
     readonly floorTile: string;
     readonly floorTileAlt: string;
+    readonly floorCeo: string;
+    readonly floorCorridor: string;
     readonly wallLeft: string;
     readonly wallRight: string;
+    readonly wallSign: string;
+  };
+  readonly partitions: {
+    readonly glassWallLeft: string;
+    readonly glassWallRight: string;
+    readonly partitionLowLeft: string;
+    readonly partitionLowRight: string;
+  };
+  readonly doors: {
+    readonly glassDoorClosed: string;
+    readonly glassDoorHalf: string;
+    readonly glassDoorOpen: string;
   };
   readonly furniture: {
     readonly deskIdle: string;
     readonly deskWorking: string;
     readonly deskAlert: string;
+    readonly deskCeoIdle: string;
+    readonly deskCeoWorking: string;
+    readonly deskCeoAlert: string;
   };
   readonly props: {
     readonly serverRack: string;
     readonly plant: string;
     readonly coffeeStation: string;
+    readonly whiteboardKanban: string;
+    readonly whiteboardWireframe: string;
+    readonly blueprintBoard: string;
+    readonly waterCooler: string;
+    readonly trophyShelf: string;
   };
 }
 
@@ -116,9 +146,6 @@ const REGISTERED_THEME_IDS: ReadonlySet<string> = new Set<string>(
   OFFICE_THEMES.map((item) => item.id),
 );
 
-/**
- * Registry mapping company domain_type / slug values to installed theme folders.
- */
 const REGISTERED_THEME_ALIASES: Readonly<Record<string, OfficeThemeId>> = {
   software_house: 'software-house',
   'software-house': 'software-house',
@@ -131,7 +158,7 @@ const REGISTERED_THEME_ALIASES: Readonly<Record<string, OfficeThemeId>> = {
 export const DEFAULT_SOFTWARE_HOUSE_MANIFEST: OfficeThemeManifest = {
   id: 'software-house',
   name: 'Software House Studio',
-  version: '1.0.0',
+  version: '2.0.0',
   tileWidth: 104,
   tileHeight: 52,
   anchors: {
@@ -155,29 +182,43 @@ export const DEFAULT_SOFTWARE_HOUSE_MANIFEST: OfficeThemeManifest = {
     base: {
       floorTile: 'base/floor-tile.png',
       floorTileAlt: 'base/floor-tile-alt.png',
+      floorCeo: 'base/floor-ceo.png',
+      floorCorridor: 'base/floor-corridor.png',
       wallLeft: 'base/wall-left.png',
       wallRight: 'base/wall-right.png',
+      wallSign: 'base/wall-sign.png',
+    },
+    partitions: {
+      glassWallLeft: 'partitions/glass-wall-left.png',
+      glassWallRight: 'partitions/glass-wall-right.png',
+      partitionLowLeft: 'partitions/partition-low-left.png',
+      partitionLowRight: 'partitions/partition-low-right.png',
+    },
+    doors: {
+      glassDoorClosed: 'doors/glass-door-closed.png',
+      glassDoorHalf: 'doors/glass-door-half.png',
+      glassDoorOpen: 'doors/glass-door-open.png',
     },
     furniture: {
       deskIdle: 'furniture/desk-idle.png',
       deskWorking: 'furniture/desk-working.png',
       deskAlert: 'furniture/desk-alert.png',
+      deskCeoIdle: 'furniture/desk-ceo-idle.png',
+      deskCeoWorking: 'furniture/desk-ceo-working.png',
+      deskCeoAlert: 'furniture/desk-ceo-alert.png',
     },
     props: {
       serverRack: 'props/server-rack.png',
       plant: 'props/plant.png',
       coffeeStation: 'props/coffee-station.png',
+      whiteboardKanban: 'props/whiteboard-kanban.png',
+      whiteboardWireframe: 'props/whiteboard-wireframe.png',
+      blueprintBoard: 'props/blueprint-board.png',
+      waterCooler: 'props/water-cooler.png',
+      trophyShelf: 'props/trophy-shelf.png',
     },
   },
-  decorPlacements: [
-    { prop: 'plant', edge: 'top-left', offsetX: 0, offsetY: 0 },
-    { prop: 'coffeeStation', edge: 'back-left', offsetX: 0, offsetY: 2 },
-    { prop: 'plant', edge: 'back-left', offsetX: 0, offsetY: 6 },
-    { prop: 'serverRack', edge: 'back-right', offsetX: 5, offsetY: 0 },
-    { prop: 'serverRack', edge: 'back-right', offsetX: 6, offsetY: 0 },
-    { prop: 'serverRack', edge: 'back-right', offsetX: 7, offsetY: 0 },
-    { prop: 'plant', edge: 'top-right', offsetX: 8, offsetY: 0 },
-  ],
+  decorPlacements: [],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -211,7 +252,16 @@ function parseDecorPlacements(
   if (!Array.isArray(raw)) {
     return fallback;
   }
-  const validProps: ReadonlySet<string> = new Set(['serverRack', 'plant', 'coffeeStation']);
+  const validProps: ReadonlySet<string> = new Set([
+    'serverRack',
+    'plant',
+    'coffeeStation',
+    'whiteboardKanban',
+    'whiteboardWireframe',
+    'blueprintBoard',
+    'waterCooler',
+    'trophyShelf',
+  ]);
   const validEdges: ReadonlySet<string> = new Set([
     'top-left',
     'top-right',
@@ -323,6 +373,8 @@ export function parseThemeManifest(
   const rawPalette = isRecord(raw.palette) ? raw.palette : {};
   const rawAssets = isRecord(raw.assets) ? raw.assets : {};
   const rawBaseAssets = isRecord(rawAssets.base) ? rawAssets.base : {};
+  const rawPartitionAssets = isRecord(rawAssets.partitions) ? rawAssets.partitions : {};
+  const rawDoorAssets = isRecord(rawAssets.doors) ? rawAssets.doors : {};
   const rawFurnitureAssets = isRecord(rawAssets.furniture) ? rawAssets.furniture : {};
   const rawPropAssets = isRecord(rawAssets.props) ? rawAssets.props : {};
 
@@ -353,8 +405,42 @@ export function parseThemeManifest(
       base: {
         floorTile: readString(rawBaseAssets, 'floorTile', base.assets.base.floorTile),
         floorTileAlt: readString(rawBaseAssets, 'floorTileAlt', base.assets.base.floorTileAlt),
+        floorCeo: readString(rawBaseAssets, 'floorCeo', base.assets.base.floorCeo),
+        floorCorridor: readString(rawBaseAssets, 'floorCorridor', base.assets.base.floorCorridor),
         wallLeft: readString(rawBaseAssets, 'wallLeft', base.assets.base.wallLeft),
         wallRight: readString(rawBaseAssets, 'wallRight', base.assets.base.wallRight),
+        wallSign: readString(rawBaseAssets, 'wallSign', base.assets.base.wallSign),
+      },
+      partitions: {
+        glassWallLeft: readString(
+          rawPartitionAssets,
+          'glassWallLeft',
+          base.assets.partitions.glassWallLeft,
+        ),
+        glassWallRight: readString(
+          rawPartitionAssets,
+          'glassWallRight',
+          base.assets.partitions.glassWallRight,
+        ),
+        partitionLowLeft: readString(
+          rawPartitionAssets,
+          'partitionLowLeft',
+          base.assets.partitions.partitionLowLeft,
+        ),
+        partitionLowRight: readString(
+          rawPartitionAssets,
+          'partitionLowRight',
+          base.assets.partitions.partitionLowRight,
+        ),
+      },
+      doors: {
+        glassDoorClosed: readString(
+          rawDoorAssets,
+          'glassDoorClosed',
+          base.assets.doors.glassDoorClosed,
+        ),
+        glassDoorHalf: readString(rawDoorAssets, 'glassDoorHalf', base.assets.doors.glassDoorHalf),
+        glassDoorOpen: readString(rawDoorAssets, 'glassDoorOpen', base.assets.doors.glassDoorOpen),
       },
       furniture: {
         deskIdle: readString(rawFurnitureAssets, 'deskIdle', base.assets.furniture.deskIdle),
@@ -364,11 +450,43 @@ export function parseThemeManifest(
           base.assets.furniture.deskWorking,
         ),
         deskAlert: readString(rawFurnitureAssets, 'deskAlert', base.assets.furniture.deskAlert),
+        deskCeoIdle: readString(
+          rawFurnitureAssets,
+          'deskCeoIdle',
+          base.assets.furniture.deskCeoIdle,
+        ),
+        deskCeoWorking: readString(
+          rawFurnitureAssets,
+          'deskCeoWorking',
+          base.assets.furniture.deskCeoWorking,
+        ),
+        deskCeoAlert: readString(
+          rawFurnitureAssets,
+          'deskCeoAlert',
+          base.assets.furniture.deskCeoAlert,
+        ),
       },
       props: {
         serverRack: readString(rawPropAssets, 'serverRack', base.assets.props.serverRack),
         plant: readString(rawPropAssets, 'plant', base.assets.props.plant),
         coffeeStation: readString(rawPropAssets, 'coffeeStation', base.assets.props.coffeeStation),
+        whiteboardKanban: readString(
+          rawPropAssets,
+          'whiteboardKanban',
+          base.assets.props.whiteboardKanban,
+        ),
+        whiteboardWireframe: readString(
+          rawPropAssets,
+          'whiteboardWireframe',
+          base.assets.props.whiteboardWireframe,
+        ),
+        blueprintBoard: readString(
+          rawPropAssets,
+          'blueprintBoard',
+          base.assets.props.blueprintBoard,
+        ),
+        waterCooler: readString(rawPropAssets, 'waterCooler', base.assets.props.waterCooler),
+        trophyShelf: readString(rawPropAssets, 'trophyShelf', base.assets.props.trophyShelf),
       },
     },
     decorPlacements: parseDecorPlacements(raw.decorPlacements, base.decorPlacements),
