@@ -1,4 +1,5 @@
 import type { AgentRoleKey } from '@poh-company/shared';
+import { buildArtifactDirectoryHint } from '../workspace/artifact-paths.js';
 
 export interface RoleMasteryProfile {
   readonly roleKey: AgentRoleKey;
@@ -232,9 +233,11 @@ export function composeSpecialistSystemPrompt(
     return trimmedBase;
   }
 
+  const artifactHint = buildArtifactDirectoryHint(roleKey);
+
   if (trimmedBase.length === 0) {
-    return profile.masteryDoctrine;
+    return `${profile.masteryDoctrine}\n\n${artifactHint}`;
   }
 
-  return `${trimmedBase}\n\n${profile.masteryDoctrine}`;
+  return `${trimmedBase}\n\n${profile.masteryDoctrine}\n\n${artifactHint}`;
 }

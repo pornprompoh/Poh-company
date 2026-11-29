@@ -1,3 +1,4 @@
+import { resolveArtifactReadRelativePath } from '../workspace/artifact-paths.js';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 
 export const MAX_READ_RANGE_LINES = 200;
@@ -26,19 +27,20 @@ export async function readFileRangeInSandbox(
   input: ReadFileRangeInput,
 ): Promise<ReadFileRangeResult> {
   // Always enforces Sandbox root & symlink escape protection
-  await sandbox.resolveSafePath(input.path);
-  const raw = await sandbox.readFile(input.path);
+  const effectivePath = await resolveArtifactReadRelativePath(sandbox.projectRoot, input.path);
+  await sandbox.resolveSafePath(effectivePath);
+  const raw = await sandbox.readFile(effectivePath);
   const lines = raw.length === 0 ? [] : raw.split(/\r?\n/);
   const totalLines = lines.length;
 
   if (totalLines === 0) {
     return {
-      path: input.path,
+      path: effectivePath,
       startLine: 0,
       endLine: 0,
       totalLines: 0,
       truncated: false,
-      content: `${input.path} (empty file, 0 lines)`,
+      content: `${effectivePath} (empty file, 0 lines)`,
     };
   }
 
@@ -54,12 +56,12 @@ export async function readFileRangeInSandbox(
     numberedLines.push(`${String(lineNum).padStart(width, ' ')} | ${text}`);
   }
 
-  const header = `${input.path} (lines ${normalizedStart}-${cappedEnd} of ${totalLines}${
+  const header = `${effectivePath} (lines ${normalizedStart}-${cappedEnd} of ${totalLines}${
     truncated ? '; capped at 200 lines' : ''
   })`;
 
   return {
-    path: input.path,
+    path: effectivePath,
     startLine: normalizedStart,
     endLine: cappedEnd,
     totalLines,

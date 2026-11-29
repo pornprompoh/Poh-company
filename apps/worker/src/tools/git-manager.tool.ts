@@ -1,4 +1,4 @@
-import { access, writeFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { simpleGit, type SimpleGit } from 'simple-git';
 
@@ -6,13 +6,16 @@ const SAFE_BRANCH_PATTERN = /^[a-zA-Z0-9._/-]+$/;
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,40}$/i;
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
 
-const DEFAULT_SANDBOX_GITIGNORE = [
+const AGENT_SYSTEM_LOG_GITIGNORE_ENTRY = '.poh-agents/_system/worker-run.log';
+
+export const DEFAULT_SANDBOX_GITIGNORE = [
   'node_modules/',
   'dist/',
   '.env',
   '.env.*',
   '!.env.example',
   'worker-run.log',
+  AGENT_SYSTEM_LOG_GITIGNORE_ENTRY,
   '*.log',
   '.DS_Store',
   'Thumbs.db',
@@ -148,18 +151,37 @@ export class GitManagerTool {
 
     // CRITICAL: Check <projectRoot>/.git directly so we NEVER traverse up into the parent monorepo .git
     const alreadyIsolated = await hasDirectGitDirectory(resolvedRoot);
-    if (!alreadyIsolated) {
-      const gitignorePath = path.join(resolvedRoot, '.gitignore');
-      let hasGitignore = true;
-      try {
-        await access(gitignorePath);
-      } catch {
-        hasGitignore = false;
-      }
-      if (!hasGitignore) {
-        await writeFile(gitignorePath, DEFAULT_SANDBOX_GITIGNORE, 'utf8');
-      }
+    const gitignorePath = path.join(resolvedRoot, '.gitignore');
+    let hasGitignore = true;
+    try {
+      await access(gitignorePath);
+    } catch {
+      hasGitignore = false;
+    }
 
+    if (!hasGitignore) {
+      await writeFile(gitignorePath, DEFAULT_SANDBOX_GITIGNORE, 'utf8');
+    } else {
+      try {
+        const existingGitignore = await readFile(gitignorePath, 'utf8');
+        const lines = existingGitignore.split(/\r?\n/).map((line) => line.trim());
+        if (!lines.includes(AGENT_SYSTEM_LOG_GITIGNORE_ENTRY)) {
+          const prefix =
+            existingGitignore.length === 0 || existingGitignore.endsWith('\n')
+              ? existingGitignore
+              : `${existingGitignore}\n`;
+          await writeFile(
+            gitignorePath,
+            `${prefix}${AGENT_SYSTEM_LOG_GITIGNORE_ENTRY}\n`,
+            'utf8',
+          );
+        }
+      } catch {
+        // Ignore unreadable existing .gitignore
+      }
+    }
+
+    if (!alreadyIsolated) {
       try {
         await git.init(['-b', this.baseBranch]);
       } catch {

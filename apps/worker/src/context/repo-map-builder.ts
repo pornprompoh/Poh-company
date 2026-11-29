@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
+import { AGENTS_ROOT_DIR } from '../workspace/artifact-paths.js';
 
 export const DEFAULT_REPO_MAP_MAX_CHARS = 3_500;
 export const DEFAULT_REPO_MAP_MAX_FILES = 60;
@@ -9,6 +10,7 @@ const MAX_FILE_READ_BYTES = 128 * 1024;
 const IGNORED_PATH_SEGMENTS = new Set([
   'node_modules',
   '.git',
+  AGENTS_ROOT_DIR,
   'dist',
   'build',
   '.next',

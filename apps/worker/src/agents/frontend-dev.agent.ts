@@ -9,6 +9,7 @@ import type {
 import { runDevSelfCorrectionLoop } from '../orchestrator/dev-self-correction-loop.js';
 import { patchFileInSandbox } from '../tools/patch-file-tool.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
+import { AGENTS_ROOT_DIR } from '../workspace/artifact-paths.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
@@ -52,6 +53,7 @@ async function readExistingFrontendFiles(
   const candidates = allFiles
     .filter(
       (filePath) =>
+        !filePath.startsWith(`${AGENTS_ROOT_DIR}/`) &&
         FRONTEND_FILE_PATTERN.test(filePath) &&
         !filePath.toLowerCase().endsWith('lock.json') &&
         !filePath.toLowerCase().startsWith('server/') &&
