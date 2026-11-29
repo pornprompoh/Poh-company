@@ -74,14 +74,21 @@ test('memory-store persists atomically outside project repo, deduplicates via fi
     assert.ok(loaded.lessons[0]?.stackTags.includes('node-esm'));
     assert.ok(loaded.lessons[0]?.stackTags.includes('node-test'));
 
-    // 3. Enforce per-role cap of 30 lessons
-    const manyDrafts = Array.from({ length: 35 }, (_, idx) => ({
+    // 3. Enforce per-role cap of 30 lessons (genuinely distinct rules so Jaccard stays low)
+    const domains = [
+      'navbar', 'footer', 'sidebar', 'modal', 'tooltip', 'carousel', 'accordion',
+      'dropdown', 'pagination', 'breadcrumb', 'calendar', 'datepicker', 'slider',
+      'switch', 'checkbox', 'radio', 'textarea', 'combobox', 'popover', 'drawer',
+      'toast', 'banner', 'badge', 'avatar', 'skeleton', 'spinner', 'stepper',
+      'timeline', 'treeview', 'datagrid', 'sparkline', 'heatmap', 'kanban', 'gantt', 'ribbon',
+    ];
+    const manyDrafts = domains.map((domain, idx) => ({
       roleKey: 'frontend_dev',
       category: 'layout' as const,
-      rule: `Unique layout guideline number ${idx} for distinct component variant alpha_${idx} beta_${idx}.`,
-      fingerprint: `layout:unique-${idx}`,
+      rule: `Stabilize ${domain} spacing_${idx} height_${idx} alignment_${idx} padding_${idx} border_${idx}.`,
+      fingerprint: `layout:unique-${domain}-${idx}`,
       stackTags: ['static-html'],
-      keywords: [`variant${idx}`],
+      keywords: [domain],
     }));
     await recordLessons({
       memoryRootDir,
