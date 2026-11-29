@@ -1,8 +1,11 @@
+import { buildRepoMap } from '../context/repo-map-builder.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
   AgentStepResult,
 } from '../engine/orchestrator.js';
+import { runDevSelfCorrectionLoop } from '../orchestrator/dev-self-correction-loop.js';
+import { patchFileInSandbox } from '../tools/patch-file-tool.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
 import {
   ROLE_MASTERY_PROFILES,
@@ -16,7 +19,9 @@ import {
   summarizeCommandFailure,
 } from './self-heal-helper.js';
 import {
+  SURGICAL_EDIT_PROMPT_GUIDANCE,
   assertAgentToolAllowed,
+  assertDerivedToolAllowed,
   isRecord,
   parseStructuredCodePatch,
 } from './tool-guard.js';
@@ -134,6 +139,7 @@ export class FrontendDevAgent implements AgentStepHandler {
       FRONTEND_CONTEXT_MARKDOWN,
     );
     const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
+    const repoMapMarkdown = context.repoMap ?? (await buildRepoMap(context.sandbox)).markdown;
     const existingFiles = await readExistingFrontendFiles(context);
 
     const isFixOrRevision =
@@ -153,6 +159,9 @@ export class FrontendDevAgent implements AgentStepHandler {
       `Project: ${context.project.title}`,
       `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
       '',
+      'Compact Repo Map (Files & Real Exports):',
+      repoMapMarkdown,
+      '',
       'Workspace File Tree:',
       workspaceTree.treeText,
       '',
@@ -163,6 +172,7 @@ export class FrontendDevAgent implements AgentStepHandler {
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "summary": "<concise 1-2 sentence summary of UI changes>",',
+      '  "patches": [{ "path": "relative/existing-file.js", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
       '  "files": [{ "path": "relative/path.tsx", "content": "<full file contents>" }],',
       '  "buildCommand": { "command": "pnpm", "args": ["run", "build"] },',
       '  "notes": "<short implementation notes for QA>"',
@@ -171,6 +181,7 @@ export class FrontendDevAgent implements AgentStepHandler {
       '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px (zero horizontal overflow on 390px, include loading/empty/error states). Keep 1 file = 1 responsibility. No any.',
       '2. STRICT API CONTRACT RULE: Match the exact Route Path, HTTP Method, and JSON field names specified in ARCHITECTURE.md and BACKEND_HANDOFF.md. Always call relative API URLs ("/api/...") when served from the same server.',
       '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Place the entry HTML at `public/index.html` (with clean semantic HTML/CSS/vanilla JS in `public/`) and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
+      `4. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.frontend_dev;
@@ -212,18 +223,101 @@ export class FrontendDevAgent implements AgentStepHandler {
     let activePatch = parseStructuredCodePatch(completion.content);
     const writtenFilesSet = new Set<string>();
 
-    const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<void> => {
-      if (patchToApply === null || patchToApply.files.length === 0) {
-        return;
+    const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<string[]> => {
+      if (patchToApply === null) {
+        return [];
       }
-      assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
-      for (const file of patchToApply.files) {
-        const result = await context.sandbox.writeFile(file.path, file.content);
-        writtenFilesSet.add(result.path);
+      const touchedThisPass: string[] = [];
+
+      if (patchToApply.patches !== undefined && patchToApply.patches.length > 0) {
+        assertDerivedToolAllowed(context.agent, 'patch_file', context.roleKey);
+        for (const patchOp of patchToApply.patches) {
+          const patchRes = await patchFileInSandbox(context.sandbox, patchOp);
+          if (patchRes.ok) {
+            writtenFilesSet.add(patchRes.path);
+            touchedThisPass.push(patchRes.path);
+          } else {
+            await context.hybridContext.writeRawLog(context.sandbox, {
+              projectId: context.project.id,
+              nodeId: context.node.id,
+              roleKey: context.roleKey,
+              event: 'frontend_dev_patch_file_failed',
+              note: patchRes.message,
+            });
+          }
+        }
       }
+
+      if (patchToApply.files.length > 0) {
+        assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
+        for (const file of patchToApply.files) {
+          const result = await context.sandbox.writeFile(file.path, file.content);
+          writtenFilesSet.add(result.path);
+          touchedThisPass.push(result.path);
+        }
+      }
+
+      return touchedThisPass;
     };
 
     await applyPatchFiles(activePatch);
+
+    // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
+    let selfCheckAttempts = 0;
+    let selfCheckPassed = true;
+    if (writtenFilesSet.size > 0 && !context.abortSignal.aborted) {
+      const selfCheckLoop = await runDevSelfCorrectionLoop({
+        sandbox: context.sandbox,
+        touchedFiles: Array.from(writtenFilesSet),
+        isCancelledOrPaused: () => context.abortSignal.aborted,
+        onStatusUpdate: async (statusMsg) => {
+          await context.hybridContext.broadcastAgentEvent({
+            company_id: context.company.id,
+            project_id: context.project.id,
+            agent_id: agent.id,
+            event: 'agent:working',
+            message: statusMsg,
+            timestamp: new Date().toISOString(),
+          });
+        },
+        onLog: async (event, detail) => {
+          await context.hybridContext.writeRawLog(context.sandbox, {
+            projectId: context.project.id,
+            nodeId: context.node.id,
+            roleKey: context.roleKey,
+            event,
+            note: detail,
+          });
+        },
+        runFixTurn: async (fixCtx) => {
+          const fixCompletion = await context.modelRouter.complete({
+            primaryModel: agent.primary_model,
+            fallbackModel: agent.fallback_model,
+            messages: [
+              { role: 'system', content: specialistSystemPrompt },
+              { role: 'user', content: fixCtx.focusedFixPrompt },
+            ],
+            jsonMode: true,
+            temperature: 0.1,
+            maxTokens: mastery.maxTokens,
+          });
+
+          await context.hybridContext.writeRawLog(context.sandbox, {
+            projectId: context.project.id,
+            nodeId: context.node.id,
+            roleKey: context.roleKey,
+            event: `frontend_dev_self_check_fix_${fixCtx.attempt}`,
+            rawPrompt: fixCtx.focusedFixPrompt,
+            rawOutput: fixCompletion.content,
+          });
+
+          const parsedFix = parseStructuredCodePatch(fixCompletion.content);
+          return applyPatchFiles(parsedFix);
+        },
+      });
+      selfCheckAttempts = selfCheckLoop.attempts;
+      selfCheckPassed = selfCheckLoop.passed;
+    }
 
     let buildRun = await runFrontendBuildSafely(context, activePatch);
     if (buildRun.result !== null || buildRun.errorMessage !== null) {
@@ -342,7 +436,10 @@ export class FrontendDevAgent implements AgentStepHandler {
       });
 
       const repairPatch = parseStructuredCodePatch(repairCompletion.content);
-      if (repairPatch === null || repairPatch.files.length === 0) {
+      if (
+        repairPatch === null ||
+        (repairPatch.files.length === 0 && (repairPatch.patches?.length ?? 0) === 0)
+      ) {
         break;
       }
 
@@ -389,6 +486,11 @@ export class FrontendDevAgent implements AgentStepHandler {
       `- Project: ${context.project.title}`,
       `- Mode: ${isFixOrRevision ? 'Fix / Revision' : 'Initial Build'}`,
       `- Build Verification: ${buildStatusLine}`,
+      ...(selfCheckAttempts > 0
+        ? [
+            `- Static Self-Check: ${selfCheckPassed ? `PASS after ${selfCheckAttempts} auto-fix(es)` : `Remaining issues after ${selfCheckAttempts} attempt(s)`}`,
+          ]
+        : []),
       ...(selfHealAttempts > 0
         ? [
             `- Internal Self-Heal Passes: ${selfHealAttempts} (${selfHealed ? 'Resolved' : stoppedByRepeatBreaker ? 'Stopped by Repeat-Error Breaker' : 'Still Failing'})`,
@@ -411,9 +513,13 @@ export class FrontendDevAgent implements AgentStepHandler {
     const defaultSummary =
       `Frontend Dev updated ${writtenFiles.length} file(s); build: ${buildStatusLine}.`;
     const baseSummary = activePatch?.summary ?? defaultSummary;
+    const selfCheckSuffix =
+      selfCheckAttempts > 0 && selfCheckPassed
+        ? ` Self-check passed after ${selfCheckAttempts} auto-fix.`
+        : '';
     const summary = selfHealed
-      ? `${baseSummary} (Self-healed build failure in ${selfHealAttempts} internal pass(es)).`
-      : baseSummary;
+      ? `${baseSummary}${selfCheckSuffix} (Self-healed build failure in ${selfHealAttempts} internal pass(es)).`
+      : `${baseSummary}${selfCheckSuffix}`;
 
     return {
       decision: 'next',

@@ -347,6 +347,11 @@ export class VisualReviewerAgent implements AgentStepHandler {
     const diagnosticsText = summarizeDiagnosticsForPrompt(captures);
     const imagesBase64Webp = captures.map((capture) => capture.webpBuffer.toString('base64'));
 
+    const repoMapSection =
+      context.repoMap !== undefined && context.repoMap.trim().length > 0
+        ? `\n### Compact Repo Map\n${context.repoMap}\n`
+        : '';
+
     const userPrompt = [
       `Project: ${context.project.title}`,
       'Review the attached Desktop (1440px) and Mobile (390px) WebP screenshots against DESIGN.md.',
@@ -356,7 +361,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '',
       '### Playwright DOM & Console Diagnostics',
       diagnosticsText,
-      '',
+      repoMapSection,
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "passed": true | false,',

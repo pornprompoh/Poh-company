@@ -44,6 +44,13 @@ export class ArchitectAgent implements AgentStepHandler {
       ? await context.sandbox.readFile('TASKS.md')
       : '';
 
+    const repoMapSection =
+      context.repoMap !== undefined &&
+      context.repoMap.trim().length > 0 &&
+      !context.repoMap.includes('(empty workspace)')
+        ? `\n### Compact Repo Map (Existing Workspace)\n${context.repoMap}`
+        : '';
+
     const userPrompt = [
       `Project: ${context.project.title}`,
       '',
@@ -51,6 +58,7 @@ export class ArchitectAgent implements AgentStepHandler {
       briefContent,
       specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
       tasksContent.length > 0 ? `\n### TASKS.md\n${tasksContent}` : '',
+      repoMapSection,
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',

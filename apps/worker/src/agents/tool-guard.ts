@@ -1,10 +1,19 @@
 import type { Agent, AgentToolKey } from '@poh-company/shared';
 
+export type DerivedWorkspaceToolKey =
+  | AgentToolKey
+  | 'search_code'
+  | 'read_file_range'
+  | 'patch_file';
+
+export const SURGICAL_EDIT_PROMPT_GUIDANCE =
+  'Surgical Edit Rule: Prefer "patches" (patch_file search-and-replace with 2-3 surrounding lines) when modifying existing files; use "files" (write_file) only when creating new files or rewriting small configs.';
+
 export class AgentPermissionError extends Error {
   public readonly roleKey: string;
-  public readonly requestedTool: AgentToolKey;
+  public readonly requestedTool: DerivedWorkspaceToolKey;
 
-  public constructor(roleKey: string, requestedTool: AgentToolKey, reason?: string) {
+  public constructor(roleKey: string, requestedTool: DerivedWorkspaceToolKey, reason?: string) {
     super(
       reason ??
         `Permission denied: agent "${roleKey}" is not allowed to use tool "${requestedTool}".`,
@@ -15,9 +24,38 @@ export class AgentPermissionError extends Error {
   }
 }
 
-export function assertAgentToolAllowed(
+/**
+ * Resolves effective workspace tools with backward-compatible permission inheritance:
+ * - `read_file` automatically grants `search_code` and `read_file_range`
+ * - `write_file` automatically grants `patch_file`
+ */
+export function resolveEffectiveAgentTools(
   agent: Agent | null,
-  tool: AgentToolKey,
+): ReadonlySet<DerivedWorkspaceToolKey> {
+  const effective = new Set<DerivedWorkspaceToolKey>();
+  if (agent === null) {
+    return effective;
+  }
+
+  for (const tool of agent.allowed_tools) {
+    effective.add(tool);
+  }
+
+  if (effective.has('read_file')) {
+    effective.add('search_code');
+    effective.add('read_file_range');
+  }
+
+  if (effective.has('write_file')) {
+    effective.add('patch_file');
+  }
+
+  return effective;
+}
+
+export function assertDerivedToolAllowed(
+  agent: Agent | null,
+  tool: DerivedWorkspaceToolKey,
   fallbackRoleKey = 'unknown',
 ): void {
   if (agent === null) {
@@ -28,9 +66,18 @@ export function assertAgentToolAllowed(
     );
   }
 
-  if (!agent.allowed_tools.includes(tool)) {
+  const effectiveTools = resolveEffectiveAgentTools(agent);
+  if (!effectiveTools.has(tool)) {
     throw new AgentPermissionError(agent.role_key, tool);
   }
+}
+
+export function assertAgentToolAllowed(
+  agent: Agent | null,
+  tool: AgentToolKey,
+  fallbackRoleKey = 'unknown',
+): void {
+  assertDerivedToolAllowed(agent, tool, fallbackRoleKey);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -101,6 +148,12 @@ export interface GeneratedFilePatch {
   readonly content: string;
 }
 
+export interface SurgicalPatchOperation {
+  readonly path: string;
+  readonly search: string;
+  readonly replace: string;
+}
+
 export interface StructuredCommandSpec {
   readonly command: string;
   readonly args: readonly string[];
@@ -109,6 +162,7 @@ export interface StructuredCommandSpec {
 export interface StructuredCodePatchOutput {
   readonly summary?: string;
   readonly files: readonly GeneratedFilePatch[];
+  readonly patches?: readonly SurgicalPatchOperation[];
   readonly buildCommand?: StructuredCommandSpec;
   readonly testCommand?: StructuredCommandSpec;
   readonly startCommand?: StructuredCommandSpec;
@@ -192,6 +246,28 @@ export function parseStructuredCodePatch(rawContent: string): StructuredCodePatc
     }
   }
 
+  const patches: SurgicalPatchOperation[] = [];
+  if (Array.isArray(parsed.patches)) {
+    for (const item of parsed.patches) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const rawPatchPath = readNonEmptyString(item, 'path');
+      const search = typeof item.search === 'string' ? item.search : undefined;
+      const replace = typeof item.replace === 'string' ? item.replace : undefined;
+      if (
+        rawPatchPath === undefined ||
+        search === undefined ||
+        search.length === 0 ||
+        replace === undefined
+      ) {
+        continue;
+      }
+      const safePath = assertSafeGeneratedFilePath(rawPatchPath);
+      patches.push({ path: safePath, search, replace });
+    }
+  }
+
   const summary = readNonEmptyString(parsed, 'summary');
   const buildCommand = parseCommandSpec(parsed.buildCommand);
   const testCommand = parseCommandSpec(parsed.testCommand);
@@ -203,6 +279,7 @@ export function parseStructuredCodePatch(rawContent: string): StructuredCodePatc
 
   return {
     files,
+    ...(patches.length > 0 ? { patches } : {}),
     ...(summary !== undefined ? { summary } : {}),
     ...(buildCommand !== undefined ? { buildCommand } : {}),
     ...(testCommand !== undefined ? { testCommand } : {}),

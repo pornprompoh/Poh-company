@@ -9,6 +9,7 @@ import {
   type WorkflowNode,
 } from '@poh-company/shared';
 import { normalizeErrorFingerprint } from '../agents/self-heal-helper.js';
+import { buildRepoMap } from '../context/repo-map-builder.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -52,6 +53,15 @@ const AUTO_COMMIT_ROLES = new Set<string>([
   'backend_dev',
 ]);
 
+const REPO_MAP_ROLES = new Set<string>([
+  'architect',
+  'frontend_dev',
+  'backend_dev',
+  'qa_engineer',
+  'visual_reviewer',
+  'devops_release',
+]);
+
 function buildStepCommitMessage(roleKey: string, summary: string): string {
   const scope = roleKey.replace(/_/g, '-');
   const prefix = roleKey === 'frontend_dev' || roleKey === 'backend_dev' ? 'feat' : 'chore';
@@ -88,6 +98,7 @@ export interface AgentStepContext {
   readonly roleKey: string;
   readonly stepIndex: number;
   readonly sandbox: FileSandboxTool;
+  readonly repoMap?: string;
   readonly terminalWhitelist: TerminalWhitelistTool;
   readonly hybridContext: HybridContextService;
   readonly modelRouter: ModelRouter;
@@ -1078,6 +1089,9 @@ export class Orchestrator {
 
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
       const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal);
+      const repoMapMarkdown = REPO_MAP_ROLES.has(roleKey)
+        ? (await buildRepoMap(sandbox)).markdown
+        : undefined;
       let outcome: AgentStepResult;
       try {
         outcome = await handler.execute({
@@ -1088,6 +1102,7 @@ export class Orchestrator {
           roleKey,
           stepIndex,
           sandbox,
+          ...(repoMapMarkdown !== undefined ? { repoMap: repoMapMarkdown } : {}),
           terminalWhitelist,
           hybridContext: this.hybridContext,
           modelRouter: scopedModelRouter,

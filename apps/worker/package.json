@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test --test-concurrency=1 src/tools/__tests__/*.test.ts src/llm/__tests__/*.test.ts src/engine/__tests__/*.test.ts src/agents/__tests__/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 src/tools/__tests__/*.test.ts src/llm/__tests__/*.test.ts src/engine/__tests__/*.test.ts src/agents/__tests__/*.test.ts src/context/__tests__/*.test.ts src/verification/__tests__/*.test.ts src/orchestrator/__tests__/*.test.ts",
     "playwright:install": "playwright install chromium",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   },

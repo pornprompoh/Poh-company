@@ -356,6 +356,9 @@ export class QaEngineerAgent implements AgentStepHandler {
             workspaceTree.treeText,
           ]
         : []),
+      ...(!overallPassed && context.repoMap !== undefined && context.repoMap.trim().length > 0
+        ? ['', '## Compact Repo Map', context.repoMap]
+        : []),
       ...(!overallPassed && failureExcerpts.length > 0
         ? ['', '## Detailed Failure Output', combinedFailureText]
         : []),
