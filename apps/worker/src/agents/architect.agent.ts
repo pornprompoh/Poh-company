@@ -18,6 +18,7 @@ import {
   parseStructuredLlmJson,
   readNonEmptyString,
   sanitizeAgentTextAgainstChinese,
+  stripThinkingTags,
 } from './tool-guard.js';
 
 const DEFAULT_SQL_FILE_PATH = 'db/migrations/001_init.sql';
@@ -149,7 +150,7 @@ export class ArchitectAgent implements AgentStepHandler {
         `# System Architecture — ${context.project.title}`,
         '',
         '## Architecture Overview',
-        completion.content.trim() || 'Modular single-responsibility architecture.',
+        stripThinkingTags(completion.content) || 'Modular single-responsibility architecture.',
         '',
       ].join('\n');
 

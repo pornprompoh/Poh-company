@@ -237,6 +237,10 @@ export class OllamaClient {
     }
     if (request.jsonMode === true) {
       payload.response_format = { type: 'json_object' };
+      // Qwen3 / DeepSeek-R1 reasoning conflicts with Ollama JSON grammar unless reasoning_effort='none'
+      if (/(?:^|[/:_-])(?:qwen3|deepseek-r1)(?:[:_-]|$)/i.test(resolvedModel)) {
+        payload.reasoning_effort = 'none';
+      }
     }
 
     if (request.abortSignal?.aborted) {

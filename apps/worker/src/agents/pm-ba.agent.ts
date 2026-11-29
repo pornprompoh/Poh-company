@@ -13,6 +13,7 @@ import {
   parseStructuredLlmJson,
   readNonEmptyString,
   sanitizeAgentTextAgainstChinese,
+  stripThinkingTags,
 } from './tool-guard.js';
 
 export class PmBaAgent implements AgentStepHandler {
@@ -93,7 +94,7 @@ export class PmBaAgent implements AgentStepHandler {
         `# Product Specification — ${context.project.title}`,
         '',
         '## Overview & Requirements',
-        completion.content.trim() || context.project.prompt,
+        stripThinkingTags(completion.content) || context.project.prompt,
         '',
       ].join('\n');
 

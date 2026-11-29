@@ -87,8 +87,34 @@ describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
       assert.equal(capturedBody.stream, false);
       assert.equal(res.provider, 'ollama');
       assert.equal(res.model, 'qwen2.5-coder:14b');
+      assert.equal(capturedBody.reasoning_effort, undefined);
       assert.equal(res.content, 'local ollama reply');
       assert.equal(res.usage?.totalTokens, 30);
+    });
+
+    it('sets reasoning_effort="none" automatically when qwen3 is invoked with jsonMode: true so Ollama JSON mode never returns empty {}', async () => {
+      let capturedBody: Record<string, unknown> = {};
+      const mockFetch: typeof fetch = async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return createJsonResponse(createOpenAiBody('{"action":"route_next","nextNodeId":"pm_ba"}'));
+      };
+
+      const client = new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen3:8b', 'qwen2.5-coder:7b'],
+      });
+
+      const res = await client.chat({
+        model: 'qwen3:8b',
+        messages: [{ role: 'user', content: 'route task' }],
+        jsonMode: true,
+      });
+
+      assert.equal(capturedBody.model, 'qwen3:8b');
+      assert.equal(capturedBody.reasoning_effort, 'none');
+      assert.deepEqual(capturedBody.response_format, { type: 'json_object' });
+      assert.ok(res.content.includes('route_next'));
     });
   });
 

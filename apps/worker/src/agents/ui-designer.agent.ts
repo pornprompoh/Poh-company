@@ -18,6 +18,7 @@ import {
   parseStructuredLlmJson,
   readNonEmptyString,
   sanitizeAgentTextAgainstChinese,
+  stripThinkingTags,
 } from './tool-guard.js';
 
 function ensureResponsiveViewportSpecs(markdown: string): string {
@@ -128,7 +129,7 @@ export class UiDesignerAgent implements AgentStepHandler {
       [
         `# UI/UX Design Specification — ${context.project.title}`,
         '',
-        completion.content.trim() || 'Minimalist dark mode design tokens and layout specification.',
+        stripThinkingTags(completion.content) || 'Minimalist dark mode design tokens and layout specification.',
       ].join('\n');
 
     const designMarkdown = ensureResponsiveViewportSpecs(rawDesignMarkdown);

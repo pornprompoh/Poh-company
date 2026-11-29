@@ -18,7 +18,7 @@ export const ROLE_MASTERY_PROFILES: Readonly<Record<AgentRoleKey, RoleMasteryPro
   ceo_manager: {
     roleKey: 'ceo_manager',
     title: 'Executive Technical Director & Delivery Strategist',
-    maxTokens: 1_200,
+    maxTokens: 2_000,
     temperature: 0.15,
     masteryDoctrine: [
       '## GRANDMASTER ROLE DOCTRINE: CEO / EXECUTIVE TECHNICAL DIRECTOR',

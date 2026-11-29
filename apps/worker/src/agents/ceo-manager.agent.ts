@@ -164,7 +164,7 @@ export class CeoManagerAgent implements AgentStepHandler {
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.ceo_manager;
-    const effectiveMaxTokens = isFastTrackSimple ? Math.min(mastery.maxTokens, 900) : mastery.maxTokens;
+    const effectiveMaxTokens = isFastTrackSimple ? Math.min(mastery.maxTokens, 1_600) : mastery.maxTokens;
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,

@@ -29,7 +29,12 @@ import type { ProcessManagerTool } from '../../tools/process-manager.tool.js';
 import { ArchitectAgent } from '../architect.agent.js';
 import { CeoManagerAgent } from '../ceo-manager.agent.js';
 import { PmBaAgent } from '../pm-ba.agent.js';
-import { AgentPermissionError, assertAgentToolAllowed } from '../tool-guard.js';
+import {
+  AgentPermissionError,
+  assertAgentToolAllowed,
+  parseStructuredLlmJson,
+  stripThinkingTags,
+} from '../tool-guard.js';
 import { UiDesignerAgent } from '../ui-designer.agent.js';
 
 function createOpenAiResponse(content: string): Response {
@@ -880,5 +885,30 @@ describe('Phase 3 Step 3.1 — Planning & Design Agents', () => {
     const handoffMd = ceoResult.markdownOutputs?.['HANDOFF.md'] ?? '';
     assert.ok(handoffMd.length > 0);
     assert.equal(/[\u4e00-\u9fff]/.test(handoffMd), false);
+  });
+
+  it('parseStructuredLlmJson and stripThinkingTags handle qwen3 <think> blocks containing braces cleanly', () => {
+    const qwen3Reply = [
+      '<think>',
+      'Wait, maybe {"action": "wrong"} or check {example} first.',
+      '</think>',
+      '',
+      '{"action":"route_next","nextNodeId":"frontend_dev","summary":"Routing Pocket Notes to frontend_dev."}',
+    ].join('\n');
+
+    assert.equal(
+      stripThinkingTags(qwen3Reply),
+      '{"action":"route_next","nextNodeId":"frontend_dev","summary":"Routing Pocket Notes to frontend_dev."}',
+    );
+    const parsed = parseStructuredLlmJson(qwen3Reply);
+    assert.ok(parsed !== null);
+    assert.equal(parsed.action, 'route_next');
+    assert.equal(parsed.nextNodeId, 'frontend_dev');
+
+    // Multiple JSON-like snippets in prose before real object
+    const noisyReply = 'Note: {not json}. Final output: ```json\n{"action":"complete","summary":"All good"}\n```';
+    const parsedFence = parseStructuredLlmJson(noisyReply);
+    assert.ok(parsedFence !== null);
+    assert.equal(parsedFence.action, 'complete');
   });
 });
