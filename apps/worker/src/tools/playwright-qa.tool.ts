@@ -57,9 +57,42 @@ export interface PlaywrightPageLike {
   on(event: 'pageerror', listener: (err: Error) => void): void;
   on(event: 'response', listener: (res: { url(): string; status(): number }) => void): void;
   goto(url: string, options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeout?: number }): Promise<unknown>;
-  evaluate<T>(fn: () => T): Promise<T>;
+  evaluate<T>(fnOrExpression: (() => T) | string): Promise<T>;
   screenshot(options?: { fullPage?: boolean; type?: 'png'; clip?: { x: number; y: number; width: number; height: number } }): Promise<Buffer>;
 }
+
+/**
+ * Plain JS expression string so TypeScript runners such as `tsx` (esbuild `keepNames`)
+ * never inject `__name(...)` wrappers inside browser-evaluated functions.
+ */
+export const COLLECT_DOM_HEALTH_SCRIPT = `(() => {
+  var doc = globalThis.document;
+  var winWidth = globalThis.innerWidth;
+  var images = Array.from(doc.querySelectorAll('img'));
+  var brokenImagesCount = 0;
+  for (var i = 0; i < images.length; i += 1) {
+    var img = images[i];
+    if (img && img.complete === true && img.naturalWidth === 0) {
+      brokenImagesCount += 1;
+    }
+  }
+  var interactiveCount = Array.from(
+    doc.querySelectorAll('a, button, input, select, textarea, [role="button"]')
+  ).length;
+  var visibleText = ((doc.body && doc.body.innerText) ? doc.body.innerText : '').trim();
+  var renderedHeight = Math.max(
+    doc.body ? (doc.body.scrollHeight || 0) : 0,
+    doc.documentElement ? (doc.documentElement.scrollHeight || 0) : 0
+  );
+  return {
+    hasVisibleContent: visibleText.length > 0 && renderedHeight > 0,
+    hasHorizontalOverflow: (doc.documentElement ? (doc.documentElement.scrollWidth || 0) : 0) > winWidth + 2,
+    brokenImagesCount: brokenImagesCount,
+    interactiveElementsCount: interactiveCount,
+    title: doc.title || '',
+    renderedHeight: renderedHeight
+  };
+})()`;
 
 export interface PlaywrightContextLike {
   newPage(): Promise<PlaywrightPageLike>;
@@ -242,48 +275,7 @@ export class PlaywrightQaTool {
             timeout: this.navigationTimeoutMs,
           });
 
-          const domHealth = await page.evaluate<DomHealthSnapshot>(() => {
-            const doc = (globalThis as unknown as {
-              document: {
-                title: string;
-                body: { innerText: string; scrollHeight: number };
-                documentElement: { scrollWidth: number; scrollHeight: number };
-                querySelectorAll: (selector: string) => Iterable<{
-                  complete?: boolean;
-                  naturalWidth?: number;
-                }>;
-              };
-              innerWidth: number;
-            }).document;
-            const winWidth = (globalThis as unknown as { innerWidth: number }).innerWidth;
-
-            const images = Array.from(doc.querySelectorAll('img'));
-            let brokenImagesCount = 0;
-            for (const img of images) {
-              if (img.complete === true && img.naturalWidth === 0) {
-                brokenImagesCount += 1;
-              }
-            }
-
-            const interactiveCount = Array.from(
-              doc.querySelectorAll('a, button, input, select, textarea, [role="button"]'),
-            ).length;
-
-            const visibleText = (doc.body?.innerText ?? '').trim();
-            const renderedHeight = Math.max(
-              doc.body?.scrollHeight ?? 0,
-              doc.documentElement?.scrollHeight ?? 0,
-            );
-
-            return {
-              hasVisibleContent: visibleText.length > 0 && renderedHeight > 0,
-              hasHorizontalOverflow: (doc.documentElement?.scrollWidth ?? 0) > winWidth + 2,
-              brokenImagesCount,
-              interactiveElementsCount: interactiveCount,
-              title: doc.title ?? '',
-              renderedHeight,
-            };
-          });
+          const domHealth = await page.evaluate<DomHealthSnapshot>(COLLECT_DOM_HEALTH_SCRIPT);
 
           const auditSnapshot = await collectViewportDomSnapshotFromPage(page, {
             viewport,

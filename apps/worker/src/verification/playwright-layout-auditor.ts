@@ -141,6 +141,173 @@ export function normalizeLegacyCaptureToSnapshot(params: {
 }
 
 /**
+ * Plain JS expression evaluated inside Chromium so transpilers like `tsx` (esbuild `keepNames`)
+ * never inject host-only helpers such as `__name(...)` into browser-serialized functions.
+ */
+export const COLLECT_VIEWPORT_DOM_METRICS_SCRIPT = `(() => {
+  var win = globalThis;
+  var doc = win.document;
+  var vw = win.innerWidth;
+
+  function parsePx(value) {
+    if (typeof value !== 'string') return null;
+    var n = Number.parseFloat(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function buildSelector(el) {
+    var tag = (el.tagName || 'div').toLowerCase();
+    if (typeof el.id === 'string' && el.id.trim().length > 0) {
+      return tag + '#' + el.id.trim();
+    }
+    var rawClass = '';
+    if (typeof el.className === 'string') {
+      rawClass = el.className;
+    } else if (el.className && typeof el.className.baseVal === 'string') {
+      rawClass = el.className.baseVal;
+    }
+    var classes = rawClass
+      .trim()
+      .split(/\\s+/)
+      .filter(function (c) { return c.length > 0 && c.indexOf(':') === -1; })
+      .slice(0, 2);
+    return classes.length > 0 ? tag + '.' + classes.join('.') : tag;
+  }
+
+  function buildDomPath(el) {
+    var indices = [];
+    var current = el;
+    var depth = 0;
+    while (current !== null && current.parentElement !== null && depth < 32) {
+      var siblings = Array.from(current.parentElement.children);
+      var idx = siblings.indexOf(current);
+      indices.push(idx >= 0 ? idx : 0);
+      current = current.parentElement;
+      depth += 1;
+    }
+    return indices.reverse().join('/');
+  }
+
+  function isVisibleEl(el, style) {
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    var opacity = Number.parseFloat(style.opacity || '1');
+    if (Number.isFinite(opacity) && opacity <= 0.01) {
+      return false;
+    }
+    return true;
+  }
+
+  function toMetrics(el) {
+    var rect = el.getBoundingClientRect();
+    var style = win.getComputedStyle(el);
+    return {
+      selector: buildSelector(el),
+      tag: (el.tagName || 'div').toLowerCase(),
+      text: ((el.innerText !== undefined && el.innerText !== null ? el.innerText : (el.textContent || '')) + '').trim().slice(0, 80),
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height
+      },
+      fontSizePx: parsePx(style.fontSize),
+      color: style.color || null,
+      backgroundColor: style.backgroundColor || null,
+      textAlign: style.textAlign || null,
+      visible: isVisibleEl(el, style),
+      domPath: buildDomPath(el)
+    };
+  }
+
+  var images = Array.from(doc.querySelectorAll('img'));
+  var brokenImagesCount = 0;
+  var hasLoadedImage = false;
+  for (var i = 0; i < images.length; i += 1) {
+    var img = images[i];
+    if (img.complete === true && img.naturalWidth === 0) {
+      brokenImagesCount += 1;
+    } else if ((img.naturalWidth || 0) > 0) {
+      hasLoadedImage = true;
+    }
+  }
+
+  var hasVisibleGraphic = hasLoadedImage;
+  if (!hasVisibleGraphic) {
+    var graphics = Array.from(doc.querySelectorAll('svg, canvas'));
+    for (var j = 0; j < graphics.length; j += 1) {
+      var gRect = graphics[j].getBoundingClientRect();
+      if (gRect.width > 0 && gRect.height > 0) {
+        hasVisibleGraphic = true;
+        break;
+      }
+    }
+  }
+
+  var bodyEl = doc.body;
+  var bodyStyle = bodyEl !== null ? win.getComputedStyle(bodyEl) : null;
+  var visibleTextRaw = (bodyEl && bodyEl.innerText ? bodyEl.innerText : '').trim();
+
+  var headingEl =
+    doc.querySelector('h1') ||
+    doc.querySelector('[role="heading"]') ||
+    doc.querySelector('h2');
+  var primaryHeading = headingEl !== null ? toMetrics(headingEl) : null;
+
+  var containerEl =
+    doc.querySelector('main') ||
+    doc.querySelector('[role="main"]') ||
+    doc.querySelector('#app') ||
+    doc.querySelector('#root') ||
+    (bodyEl !== null ? (Array.from(bodyEl.children)[0] || null) : null);
+  var primaryContainer = containerEl !== null ? toMetrics(containerEl) : null;
+
+  var interactiveNodes = Array.from(
+    doc.querySelectorAll('h1, h2, button, a, input, select, textarea, [role="button"]')
+  ).slice(0, 40);
+  var interactiveElements = interactiveNodes.map(function (node) { return toMetrics(node); });
+
+  var overflowingElements = [];
+  var scrollWidth = doc.documentElement ? doc.documentElement.scrollWidth : vw;
+  if (scrollWidth > vw + 1) {
+    var candidates = Array.from(doc.querySelectorAll('body *')).slice(0, 200);
+    for (var k = 0; k < candidates.length; k += 1) {
+      var el = candidates[k];
+      var elStyle = win.getComputedStyle(el);
+      if (!isVisibleEl(el, elStyle)) continue;
+      var elRect = el.getBoundingClientRect();
+      if (elRect.right > vw + 2 && elRect.width > 0 && elRect.height > 0) {
+        overflowingElements.push({
+          selector: buildSelector(el),
+          right: Math.round(elRect.right),
+          overflowPx: Math.round(elRect.right - vw)
+        });
+      }
+    }
+    overflowingElements.sort(function (a, b) { return b.overflowPx - a.overflowPx; });
+  }
+
+  return {
+    scrollWidth: scrollWidth,
+    scrollHeight: Math.max(bodyEl ? (bodyEl.scrollHeight || 0) : 0, doc.documentElement ? (doc.documentElement.scrollHeight || 0) : 0),
+    visibleTextLength: visibleTextRaw.length,
+    visibleTextSample: visibleTextRaw.slice(0, 1500),
+    hasVisibleGraphic: hasVisibleGraphic,
+    brokenImagesCount: brokenImagesCount,
+    bodyFontSizePx: parsePx(bodyStyle ? bodyStyle.fontSize : undefined),
+    bodyColor: bodyStyle ? (bodyStyle.color || null) : null,
+    bodyBackgroundColor: bodyStyle ? (bodyStyle.backgroundColor || null) : null,
+    primaryHeading: primaryHeading,
+    primaryContainer: primaryContainer,
+    overflowingElements: overflowingElements.slice(0, 5),
+    interactiveElements: interactiveElements
+  };
+})()`;
+
+/**
  * Collects rich deterministic DOM metrics from an already-loaded Playwright page.
  * Gracefully degrades to legacy snapshot normalization if a mock `page.evaluate` returns
  * only `DomHealthSnapshot`.
@@ -149,207 +316,9 @@ export async function collectViewportDomSnapshotFromPage(
   page: PlaywrightPageLike,
   params: CollectViewportDomParams,
 ): Promise<ViewportDomSnapshot> {
-  const evaluated = await page.evaluate<RawEvaluatedDomMetrics | DomHealthSnapshot>(() => {
-    interface BrowserRect {
-      left: number;
-      top: number;
-      right: number;
-      bottom: number;
-      width: number;
-      height: number;
-    }
-    interface BrowserStyle {
-      display: string;
-      visibility: string;
-      opacity: string;
-      fontSize: string;
-      color: string;
-      backgroundColor: string;
-      textAlign: string;
-    }
-    interface BrowserElement {
-      tagName: string;
-      id: string;
-      className: string | { baseVal?: string };
-      innerText?: string;
-      textContent?: string | null;
-      complete?: boolean;
-      naturalWidth?: number;
-      parentElement: BrowserElement | null;
-      children: Iterable<BrowserElement>;
-      getBoundingClientRect(): BrowserRect;
-    }
-    interface BrowserDoc {
-      body: (BrowserElement & { scrollHeight: number }) | null;
-      documentElement: (BrowserElement & { scrollWidth: number; scrollHeight: number }) | null;
-      querySelector(selector: string): BrowserElement | null;
-      querySelectorAll(selector: string): Iterable<BrowserElement>;
-    }
-    interface BrowserWindow {
-      document: BrowserDoc;
-      innerWidth: number;
-      getComputedStyle(el: BrowserElement): BrowserStyle;
-    }
-
-    const win = globalThis as unknown as BrowserWindow;
-    const doc = win.document;
-    const vw = win.innerWidth;
-
-    const parsePx = (value: string | undefined): number | null => {
-      if (typeof value !== 'string') return null;
-      const n = Number.parseFloat(value);
-      return Number.isFinite(n) ? n : null;
-    };
-
-    const buildSelector = (el: BrowserElement): string => {
-      const tag = (el.tagName || 'div').toLowerCase();
-      if (typeof el.id === 'string' && el.id.trim().length > 0) {
-        return `${tag}#${el.id.trim()}`;
-      }
-      const rawClass =
-        typeof el.className === 'string'
-          ? el.className
-          : typeof el.className?.baseVal === 'string'
-            ? el.className.baseVal
-            : '';
-      const classes = rawClass
-        .trim()
-        .split(/\s+/)
-        .filter((c) => c.length > 0 && !c.includes(':'))
-        .slice(0, 2);
-      return classes.length > 0 ? `${tag}.${classes.join('.')}` : tag;
-    };
-
-    const buildDomPath = (el: BrowserElement): string => {
-      const indices: number[] = [];
-      let current: BrowserElement | null = el;
-      let depth = 0;
-      while (current !== null && current.parentElement !== null && depth < 32) {
-        const siblings = Array.from(current.parentElement.children);
-        const idx = siblings.indexOf(current);
-        indices.push(idx >= 0 ? idx : 0);
-        current = current.parentElement;
-        depth += 1;
-      }
-      return indices.reverse().join('/');
-    };
-
-    const isVisibleEl = (el: BrowserElement, style: BrowserStyle): boolean => {
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        return false;
-      }
-      const opacity = Number.parseFloat(style.opacity || '1');
-      if (Number.isFinite(opacity) && opacity <= 0.01) {
-        return false;
-      }
-      return true;
-    };
-
-    const toMetrics = (el: BrowserElement): ElementMetricsSnapshot => {
-      const rect = el.getBoundingClientRect();
-      const style = win.getComputedStyle(el);
-      return {
-        selector: buildSelector(el),
-        tag: (el.tagName || 'div').toLowerCase(),
-        text: (el.innerText ?? el.textContent ?? '').trim().slice(0, 80),
-        rect: {
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-          width: rect.width,
-          height: rect.height,
-        },
-        fontSizePx: parsePx(style.fontSize),
-        color: style.color || null,
-        backgroundColor: style.backgroundColor || null,
-        textAlign: style.textAlign || null,
-        visible: isVisibleEl(el, style),
-        domPath: buildDomPath(el),
-      };
-    };
-
-    const images = Array.from(doc.querySelectorAll('img'));
-    let brokenImagesCount = 0;
-    let hasLoadedImage = false;
-    for (const img of images) {
-      if (img.complete === true && img.naturalWidth === 0) {
-        brokenImagesCount += 1;
-      } else if ((img.naturalWidth ?? 0) > 0) {
-        hasLoadedImage = true;
-      }
-    }
-
-    let hasVisibleGraphic = hasLoadedImage;
-    if (!hasVisibleGraphic) {
-      const graphics = Array.from(doc.querySelectorAll('svg, canvas'));
-      for (const g of graphics) {
-        const r = g.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          hasVisibleGraphic = true;
-          break;
-        }
-      }
-    }
-
-    const bodyEl = doc.body;
-    const bodyStyle = bodyEl !== null ? win.getComputedStyle(bodyEl) : null;
-    const visibleTextRaw = (bodyEl?.innerText ?? '').trim();
-
-    const headingEl =
-      doc.querySelector('h1') ??
-      doc.querySelector('[role="heading"]') ??
-      doc.querySelector('h2');
-    const primaryHeading = headingEl !== null ? toMetrics(headingEl) : null;
-
-    const containerEl =
-      doc.querySelector('main') ??
-      doc.querySelector('[role="main"]') ??
-      doc.querySelector('#app') ??
-      doc.querySelector('#root') ??
-      (bodyEl !== null ? Array.from(bodyEl.children)[0] ?? null : null);
-    const primaryContainer = containerEl !== null ? toMetrics(containerEl) : null;
-
-    const interactiveNodes = Array.from(
-      doc.querySelectorAll('h1, h2, button, a, input, select, textarea, [role="button"]'),
-    ).slice(0, 40);
-    const interactiveElements = interactiveNodes.map((node) => toMetrics(node));
-
-    const overflowingElements: OverflowingElementSnapshot[] = [];
-    const scrollWidth = doc.documentElement?.scrollWidth ?? vw;
-    if (scrollWidth > vw + 1) {
-      const candidates = Array.from(doc.querySelectorAll('body *')).slice(0, 200);
-      for (const el of candidates) {
-        const style = win.getComputedStyle(el);
-        if (!isVisibleEl(el, style)) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.right > vw + 2 && rect.width > 0 && rect.height > 0) {
-          overflowingElements.push({
-            selector: buildSelector(el),
-            right: Math.round(rect.right),
-            overflowPx: Math.round(rect.right - vw),
-          });
-        }
-      }
-      overflowingElements.sort((a, b) => b.overflowPx - a.overflowPx);
-    }
-
-    return {
-      scrollWidth,
-      scrollHeight: Math.max(bodyEl?.scrollHeight ?? 0, doc.documentElement?.scrollHeight ?? 0),
-      visibleTextLength: visibleTextRaw.length,
-      visibleTextSample: visibleTextRaw.slice(0, 1_500),
-      hasVisibleGraphic,
-      brokenImagesCount,
-      bodyFontSizePx: parsePx(bodyStyle?.fontSize),
-      bodyColor: bodyStyle?.color ?? null,
-      bodyBackgroundColor: bodyStyle?.backgroundColor ?? null,
-      primaryHeading,
-      primaryContainer,
-      overflowingElements: overflowingElements.slice(0, 5),
-      interactiveElements,
-    };
-  });
+  const evaluated = await page.evaluate<RawEvaluatedDomMetrics | DomHealthSnapshot>(
+    COLLECT_VIEWPORT_DOM_METRICS_SCRIPT,
+  );
 
   if (isRawEvaluatedDomMetrics(evaluated)) {
     const failedLocalRequests: FailedLocalRequestSnapshot[] = params.failedRequests
