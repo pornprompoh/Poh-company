@@ -85,7 +85,7 @@ test('memory-store persists atomically outside project repo, deduplicates via fi
     const manyDrafts = domains.map((domain, idx) => ({
       roleKey: 'frontend_dev',
       category: 'layout' as const,
-      rule: `Stabilize ${domain} spacing_${idx} height_${idx} alignment_${idx} padding_${idx} border_${idx}.`,
+      rule: `Stabilize ${domain} spacing${idx} height${idx} alignment${idx} padding${idx} border${idx}.`,
       fingerprint: `layout:unique-${domain}-${idx}`,
       stackTags: ['static-html'],
       keywords: [domain],
