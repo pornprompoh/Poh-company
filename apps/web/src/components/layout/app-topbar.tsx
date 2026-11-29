@@ -1,6 +1,6 @@
 import { Eye, LogOut } from 'lucide-react';
-import type { ReactNode } from 'react';
-import { NavLink } from 'react-router-dom';
+import type { MouseEvent, ReactNode } from 'react';
+import { NavLink, useNavigate } from 'react-router-dom';
 import { BrandLogo } from '@/components/layout/brand-logo';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/features/auth/use-auth';
@@ -12,14 +12,41 @@ export interface AppTopbarProps {
   readonly companyName?: string;
   readonly companySlug?: string;
   readonly actions?: ReactNode;
+  readonly onBeforeExitRoom?: (proceed: () => void) => void;
 }
 
-export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps) {
+export function AppTopbar({
+  companyName,
+  companySlug,
+  actions,
+  onBeforeExitRoom,
+}: AppTopbarProps) {
+  const navigate = useNavigate();
   const { user, isOwner, isVisitor, signOut } = useAuth();
   const { availability } = useWorkersRealtime({ enabled: isOwner });
 
   const onlineWorkers = availability.onlineCount;
   const hasOnlineWorker = availability.hasOnlineWorker;
+
+  const handleDashboardLinkClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+    if (onBeforeExitRoom === undefined) {
+      return;
+    }
+    event.preventDefault();
+    onBeforeExitRoom(() => {
+      navigate('/');
+    });
+  };
+
+  const handleSignOutClick = (): void => {
+    if (onBeforeExitRoom !== undefined) {
+      onBeforeExitRoom(() => {
+        void signOut();
+      });
+      return;
+    }
+    void signOut();
+  };
 
   return (
     <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
@@ -27,6 +54,7 @@ export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps)
         <div className="flex min-w-0 items-center gap-4">
           <NavLink
             to="/"
+            onClick={handleDashboardLinkClick}
             className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight text-zinc-50 transition-opacity hover:opacity-90"
           >
             <BrandLogo
@@ -47,6 +75,7 @@ export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps)
             <NavLink
               to="/"
               end
+              onClick={handleDashboardLinkClick}
               className={({ isActive }) =>
                 cn(
                   'rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
@@ -132,7 +161,7 @@ export function AppTopbar({ companyName, companySlug, actions }: AppTopbarProps)
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => void signOut()}
+            onClick={handleSignOutClick}
             className="h-8 px-2.5 text-xs text-zinc-400 hover:text-zinc-100"
           >
             <LogOut className="h-3.5 w-3.5" />

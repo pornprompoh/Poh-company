@@ -1,5 +1,5 @@
-import type { Agent } from '@poh-company/shared';
-import type { DeskPosition, IsoPoint } from '@/features/office-canvas/iso-projection';
+import type { Agent, DeskPosition } from '@poh-company/shared';
+import type { IsoPoint } from '@/features/office-canvas/isometric-math';
 
 export type ControllableEntityKind = 'agent' | 'visitor';
 

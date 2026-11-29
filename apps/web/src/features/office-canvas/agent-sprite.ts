@@ -1,11 +1,15 @@
 import type { Agent, AgentVisualState, DeskPosition } from '@poh-company/shared';
 import { Container, Graphics, Rectangle, Sprite, Text, TextStyle, type Texture } from 'pixi.js';
+import type { ControllableEntity } from '@/features/office-canvas/controllable-entity';
 import {
   TILE_WIDTH,
   computeIsoDepth,
   gridToIso,
 } from '@/features/office-canvas/isometric-math';
-import type { OfficeAnchor } from '@/features/office-canvas/office-theme-registry';
+import {
+  getCharacterAssetPaths,
+  type OfficeAnchor,
+} from '@/features/office-canvas/office-theme-registry';
 import type {
   LoadedCharacterTextures,
   LoadedFxAssets,
@@ -70,11 +74,28 @@ function getShortLabel(agent: Agent): string {
   return ROLE_SHORT_LABELS[agent.role_key] ?? agent.name.slice(0, 8).toUpperCase();
 }
 
-export class AgentSprite {
+export class AgentSprite implements ControllableEntity {
+  public readonly kind = 'agent' as const;
   public readonly container: Container;
   public readonly labelContainer: Container;
   public readonly agent: Agent;
   public readonly homePosition: DeskPosition;
+
+  public get id(): string {
+    return this.agent.id;
+  }
+
+  public get displayName(): string {
+    return this.agent.name;
+  }
+
+  public get accentColorHex(): string {
+    return this.agent.sprite_config.color ?? '#34d399';
+  }
+
+  public get avatarSrc(): string {
+    return getCharacterAssetPaths(this.characterTextures?.resolvedKey ?? 'default').idle;
+  }
 
   private readonly ringLayer: Graphics;
   private readonly shadowLayer: Container;

@@ -8,7 +8,7 @@ import type {
 } from '@poh-company/shared';
 import { Workflow } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { SplitScreenShell } from '@/components/layout/split-screen-shell';
 import { Button } from '@/components/ui/button';
@@ -55,6 +55,11 @@ import {
   updateSoundPreferences,
   useSoundPreferences,
 } from '@/features/sound-fx';
+import {
+  MailboxModal,
+  deriveDefaultSenderName,
+  useVisitorMailbox,
+} from '@/features/visitor-mailbox';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -139,6 +144,7 @@ function parseShowcaseLightingMode(raw: string): LightingMode {
 }
 
 export function CompanyRoom() {
+  const navigate = useNavigate();
   const { slug = '' } = useParams();
   const [searchParams] = useSearchParams();
   const requestedProjectId = searchParams.get('project');
@@ -154,6 +160,7 @@ export function CompanyRoom() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [mailboxOpen, setMailboxOpen] = useState(false);
   const [panelToggleSignal, setPanelToggleSignal] = useState(0);
   const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
   const [agentRefreshToken, setAgentRefreshToken] = useState(0);
@@ -167,7 +174,18 @@ export function CompanyRoom() {
     orderedAgents: [],
   });
   const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
+  const isVisitorExitingRef = useRef(false);
   const soundPrefs = useSoundPreferences();
+
+  const visitorDisplayName = useMemo(
+    () => deriveDefaultSenderName(user?.email),
+    [user?.email],
+  );
+  const mailbox = useVisitorMailbox({
+    companyId: company?.id,
+    userEmail: user?.email,
+    isOwner,
+  });
 
   const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
   const { workers, availability } = useWorkersRealtime({ enabled: isOwner });
@@ -401,6 +419,51 @@ export function CompanyRoom() {
     void soundFxController.play(kind === 'buff' ? 'interact:buff' : 'interact:greet');
   }, []);
 
+  const handleOfficeWarpSound = useCallback((kind: 'in' | 'out'): void => {
+    void soundFxController.play(kind === 'in' ? 'warp:in' : 'warp:out', {
+      bypassCooldown: true,
+    });
+  }, []);
+
+  const handleMailboxSentSound = useCallback((): void => {
+    void soundFxController.play('mailbox:send', { bypassCooldown: true });
+  }, []);
+
+  const handleOpenMailbox = useCallback((): void => {
+    setMailboxOpen(true);
+  }, []);
+
+  const handleVisitorExitWithWarp = useCallback(
+    (proceed: () => void): void => {
+      if (!isVisitor) {
+        proceed();
+        return;
+      }
+      if (isVisitorExitingRef.current) {
+        return;
+      }
+      isVisitorExitingRef.current = true;
+      setMailboxOpen(false);
+      setCommandPaletteOpen(false);
+
+      const warpPromise = officeCanvasRef.current?.triggerVisitorWarpOut() ?? Promise.resolve();
+      const hardCapPromise = new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 900);
+      });
+
+      void Promise.race([warpPromise, hardCapPromise]).finally(() => {
+        proceed();
+      });
+    },
+    [isVisitor],
+  );
+
+  const handleRequestVisitorExit = useCallback((): void => {
+    handleVisitorExitWithWarp(() => {
+      navigate('/');
+    });
+  }, [handleVisitorExitWithWarp, navigate]);
+
   const handleEditAgentFromInspector = useCallback((agent: Agent): void => {
     void soundFxController.play('ui:click');
     setEditingAgent(agent);
@@ -505,6 +568,17 @@ export function CompanyRoom() {
             },
           ]
         : []),
+      {
+        id: 'action:open-mailbox',
+        group: 'Quick Actions',
+        label: isOwner
+          ? mailbox.unreadCount > 0
+            ? `Open Visitor Mailbox (${mailbox.unreadCount} unread)`
+            : 'Open Visitor Mailbox'
+          : 'Open Office Mailbox (Leave a Note)',
+        keywords: 'mailbox inbox suggestion note feedback message',
+        onSelect: handleOpenMailbox,
+      },
       {
         id: 'action:reset-camera',
         group: 'Quick Actions',
@@ -611,9 +685,11 @@ export function CompanyRoom() {
 
     return items;
   }, [
+    handleOpenMailbox,
     handleToggleChatPanelShortcut,
     handleToggleMasterMuteShortcut,
     isOwner,
+    mailbox.unreadCount,
     officeSnapshot.activeThemeId,
     officeSnapshot.autoDirectorEnabled,
     officeSnapshot.lightingMode,
@@ -646,6 +722,8 @@ export function CompanyRoom() {
       overlayOpen={isOwner && workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
       isReadOnlyVisitor={isVisitor}
+      visitorDisplayName={visitorDisplayName}
+      mailboxUnreadCount={isOwner ? mailbox.unreadCount : 0}
       syncedThemeId={syncedShowcaseThemeId}
       syncedLightingMode={syncedShowcaseLightingMode}
       onEditAgent={isOwner ? handleEditAgentFromInspector : undefined}
@@ -656,6 +734,9 @@ export function CompanyRoom() {
       onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
       onFootstepSurface={handleOfficeFootstepSurface}
       onInteractSound={handleOfficeInteractSound}
+      onWarpSound={handleOfficeWarpSound}
+      onOpenMailbox={handleOpenMailbox}
+      onRequestVisitorExit={isVisitor ? handleRequestVisitorExit : undefined}
       onStateSnapshot={setOfficeSnapshot}
     />
   );
@@ -737,6 +818,7 @@ export function CompanyRoom() {
       <AppTopbar
         companyName={company?.name ?? slug}
         companySlug={slug}
+        onBeforeExitRoom={isVisitor ? handleVisitorExitWithWarp : undefined}
         actions={
           isOwner ? (
             <Button
@@ -768,6 +850,22 @@ export function CompanyRoom() {
         open={commandPaletteOpen}
         items={commandPaletteItems}
         onClose={() => setCommandPaletteOpen(false)}
+      />
+
+      <MailboxModal
+        open={mailboxOpen}
+        isOwner={isOwner}
+        userEmail={user?.email}
+        messages={mailbox.messages}
+        unreadCount={mailbox.unreadCount}
+        loading={mailbox.loading}
+        error={mailbox.error}
+        onClose={() => setMailboxOpen(false)}
+        onSendMessage={mailbox.sendMessage}
+        onMarkAsRead={mailbox.markAsRead}
+        onMarkAllAsRead={mailbox.markAllAsRead}
+        onDeleteMessage={mailbox.deleteMessage}
+        onSentSound={handleMailboxSentSound}
       />
 
       {isOwner && (

@@ -26,6 +26,7 @@ import {
 import { AgentSprite } from '@/features/office-canvas/agent-sprite';
 import { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
 import { CameraController } from '@/features/office-canvas/camera-controller';
+import type { ControllableEntity } from '@/features/office-canvas/controllable-entity';
 import {
   DayNightLighting,
   type LightingMode,
@@ -77,11 +78,17 @@ import {
 import {
   loadOfficeAssetBundle,
   loadThemeAssetsOnly,
+  loadVisitorTextures,
+  pickRandomVisitorSkin,
   type LoadedOfficeAssetBundle,
   type LoadedThemeAssets,
+  type LoadedVisitorTextures,
+  type VisitorSkinKey,
 } from '@/features/office-canvas/pixel-asset-loader';
 import { SpeechBubbleLayer } from '@/features/office-canvas/speech-bubble-layer';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
+import { VisitorSprite } from '@/features/office-canvas/visitor-sprite';
+import { WarpEffectLayer } from '@/features/office-canvas/warp-effect-layer';
 
 export interface SelectedAgentInfo {
   readonly agent: Agent;
@@ -104,6 +111,11 @@ export interface OfficeSceneOptions {
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
   readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
+  readonly isVisitorMode?: boolean;
+  readonly visitorDisplayName?: string;
+  readonly mailboxUnreadCount?: number;
+  readonly onOpenMailbox?: () => void;
+  readonly onWarpSound?: (kind: 'in' | 'out') => void;
 }
 
 interface DeskVisual {
@@ -145,11 +157,16 @@ export class OfficeScene {
   private readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   private readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
   private readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
+  private readonly onOpenMailbox?: () => void;
+  private readonly onWarpSound?: (kind: 'in' | 'out') => void;
+  private readonly isVisitorMode: boolean;
+  private visitorDisplayName: string;
   private readonly playerController: AgentPlayerController;
   private readonly idleBreakScheduler: IdleBreakScheduler;
   private readonly dayNightLighting: DayNightLighting;
   private readonly ambientFxLayer: AmbientFxLayer;
   private readonly footstepDustLayer: FootstepDustLayer;
+  private readonly warpEffectLayer: WarpEffectLayer;
   private readonly speechBubbleLayer: SpeechBubbleLayer;
   private readonly interactionPromptLayer: InteractionPromptLayer;
   private readonly coworkerBumpCooldownById = new Map<string, number>();
@@ -200,6 +217,15 @@ export class OfficeScene {
   private autoDirectorEnabled = false;
   private autoDirectorWasTracking = false;
   private lastEmittedVisualStateSig = '';
+  private visitorSkinKey: VisitorSkinKey | null = null;
+  private visitorTextures: LoadedVisitorTextures | null = null;
+  private visitorSprite: VisitorSprite | null = null;
+  private hasPlayedVisitorWarpIn = false;
+  private activeWarpOutPromise: Promise<void> | null = null;
+  private mailboxUnreadCount = 0;
+  private mailboxAnchorWorldPos: IsoPoint | null = null;
+  private mailboxBadgeContainer: Container | null = null;
+  private mailboxBadgeElapsedSec = 0;
 
   public constructor(options: OfficeSceneOptions) {
     this.host = options.hostElement;
@@ -215,6 +241,14 @@ export class OfficeScene {
     this.onFootstepSurface = options.onFootstepSurface;
     this.onInteractSound = options.onInteractSound;
     this.onOpenBoardSummary = options.onOpenBoardSummary;
+    this.onOpenMailbox = options.onOpenMailbox;
+    this.onWarpSound = options.onWarpSound;
+    this.isVisitorMode = options.isVisitorMode === true;
+    this.visitorDisplayName = options.visitorDisplayName?.trim() || 'Visitor';
+    this.mailboxUnreadCount = Math.max(0, options.mailboxUnreadCount ?? 0);
+    if (this.isVisitorMode) {
+      this.visitorSkinKey = pickRandomVisitorSkin();
+    }
     this.walkability = new OfficeWalkability(this.floorplan);
     this.dayNightLighting = new DayNightLighting(
       this.floorplan,
@@ -222,6 +256,7 @@ export class OfficeScene {
     );
     this.ambientFxLayer = new AmbientFxLayer(this.floorplan, this.activeThemeId);
     this.footstepDustLayer = new FootstepDustLayer(this.activeThemeId);
+    this.warpEffectLayer = new WarpEffectLayer();
     this.speechBubbleLayer = new SpeechBubbleLayer();
     this.interactionPromptLayer = new InteractionPromptLayer();
     this.idleBreakScheduler = new IdleBreakScheduler({
@@ -243,7 +278,7 @@ export class OfficeScene {
       },
     });
     this.playerController = new AgentPlayerController({
-      resolveTarget: (agentId) => this.spritesById.get(agentId),
+      resolveTarget: (entityId) => this.resolveControllableEntity(entityId),
       getWalkability: () => this.walkability,
       onSessionChange: (snapshot) => {
         this.onControlStateChange?.(snapshot);
@@ -266,12 +301,12 @@ export class OfficeScene {
       onFootstep: (gridX, gridY) => {
         const surface = resolveFloorSurface(gridX, gridY, this.floorplan, this.activeThemeId);
         const controlledId = this.playerController.getControlledAgentId();
-        const controlledSprite =
-          controlledId !== null ? this.spritesById.get(controlledId) : undefined;
-        if (controlledSprite !== undefined) {
+        const controlledWorldPos =
+          controlledId !== null ? this.resolveControllableWorldPos(controlledId) : null;
+        if (controlledWorldPos !== null) {
           this.footstepDustLayer.spawnDust(
-            controlledSprite.container.position.x,
-            controlledSprite.container.position.y,
+            controlledWorldPos.x,
+            controlledWorldPos.y,
             surface,
             false,
           );
@@ -319,7 +354,7 @@ export class OfficeScene {
     this.overlayLabelLayer = new Container();
     this.overlayLabelLayer.sortableChildren = true;
 
-    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities -> FX -> Footstep Dust -> Day/Night tint -> Ambient Glows & Confetti -> Overlay Labels -> Speech Bubbles -> [E] Interaction Prompt
+    // Layer order: floor -> outer back walls & sign -> 2.5D depth-sorted entities -> FX -> Footstep Dust -> Day/Night tint -> Ambient Glows & Confetti -> Warp VFX -> Overlay Labels -> Speech Bubbles -> [E] Interaction Prompt
     this.worldContainer.addChild(
       this.floorLayer,
       this.wallLayer,
@@ -328,6 +363,7 @@ export class OfficeScene {
       this.footstepDustLayer.container,
       this.dayNightLighting.container,
       this.ambientFxLayer.container,
+      this.warpEffectLayer.container,
       this.overlayLabelLayer,
       this.speechBubbleLayer.container,
       this.interactionPromptLayer.container,
@@ -499,6 +535,72 @@ export class OfficeScene {
     this.playerController.requestManualExit();
   }
 
+  public setMailboxUnreadCount(count: number): void {
+    const normalized = Math.max(0, Math.floor(count));
+    if (this.mailboxUnreadCount === normalized) {
+      return;
+    }
+    this.mailboxUnreadCount = normalized;
+    this.rebuildMailboxBadge();
+  }
+
+  /**
+   * Plays the themed Pixel Teleport Warp-Out choreography (~600ms) for the active Visitor
+   * before exiting the office room or signing out. Guarded against double-triggers and
+   * protected by an 850ms hard safety timeout so exit navigation never hangs.
+   */
+  public triggerVisitorWarpOut(): Promise<void> {
+    if (!this.isVisitorMode || this.visitorSprite === null || this.isDestroyed) {
+      return Promise.resolve();
+    }
+    if (this.activeWarpOutPromise !== null) {
+      return this.activeWarpOutPromise;
+    }
+
+    const visitor = this.visitorSprite;
+    this.playerController.setInputLocked(true);
+    this.activeInteractionTarget = null;
+    this.interactionPromptLayer.setTarget(null);
+    this.playerController.setNearbyInteractionLabel(null);
+
+    this.speechBubbleLayer.showBubble({
+      agentId: visitor.id,
+      text: 'See ya!',
+      accentColor: 0x38bdf8,
+      durationSec: 1.3,
+    });
+    this.onWarpSound?.('out');
+
+    const anchor = visitor.getHeadAnchorWorldPos();
+    const warpPromise = this.warpEffectLayer.playWarpOut(
+      anchor.x,
+      anchor.y,
+      this.activeThemeId,
+      (progress) => {
+        if (this.isDestroyed || this.visitorSprite !== visitor) {
+          return;
+        }
+        const scaleX = Math.max(0.22, 1 - progress * 0.72);
+        const scaleY = 1 + progress * 0.85;
+        const offsetY = -progress * 44;
+        const alpha = Math.max(0, 1 - progress * 1.18);
+        visitor.setWarpVisual(alpha, scaleX, scaleY, offsetY);
+      },
+    );
+
+    const safetyTimeout = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 850);
+    });
+
+    this.activeWarpOutPromise = Promise.race([warpPromise, safetyTimeout]).then(() => {
+      if (!this.isDestroyed && this.visitorSprite === visitor) {
+        visitor.setVisible(false);
+      }
+    });
+
+    return this.activeWarpOutPromise;
+  }
+
   public forceExitControlMode(): void {
     this.pendingControlledHandoff = null;
     this.activeInteractionTarget = null;
@@ -509,6 +611,34 @@ export class OfficeScene {
       this.camera?.clearFollowTarget();
       this.camera?.animateToOverview();
     }
+  }
+
+  private resolveControllableEntity(entityId: string): ControllableEntity | undefined {
+    const agentSprite = this.spritesById.get(entityId);
+    if (agentSprite !== undefined) {
+      return agentSprite;
+    }
+    if (this.visitorSprite !== null && this.visitorSprite.id === entityId) {
+      return this.visitorSprite;
+    }
+    return undefined;
+  }
+
+  private resolveControllableWorldPos(entityId: string): IsoPoint | null {
+    const agentSprite = this.spritesById.get(entityId);
+    if (agentSprite !== undefined) {
+      return {
+        x: agentSprite.container.position.x,
+        y: agentSprite.container.position.y,
+      };
+    }
+    if (this.visitorSprite !== null && this.visitorSprite.id === entityId) {
+      return {
+        x: this.visitorSprite.container.position.x,
+        y: this.visitorSprite.container.position.y,
+      };
+    }
+    return null;
   }
 
   private handleInteractPressed(): void {
@@ -548,6 +678,12 @@ export class OfficeScene {
       return;
     }
 
+    if (target.kind === 'mailbox') {
+      this.onInteractSound?.('greet');
+      this.onOpenMailbox?.();
+      return;
+    }
+
     if (target.kind === 'coworker' && target.agentId !== undefined) {
       this.greetCoworker(target.agentId);
     }
@@ -555,15 +691,15 @@ export class OfficeScene {
 
   private greetCoworker(coworkerAgentId: string): void {
     const controlledId = this.playerController.getControlledAgentId();
-    const playerSprite =
-      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
+    const playerEntity =
+      controlledId !== null ? this.resolveControllableEntity(controlledId) : undefined;
     const coworkerSprite = this.spritesById.get(coworkerAgentId);
-    if (playerSprite === undefined || coworkerSprite === undefined) {
+    if (playerEntity === undefined || coworkerSprite === undefined) {
       return;
     }
 
     this.coworkerBumpCooldownById.set(coworkerAgentId, Date.now());
-    const playerGrid = playerSprite.getCurrentGridPosition();
+    const playerGrid = playerEntity.getCurrentGridPosition();
     coworkerSprite.faceTowardGrid(playerGrid.x, playerGrid.y);
     coworkerSprite.triggerMiniHop();
 
@@ -707,6 +843,7 @@ export class OfficeScene {
     this.dayNightLighting.destroy();
     this.ambientFxLayer.destroy();
     this.footstepDustLayer.destroy();
+    this.warpEffectLayer.destroy();
     this.speechBubbleLayer.destroy();
     this.interactionPromptLayer.destroy();
     this.coworkerBumpCooldownById.clear();
@@ -737,16 +874,27 @@ export class OfficeScene {
     const entitiesSnapshot = this.pendingEntities;
     const themeSnapshot = this.activeThemeId;
 
-    const bundle = await loadOfficeAssetBundle(
-      themeSnapshot,
-      entitiesSnapshot.map((item) => item.agent),
-    );
+    const visitorLoadPromise =
+      this.isVisitorMode && this.visitorSkinKey !== null && this.visitorTextures === null
+        ? loadVisitorTextures(this.visitorSkinKey)
+        : Promise.resolve(this.visitorTextures);
+
+    const [bundle, loadedVisitor] = await Promise.all([
+      loadOfficeAssetBundle(
+        themeSnapshot,
+        entitiesSnapshot.map((item) => item.agent),
+      ),
+      visitorLoadPromise,
+    ]);
 
     if (this.isDestroyed || generation !== this.assetLoadGeneration) {
       return;
     }
 
     this.loadedAssets = bundle;
+    if (loadedVisitor !== null) {
+      this.visitorTextures = loadedVisitor;
+    }
     this.rebuildWorld(entitiesSnapshot);
   }
 
@@ -765,6 +913,17 @@ export class OfficeScene {
     this.spritesById.clear();
     this.spritesByRoleKey.clear();
     this.seatsByAgentId.clear();
+
+    if (this.visitorSprite !== null) {
+      this.visitorSprite.destroy();
+      this.visitorSprite = null;
+    }
+    if (this.mailboxBadgeContainer !== null) {
+      this.mailboxBadgeContainer.removeFromParent();
+      this.mailboxBadgeContainer.destroy(destroyOpts);
+      this.mailboxBadgeContainer = null;
+    }
+    this.mailboxAnchorWorldPos = null;
 
     for (const desk of this.desksById.values()) {
       desk.container.destroy(destroyOpts);
@@ -811,8 +970,9 @@ export class OfficeScene {
     const controlledIdBeforeRebuild = this.playerController.getControlledAgentId();
     const preservedControlledPos =
       controlledIdBeforeRebuild !== null
-        ? this.spritesById.get(controlledIdBeforeRebuild)?.getCurrentGridPosition()
+        ? this.resolveControllableEntity(controlledIdBeforeRebuild)?.getCurrentGridPosition()
         : undefined;
+    const preservedVisitorPos = this.visitorSprite?.getCurrentGridPosition();
 
     this.idleBreakScheduler.clearAll();
     this.speechBubbleLayer.clearAll();
@@ -910,7 +1070,26 @@ export class OfficeScene {
 
     this.walkability = new OfficeWalkability(this.floorplan, deskObstacles);
     this.idleBreakScheduler.rebuildBreakSpots();
-    this.playerController.syncAfterRebuild(preservedControlledPos);
+
+    // 7. Mount controllable Visitor Avatar & trigger Warp-In choreography once when entering as Visitor
+    if (this.isVisitorMode && this.visitorSkinKey !== null) {
+      const spawnGrid = preservedVisitorPos ?? this.floorplan.visitorSpawnGrid;
+      const visitor = new VisitorSprite({
+        id: 'visitor-local',
+        displayName: this.visitorDisplayName,
+        skinKey: this.visitorSkinKey,
+        spawnPosition: spawnGrid,
+        textures: this.visitorTextures,
+        fxTextures: assets?.fx ?? null,
+        characterAnchor: charAnchor,
+      });
+      this.entityLayer.addChild(visitor.container);
+      this.overlayLabelLayer.addChild(visitor.labelContainer);
+      this.visitorSprite = visitor;
+    }
+
+    // 8. Owner Mailbox Unread Badge (floating pixel pill above entrance mailbox)
+    this.rebuildMailboxBadge();
 
     if (!this.hasFittedCameraOnce) {
       this.hasFittedCameraOnce = true;
@@ -919,6 +1098,19 @@ export class OfficeScene {
         this.host.clientHeight || 560,
         this.worldBounds,
       );
+    }
+
+    if (this.isVisitorMode && this.visitorSprite !== null) {
+      if (!this.hasPlayedVisitorWarpIn) {
+        this.startVisitorWarpInSequence(this.visitorSprite);
+      } else {
+        this.playerController.syncAfterRebuild(preservedVisitorPos);
+        if (this.warpEffectLayer.isAnimating()) {
+          this.playerController.setInputLocked(true);
+        }
+      }
+    } else {
+      this.playerController.syncAfterRebuild(preservedControlledPos);
     }
 
     // Preserve active selection highlight & refresh inspector metadata after entity updates
@@ -1160,8 +1352,130 @@ export class OfficeScene {
     sprite.position.set(iso.x + (spec.offsetX ?? 0), iso.y + 4 + (spec.offsetY ?? 0));
     sprite.zIndex = computeIsoDepth(spec.gx + 0.5, spec.gy + 0.5, 5);
 
+    if (spec.prop === 'mailbox') {
+      this.mailboxAnchorWorldPos = { x: sprite.position.x, y: sprite.position.y };
+      sprite.eventMode = 'static';
+      sprite.cursor = 'pointer';
+      sprite.hitArea = new Rectangle(-24, -52, 48, 56);
+      sprite.on('pointerover', () => {
+        sprite.tint = 0xe0f2fe;
+        sprite.scale.set(1.06);
+      });
+      sprite.on('pointerout', () => {
+        sprite.tint = 0xffffff;
+        sprite.scale.set(1);
+      });
+      sprite.on('pointertap', (event) => {
+        if (this.camera?.wasDragging()) {
+          return;
+        }
+        event.stopPropagation();
+        this.onInteractSound?.('greet');
+        this.onOpenMailbox?.();
+      });
+    }
+
     this.entityLayer.addChild(sprite);
     this.architectureSprites.push({ sprite, resolveTexture });
+  }
+
+  private startVisitorWarpInSequence(visitor: VisitorSprite): void {
+    this.hasPlayedVisitorWarpIn = true;
+    visitor.setWarpVisual(0, 0.58, 1.35, -18);
+
+    this.playerController.startControl(visitor.id, {
+      allowAutoRecall: false,
+      allowEscExit: false,
+    });
+    this.playerController.setInputLocked(true);
+
+    const focusPt = visitor.getWorldFocusPoint();
+    this.camera?.setFollowTarget(focusPt.x, focusPt.y, {
+      targetScale: Math.max(this.camera.getScale(), 1.16),
+      lerpRate: 6.5,
+    });
+
+    const anchor = visitor.getHeadAnchorWorldPos();
+    this.onWarpSound?.('in');
+    void this.warpEffectLayer
+      .playWarpIn(anchor.x, anchor.y, this.activeThemeId, (progress) => {
+        if (this.isDestroyed || this.visitorSprite === null) {
+          return;
+        }
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const bounce = progress > 0.72 ? Math.sin(((progress - 0.72) / 0.28) * Math.PI) * 0.08 : 0;
+        const scaleX = 0.58 + 0.42 * eased + bounce;
+        const scaleY = 1.35 - 0.35 * eased - bounce * 0.6;
+        const offsetY = -18 * (1 - eased);
+        this.visitorSprite.setWarpVisual(Math.min(1, eased * 1.15), scaleX, scaleY, offsetY);
+      })
+      .then(() => {
+        if (this.isDestroyed || this.visitorSprite === null) {
+          return;
+        }
+        this.visitorSprite.setWarpVisual(1, 1, 1, 0);
+        this.playerController.setInputLocked(false);
+        this.speechBubbleLayer.showBubble({
+          agentId: this.visitorSprite.id,
+          text: 'Warped in!',
+          accentColor: 0x38bdf8,
+          durationSec: 2.6,
+        });
+      });
+  }
+
+  private rebuildMailboxBadge(): void {
+    if (this.mailboxBadgeContainer !== null) {
+      this.mailboxBadgeContainer.removeFromParent();
+      this.mailboxBadgeContainer.destroy({ children: true, texture: false, textureSource: false });
+      this.mailboxBadgeContainer = null;
+    }
+
+    if (
+      this.isVisitorMode ||
+      this.mailboxUnreadCount <= 0 ||
+      this.overlayLabelLayer === null ||
+      this.mailboxAnchorWorldPos === null
+    ) {
+      return;
+    }
+
+    const badgeText = this.mailboxUnreadCount > 9 ? '9+' : String(this.mailboxUnreadCount);
+    const badge = new Container();
+    badge.eventMode = 'static';
+    badge.cursor = 'pointer';
+    badge.position.set(this.mailboxAnchorWorldPos.x, this.mailboxAnchorWorldPos.y - 58);
+    badge.zIndex = 2400;
+    badge.on('pointertap', (event) => {
+      if (this.camera?.wasDragging()) {
+        return;
+      }
+      event.stopPropagation();
+      this.onInteractSound?.('greet');
+      this.onOpenMailbox?.();
+    });
+
+    const label = new Text({
+      text: badgeText,
+      style: new TextStyle({
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontSize: 9,
+        fontWeight: '700',
+        fill: 0xffffff,
+      }),
+    });
+    label.anchor.set(0.5, 0.5);
+
+    const w = Math.max(17, Math.ceil(label.width + 10));
+    const h = 16;
+    const bg = new Graphics();
+    bg.roundRect(-w / 2, -h / 2, w, h, 8)
+      .fill({ color: 0xef4444, alpha: 0.96 })
+      .stroke({ color: 0xfef2f2, width: 1.2, alpha: 0.9 });
+
+    badge.addChild(bg, label);
+    this.overlayLabelLayer.addChild(badge);
+    this.mailboxBadgeContainer = badge;
   }
 
   private drawZoneHeaderPlaques(): void {
@@ -1543,10 +1857,10 @@ export class OfficeScene {
     this.idleBreakScheduler.tick(deltaSec);
 
     const controlledId = this.playerController.getControlledAgentId();
-    const controlledSprite =
-      controlledId !== null ? this.spritesById.get(controlledId) : undefined;
-    if (controlledSprite !== undefined) {
-      const focusPt = controlledSprite.getWorldFocusPoint();
+    const controlledEntity =
+      controlledId !== null ? this.resolveControllableEntity(controlledId) : undefined;
+    if (controlledEntity !== undefined) {
+      const focusPt = controlledEntity.getWorldFocusPoint();
       this.camera?.setFollowTarget(focusPt.x, focusPt.y);
     } else if (this.autoDirectorEnabled) {
       // Auto-Director priority: walk_handoff -> alert -> working -> smooth return to overview
@@ -1582,6 +1896,18 @@ export class OfficeScene {
     this.ambientFxLayer.setNightIntensity(this.dayNightLighting.getNightIntensity());
 
     const walkingPositions: DeskPosition[] = [...this.idleBreakScheduler.getActiveWalkingPositions()];
+    if (this.visitorSprite !== null) {
+      this.visitorSprite.tick(deltaSec);
+      walkingPositions.push(this.visitorSprite.getCurrentGridPosition());
+    }
+    if (this.mailboxBadgeContainer !== null && this.mailboxAnchorWorldPos !== null) {
+      this.mailboxBadgeElapsedSec += deltaSec;
+      const bounceY = Math.sin(this.mailboxBadgeElapsedSec * 5.2) * 2.5;
+      this.mailboxBadgeContainer.position.set(
+        this.mailboxAnchorWorldPos.x,
+        this.mailboxAnchorWorldPos.y - 58 + bounceY,
+      );
+    }
     const workingDeskPoints: IsoPoint[] = [];
     const coworkerCandidates: CoworkerCandidate[] = [];
 
@@ -1647,8 +1973,13 @@ export class OfficeScene {
     }
 
     // Proximity `[E]` target detection & gentle coworker bump greeting during manual control
-    if (this.playerController.getMode() === 'manual' && controlledId !== null && controlledSprite !== undefined) {
-      const playerGrid = controlledSprite.getCurrentGridPosition();
+    if (
+      this.playerController.getMode() === 'manual' &&
+      controlledId !== null &&
+      controlledEntity !== undefined &&
+      !this.warpEffectLayer.isAnimating()
+    ) {
+      const playerGrid = controlledEntity.getCurrentGridPosition();
       const nearest = findNearestInteractionTarget(
         playerGrid,
         controlledId,
@@ -1681,17 +2012,24 @@ export class OfficeScene {
       }
     }
 
-    // Update proximity-triggered 3-frame auto doors (AI handoffs + controlled agent + idle breaks)
+    // Update proximity-triggered 3-frame auto doors (AI handoffs + controlled agent/visitor + idle breaks)
     for (const door of this.doors) {
       door.tick(deltaSec, walkingPositions);
     }
 
     this.footstepDustLayer.tick(deltaSec);
     this.ambientFxLayer.tick(deltaSec, workingDeskPoints);
-    this.speechBubbleLayer.tick(
-      deltaSec,
-      (agentId) => this.spritesById.get(agentId)?.getHeadAnchorWorldPos() ?? null,
-    );
+    this.warpEffectLayer.tick(deltaSec);
+    this.speechBubbleLayer.tick(deltaSec, (entityId) => {
+      const agentHead = this.spritesById.get(entityId)?.getHeadAnchorWorldPos();
+      if (agentHead !== undefined) {
+        return agentHead;
+      }
+      if (this.visitorSprite !== null && this.visitorSprite.id === entityId) {
+        return this.visitorSprite.getHeadAnchorWorldPos();
+      }
+      return null;
+    });
     this.interactionPromptLayer.tick(deltaSec);
     this.renderFxLayer(deltaSec);
     this.emitVisualStatesIfChanged();

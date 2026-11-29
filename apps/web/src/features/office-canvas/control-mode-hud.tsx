@@ -1,4 +1,4 @@
-import { Coffee, Droplets, Gamepad2, LogOut, RotateCcw } from 'lucide-react';
+import { Coffee, Droplets, Gamepad2, LogOut, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ControlSessionSnapshot } from '@/features/office-canvas/agent-player-controller';
 import {
@@ -9,38 +9,48 @@ import { cn } from '@/lib/utils';
 
 export interface ControlModeHudProps {
   readonly session: ControlSessionSnapshot;
+  readonly isWarpingOut?: boolean;
   readonly onRequestExit: () => void;
 }
 
-function getAgentInitials(name: string): string {
+function getEntityInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'AG';
-  if (parts.length === 1) return (parts[0] ?? 'AG').slice(0, 2).toUpperCase();
+  if (parts.length === 0) return 'VS';
+  if (parts.length === 1) return (parts[0] ?? 'VS').slice(0, 2).toUpperCase();
   return `${(parts[0] ?? '')[0] ?? ''}${(parts[1] ?? '')[0] ?? ''}`.toUpperCase();
 }
 
 /**
- * Compact dark-mode HUD pill shown only while actively controlling an agent
- * or while the agent walks back to their desk. Shows active speed buff countdown
- * and `[E] Interact` hint when near an interactive prop or coworker.
+ * Compact dark-mode HUD pill shown while controlling an AI agent (Owner)
+ * or exploring the office as a live Visitor avatar. Shows active speed buff
+ * countdown, `[E]` proximity hint, and exit / Warp Out action.
  */
-export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) {
+export function ControlModeHud({
+  session,
+  isWarpingOut = false,
+  onRequestExit,
+}: ControlModeHudProps) {
   const [avatarIndex, setAvatarIndex] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const agent = session.agent;
   const activeBuff = session.activeBuff;
+  const isVisitorEntity = session.entityKind === 'visitor';
+  const displayName = session.displayName ?? agent?.name ?? null;
 
   const avatarUrls = useMemo<readonly string[]>(() => {
-    if (agent === null) {
-      return [];
+    if (agent !== null) {
+      const keys = resolveCharacterCandidateKeys(agent);
+      return keys.map((key) => getCharacterAssetPaths(key).idle);
     }
-    const keys = resolveCharacterCandidateKeys(agent);
-    return keys.map((key) => getCharacterAssetPaths(key).idle);
-  }, [agent]);
+    if (session.avatarSrc !== null && session.avatarSrc.length > 0) {
+      return [session.avatarSrc];
+    }
+    return [];
+  }, [agent, session.avatarSrc]);
 
   useEffect(() => {
     setAvatarIndex(0);
-  }, [agent?.id]);
+  }, [agent?.id, session.avatarSrc]);
 
   // Tick buff countdown smoothly only while a speed buff is active
   useEffect(() => {
@@ -56,15 +66,17 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
     };
   }, [activeBuff]);
 
-  if (session.mode === 'inactive' || agent === null) {
+  if (session.mode === 'inactive' || displayName === null) {
     return null;
   }
 
   const activeAvatarUrl = avatarUrls[avatarIndex] ?? null;
-  const accentColor = agent.sprite_config.color ?? '#34d399';
+  const accentColor =
+    session.accentColorHex ?? agent?.sprite_config.color ?? (isVisitorEntity ? '#38bdf8' : '#34d399');
   const isReturningForWork = session.mode === 'returning_for_work';
   const isReturningManual = session.mode === 'returning_manual';
   const isReturning = isReturningForWork || isReturningManual;
+  const isActionBusy = isReturning || isWarpingOut;
 
   const buffRemainingMs =
     activeBuff !== null ? Math.max(0, activeBuff.expiresAtMs - nowMs) : 0;
@@ -88,7 +100,7 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
         {activeAvatarUrl !== null ? (
           <img
             src={activeAvatarUrl}
-            alt={agent.name}
+            alt={displayName}
             onError={() => setAvatarIndex((idx) => idx + 1)}
             style={{ imageRendering: 'pixelated' }}
             className="h-6 w-6 object-contain"
@@ -96,41 +108,51 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
           />
         ) : (
           <span className="font-mono text-[10px] font-bold" style={{ color: accentColor }}>
-            {getAgentInitials(agent.name)}
+            {getEntityInitials(displayName)}
           </span>
         )}
       </div>
 
-      {/* Agent Name + Status + Optional Buff Countdown */}
+      {/* Name + Status + Optional Buff Countdown */}
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="truncate text-xs font-medium text-zinc-100">{agent.name}</span>
+          <span className="truncate text-xs font-medium text-zinc-100">{displayName}</span>
           <span
             className={cn(
               'inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium leading-none',
-              isReturningForWork
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                : isReturningManual
-                  ? 'border-zinc-700 bg-zinc-800/80 text-zinc-300'
-                  : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+              isWarpingOut
+                ? 'border-sky-500/45 bg-sky-500/15 text-sky-300'
+                : isReturningForWork
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                  : isReturningManual
+                    ? 'border-zinc-700 bg-zinc-800/80 text-zinc-300'
+                    : isVisitorEntity
+                      ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                      : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
             )}
           >
             {isReturning ? (
               <RotateCcw className="h-2.5 w-2.5 animate-spin" />
+            ) : isVisitorEntity ? (
+              <Sparkles className="h-2.5 w-2.5" />
             ) : (
               <Gamepad2 className="h-2.5 w-2.5" />
             )}
             <span>
-              {isReturningForWork
-                ? `${session.recallReason ?? 'Incoming work'} · Returning to desk...`
-                : isReturningManual
-                  ? 'Returning to desk...'
-                  : 'Controlling'}
+              {isWarpingOut
+                ? 'Warping out...'
+                : isReturningForWork
+                  ? `${session.recallReason ?? 'Incoming work'} · Returning to desk...`
+                  : isReturningManual
+                    ? 'Returning to desk...'
+                    : isVisitorEntity
+                      ? 'Visiting'
+                      : 'Controlling'}
             </span>
           </span>
 
           {/* Active Speed Buff Pill + Mini Progress */}
-          {activeBuff !== null && buffRemainingMs > 0 && !isReturning && (
+          {activeBuff !== null && buffRemainingMs > 0 && !isActionBusy && (
             <span
               className={cn(
                 'relative inline-flex shrink-0 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium leading-none',
@@ -159,37 +181,75 @@ export function ControlModeHud({ session, onRequestExit }: ControlModeHudProps) 
           )}
         </div>
 
-        {!isReturning && (
+        {!isActionBusy && (
           <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-500">
-            <span>WASD / Arrows / Click floor</span>
-            {session.nearbyInteractionLabel !== null && (
-              <span className="inline-flex items-center gap-1 text-emerald-300">
-                <kbd className="rounded bg-emerald-500/20 px-1 text-[9px] font-bold text-emerald-300">
+            <span>
+              {isVisitorEntity ? 'WASD / Arrows / Click floor' : 'WASD / Arrows / Click floor'}
+            </span>
+            {session.nearbyInteractionLabel !== null ? (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1',
+                  isVisitorEntity ? 'text-sky-300' : 'text-emerald-300',
+                )}
+              >
+                <kbd
+                  className={cn(
+                    'rounded px-1 text-[9px] font-bold',
+                    isVisitorEntity
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'bg-emerald-500/20 text-emerald-300',
+                  )}
+                >
                   E
                 </kbd>
                 <span>{session.nearbyInteractionLabel}</span>
               </span>
+            ) : (
+              isVisitorEntity && (
+                <span className="text-zinc-500">· [E] Mailbox &amp; Props</span>
+              )
             )}
           </div>
         )}
       </div>
 
-      {/* Return & Exit Button */}
+      {/* Action Button: Warp Out (Visitor) or Return & Exit (Owner) */}
       <button
         type="button"
-        disabled={isReturning}
+        disabled={isActionBusy}
         onClick={onRequestExit}
         className={cn(
           'ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors',
-          isReturning
+          isActionBusy
             ? 'cursor-not-allowed border-zinc-800 bg-zinc-900/60 text-zinc-500'
-            : 'cursor-pointer border-zinc-700/80 bg-zinc-900 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 hover:text-white',
+            : isVisitorEntity
+              ? 'cursor-pointer border-sky-500/40 bg-sky-500/15 text-sky-200 hover:border-sky-400/70 hover:bg-sky-500/25 hover:text-white'
+              : 'cursor-pointer border-zinc-700/80 bg-zinc-900 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 hover:text-white',
         )}
-        title="Walk back to desk and exit control mode (Esc)"
+        title={
+          isVisitorEntity
+            ? 'Warp out and return to Dashboard'
+            : 'Walk back to desk and exit control mode (Esc)'
+        }
       >
-        <LogOut className="h-3 w-3" />
-        <span>{isReturning ? 'Returning...' : 'Return & Exit'}</span>
-        {!isReturning && <span className="font-mono text-[9px] text-zinc-500">Esc</span>}
+        {isVisitorEntity ? (
+          <Sparkles className="h-3 w-3" />
+        ) : (
+          <LogOut className="h-3 w-3" />
+        )}
+        <span>
+          {isVisitorEntity
+            ? isWarpingOut
+              ? 'Warping out...'
+              : 'Warp Out'
+            : isReturning
+              ? 'Returning...'
+              : 'Return & Exit'}
+        </span>
+        {!isActionBusy && !isVisitorEntity && (
+          <span className="font-mono text-[9px] text-zinc-500">Esc</span>
+        )}
       </button>
     </div>
   );

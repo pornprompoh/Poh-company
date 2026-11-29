@@ -10,7 +10,12 @@ export {
   type ControlSessionSnapshot,
   type ControllableAgentTarget,
   type SpeedBuffKind,
+  type StartControlOptions,
 } from '@/features/office-canvas/agent-player-controller';
+export {
+  type ControllableEntity,
+  type ControllableEntityKind,
+} from '@/features/office-canvas/controllable-entity';
 export { AmbientFxLayer } from '@/features/office-canvas/ambient-fx-layer';
 export {
   AutoDirectorButton,
@@ -109,3 +114,8 @@ export {
   type OfficeAgentEntity,
   type UseCompanyAgentsResult,
 } from '@/features/office-canvas/use-company-agents';
+export {
+  VisitorSprite,
+  type VisitorSpriteOptions,
+} from '@/features/office-canvas/visitor-sprite';
+export { WarpEffectLayer } from '@/features/office-canvas/warp-effect-layer';

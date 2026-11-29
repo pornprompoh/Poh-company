@@ -1,4 +1,8 @@
 import type { Agent, DeskPosition } from '@poh-company/shared';
+import type {
+  ControllableEntity,
+  ControllableEntityKind,
+} from '@/features/office-canvas/controllable-entity';
 import { TILE_HEIGHT, TILE_WIDTH } from '@/features/office-canvas/isometric-math';
 import {
   findWalkablePath,
@@ -23,29 +27,31 @@ export interface ActiveSpeedBuff {
 
 export interface ControlSessionSnapshot {
   readonly mode: ControlModeState;
+  readonly entityKind: ControllableEntityKind | null;
+  readonly displayName: string | null;
+  readonly avatarSrc: string | null;
+  readonly accentColorHex: string | null;
   readonly agent: Agent | null;
   readonly recallReason: string | null;
   readonly activeBuff: ActiveSpeedBuff | null;
   readonly nearbyInteractionLabel: string | null;
 }
 
-/**
- * Generic contract satisfied by any AgentSprite (seeded or custom Agent Pool member).
- */
-export interface ControllableAgentTarget {
-  readonly agent: Agent;
-  getCurrentGridPosition(): DeskPosition;
-  getDeskGridPosition(): DeskPosition;
-  setManualPosition(gridX: number, gridY: number, facingDir: 1 | -1, isMoving: boolean): void;
-  setManualControlActive(active: boolean): void;
-  finishManualReturnToDesk(): void;
+export interface StartControlOptions {
+  readonly allowAutoRecall?: boolean;
+  readonly allowEscExit?: boolean;
 }
 
+/**
+ * Generic contract satisfied by any controllable entity (`AgentSprite` or `VisitorSprite`).
+ */
+export type ControllableAgentTarget = ControllableEntity;
+
 export interface AgentPlayerControllerOptions {
-  readonly resolveTarget: (agentId: string) => ControllableAgentTarget | undefined;
+  readonly resolveTarget: (entityId: string) => ControllableEntity | undefined;
   readonly getWalkability: () => OfficeWalkability;
   readonly onSessionChange?: (snapshot: ControlSessionSnapshot) => void;
-  readonly onControlCompleted?: (agentId: string, reason: 'work' | 'manual') => void;
+  readonly onControlCompleted?: (entityId: string, reason: 'work' | 'manual') => void;
   readonly onFootstep?: (gridX: number, gridY: number) => void;
   readonly onInteractPressed?: () => void;
 }
@@ -98,6 +104,9 @@ export class AgentPlayerController {
   private recallReason: string | null = null;
   private activeBuff: ActiveSpeedBuff | null = null;
   private nearbyInteractionLabel: string | null = null;
+  private allowAutoRecall = true;
+  private allowEscExit = true;
+  private inputLocked = false;
   private currentFacing: 1 | -1 = 1;
   private activePath: DeskPosition[] = [];
   private activePathIndex = 0;
@@ -139,11 +148,31 @@ export class AgentPlayerController {
       this.controlledAgentId !== null ? this.resolveTarget(this.controlledAgentId) : undefined;
     return {
       mode: this.mode,
+      entityKind: target?.kind ?? null,
+      displayName: target?.displayName ?? null,
+      avatarSrc: target?.avatarSrc ?? null,
+      accentColorHex: target?.accentColorHex ?? null,
       agent: target?.agent ?? null,
       recallReason: this.recallReason,
       activeBuff: this.activeBuff,
       nearbyInteractionLabel: this.mode === 'manual' ? this.nearbyInteractionLabel : null,
     };
+  }
+
+  public setInputLocked(locked: boolean): void {
+    this.inputLocked = locked;
+    if (locked) {
+      this.pressedKeys.clear();
+      this.activePath = [];
+      this.activePathIndex = 0;
+      if (this.controlledAgentId !== null) {
+        const target = this.resolveTarget(this.controlledAgentId);
+        if (target !== undefined) {
+          const pos = target.getCurrentGridPosition();
+          target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+        }
+      }
+    }
   }
 
   public applySpeedBuff(kind: SpeedBuffKind): void {
@@ -172,7 +201,7 @@ export class AgentPlayerController {
     }
   }
 
-  public startControl(agentId: string): boolean {
+  public startControl(agentId: string, options?: StartControlOptions): boolean {
     const target = this.resolveTarget(agentId);
     if (target === undefined) {
       return false;
@@ -185,6 +214,9 @@ export class AgentPlayerController {
 
     this.controlledAgentId = agentId;
     this.mode = 'manual';
+    this.allowAutoRecall = options?.allowAutoRecall ?? true;
+    this.allowEscExit = options?.allowEscExit ?? true;
+    this.inputLocked = false;
     this.recallReason = null;
     this.activeBuff = null;
     this.nearbyInteractionLabel = null;
@@ -200,7 +232,7 @@ export class AgentPlayerController {
   }
 
   public moveToGridPoint(goal: DeskPosition): boolean {
-    if (this.mode !== 'manual' || this.controlledAgentId === null) {
+    if (this.mode !== 'manual' || this.controlledAgentId === null || this.inputLocked) {
       return false;
     }
     const target = this.resolveTarget(this.controlledAgentId);
@@ -250,7 +282,7 @@ export class AgentPlayerController {
    * along walkable corridors/doors when an incoming task or handoff arrives.
    */
   public recallForWork(reason = 'Incoming task'): void {
-    if (this.mode === 'inactive' || this.controlledAgentId === null) {
+    if (this.mode === 'inactive' || this.controlledAgentId === null || !this.allowAutoRecall) {
       return;
     }
     const target = this.resolveTarget(this.controlledAgentId);
@@ -382,6 +414,12 @@ export class AgentPlayerController {
   }
 
   private tickManualMode(target: ControllableAgentTarget, deltaSec: number): void {
+    if (this.inputLocked) {
+      const pos = target.getCurrentGridPosition();
+      target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+      return;
+    }
+
     const walkSpeed = this.getCurrentWalkSpeed();
     const screenInput = this.readKeyboardScreenVector();
     if (screenInput.x !== 0 || screenInput.y !== 0) {
@@ -535,7 +573,7 @@ export class AgentPlayerController {
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (this.mode === 'inactive') {
+    if (this.mode === 'inactive' || this.inputLocked) {
       return;
     }
 
@@ -549,7 +587,7 @@ export class AgentPlayerController {
     }
 
     if (event.key === 'Escape') {
-      if (this.mode === 'manual') {
+      if (this.mode === 'manual' && this.allowEscExit) {
         event.preventDefault();
         this.requestManualExit();
       }

@@ -71,6 +71,7 @@ export interface OfficeCanvasHandle {
   readonly setTheme: (themeId: OfficeThemeId) => void;
   readonly setLightingMode: (mode: LightingMode) => void;
   readonly toggleAutoDirector: () => void;
+  readonly triggerVisitorWarpOut: () => Promise<void>;
 }
 
 export interface OfficeCanvasProps {
@@ -84,6 +85,8 @@ export interface OfficeCanvasProps {
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
   readonly isReadOnlyVisitor?: boolean;
+  readonly visitorDisplayName?: string;
+  readonly mailboxUnreadCount?: number;
   readonly syncedThemeId?: OfficeThemeId;
   readonly syncedLightingMode?: LightingMode;
   readonly onEditAgent?: (agent: Agent) => void;
@@ -94,6 +97,9 @@ export interface OfficeCanvasProps {
   readonly onHandoffReceiveSound?: () => void;
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  readonly onWarpSound?: (kind: 'in' | 'out') => void;
+  readonly onOpenMailbox?: () => void;
+  readonly onRequestVisitorExit?: () => void;
   readonly onStateSnapshot?: (snapshot: OfficeCanvasStateSnapshot) => void;
 }
 
@@ -110,6 +116,8 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       overlayOpen = false,
       agentRefreshToken = 0,
       isReadOnlyVisitor = false,
+      visitorDisplayName,
+      mailboxUnreadCount = 0,
       syncedThemeId,
       syncedLightingMode,
       onEditAgent,
@@ -120,6 +128,9 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       onHandoffReceiveSound,
       onFootstepSurface,
       onInteractSound,
+      onWarpSound,
+      onOpenMailbox,
+      onRequestVisitorExit,
       onStateSnapshot,
     },
     ref,
@@ -134,6 +145,9 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const onHandoffReceiveSoundRef = useRef(onHandoffReceiveSound);
     const onFootstepSurfaceRef = useRef(onFootstepSurface);
     const onInteractSoundRef = useRef(onInteractSound);
+    const onWarpSoundRef = useRef(onWarpSound);
+    const onOpenMailboxRef = useRef(onOpenMailbox);
+    const onRequestVisitorExitRef = useRef(onRequestVisitorExit);
     const onStateSnapshotRef = useRef(onStateSnapshot);
     const prevSelectedIdRef = useRef<string | null>(null);
     onSelectSoundRef.current = onSelectSound;
@@ -143,6 +157,9 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     onHandoffReceiveSoundRef.current = onHandoffReceiveSound;
     onFootstepSurfaceRef.current = onFootstepSurface;
     onInteractSoundRef.current = onInteractSound;
+    onWarpSoundRef.current = onWarpSound;
+    onOpenMailboxRef.current = onOpenMailbox;
+    onRequestVisitorExitRef.current = onRequestVisitorExit;
     onStateSnapshotRef.current = onStateSnapshot;
 
     const companyKey = companySlug ?? companyId ?? null;
@@ -179,12 +196,17 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     >({});
     const [controlSession, setControlSession] = useState<ControlSessionSnapshot>({
       mode: 'inactive',
+      entityKind: null,
+      displayName: null,
+      avatarSrc: null,
+      accentColorHex: null,
       agent: null,
       recallReason: null,
       activeBuff: null,
       nearbyInteractionLabel: null,
     });
     const [openBoard, setOpenBoard] = useState<BoardTargetInfo | null>(null);
+    const [isWarpingOut, setIsWarpingOut] = useState(false);
 
     const agentNameById = useMemo<ReadonlyMap<string, string>>(() => {
       const map = new Map<string, string>();
@@ -231,13 +253,20 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         return;
       }
 
-      const initialThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
-      const initialLightingMode = getStoredLightingMode();
+      const initialThemeId = isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId);
+      const initialLightingMode = isReadOnlyVisitor
+        ? (syncedLightingMode ?? 'auto')
+        : getStoredLightingMode();
       const scene = new OfficeScene({
         hostElement,
         eventBus: clientEventBus,
         themeId: initialThemeId,
         lightingMode: initialLightingMode,
+        isVisitorMode: isReadOnlyVisitor,
+        visitorDisplayName,
+        mailboxUnreadCount,
         onAgentSelect: (info) => {
           const nextId = info?.agent.id ?? null;
           if (nextId !== null && nextId !== prevSelectedIdRef.current) {
@@ -270,8 +299,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         onInteractSound: (kind) => {
           onInteractSoundRef.current?.(kind);
         },
+        onWarpSound: (kind) => {
+          onWarpSoundRef.current?.(kind);
+        },
         onOpenBoardSummary: (board) => {
           setOpenBoard(board);
+        },
+        onOpenMailbox: () => {
+          onOpenMailboxRef.current?.();
         },
       });
       sceneRef.current = scene;
@@ -283,7 +318,12 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           sceneRef.current = null;
         }
       };
-    }, []);
+    }, [isReadOnlyVisitor]);
+
+    // Sync live Owner Mailbox unread count to the floating pixel badge above the mailbox prop
+    useEffect(() => {
+      sceneRef.current?.setMailboxUnreadCount(mailboxUnreadCount);
+    }, [mailboxUnreadCount]);
 
     // Re-resolve stored per-company theme for Owner, or follow Owner's synced showcase theme for Visitor
     useEffect(() => {
@@ -392,6 +432,15 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         },
         toggleAutoDirector: () => {
           handleToggleAutoDirector();
+        },
+        triggerVisitorWarpOut: async () => {
+          setIsWarpingOut(true);
+          setOpenBoard(null);
+          const scene = sceneRef.current;
+          if (scene === null) {
+            return;
+          }
+          await scene.triggerVisitorWarpOut();
         },
       }),
       [
@@ -530,9 +579,15 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     }, [handleStartControlAgentById]);
 
     const handleExitControlMode = useCallback((): void => {
+      if (controlSession.entityKind === 'visitor') {
+        setIsWarpingOut(true);
+        setOpenBoard(null);
+        onRequestVisitorExitRef.current?.();
+        return;
+      }
       onSelectSoundRef.current?.();
       sceneRef.current?.exitControlMode();
-    }, []);
+    }, [controlSession.entityKind]);
 
     const handleStepAgent = useCallback(
       (delta: -1 | 1): void => {
@@ -682,9 +737,13 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           />
         )}
 
-        {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent) */}
+        {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent or exploring as Visitor) */}
         {!overlayOpen && controlSession.mode !== 'inactive' && (
-          <ControlModeHud session={controlSession} onRequestExit={handleExitControlMode} />
+          <ControlModeHud
+            session={controlSession}
+            isWarpingOut={isWarpingOut}
+            onRequestExit={handleExitControlMode}
+          />
         )}
 
         {/* Board Summary Popover opened by pressing [E] near Kanban / Wireframe / Blueprint board */}
