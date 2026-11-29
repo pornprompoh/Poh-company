@@ -42,12 +42,15 @@ import {
   DEFAULT_OFFICE_THEME_ID,
   OFFICE_THEMES,
   OfficeCanvas,
+  deriveActiveWorkingAgent,
+  pickRandomVisitorSkin,
   type FloorSurfaceKind,
   type LightingMode,
   type LocalPlayerMoveEvent,
   type OfficeCanvasHandle,
   type OfficeCanvasStateSnapshot,
   type OfficeThemeId,
+  type VisitorSkinKey,
 } from '@/features/office-canvas';
 import { useOfficePresence } from '@/features/presence';
 import { PreviewPanel } from '@/features/preview-panel';
@@ -62,6 +65,7 @@ import {
   useSoundPreferences,
 } from '@/features/sound-fx';
 import {
+  GameMailboxButton,
   MailboxModal,
   deriveDefaultSenderName,
   useVisitorMailbox,
@@ -155,7 +159,8 @@ export function CompanyRoom() {
   const [searchParams] = useSearchParams();
   const requestedProjectId = searchParams.get('project');
   const consumedQueryProjectIdRef = useRef<string | null>(null);
-  const { user, isOwner, isVisitor } = useAuth();
+  const { status: authStatus, user, isOwner, isVisitor } = useAuth();
+  const authReady = authStatus === 'authenticated';
   const {
     settings: showcaseSettings,
     loaded: showcaseLoaded,
@@ -181,7 +186,11 @@ export function CompanyRoom() {
   });
   const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
   const isVisitorExitingRef = useRef(false);
-  const [localVisitorSkinKey, setLocalVisitorSkinKey] = useState<string | null>(null);
+  // Single source of truth for Visitor skin shared synchronously by both OfficeScene and Presence
+  const localVisitorSkinKey = useMemo<VisitorSkinKey | null>(
+    () => (isVisitor ? pickRandomVisitorSkin() : null),
+    [isVisitor],
+  );
   const soundPrefs = useSoundPreferences();
 
   const visitorDisplayName = useMemo(
@@ -233,10 +242,10 @@ export function CompanyRoom() {
     isOwner,
   });
 
-  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
+  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool({ enabled: isOwner });
   const { workers, availability } = useWorkersRealtime({ enabled: isOwner });
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
-  const projectMessagesResult = useProjectMessages(selectedProjectId);
+  const projectMessagesResult = useProjectMessages(isOwner ? selectedProjectId : null);
   const {
     projects,
     queuePositionMap,
@@ -247,7 +256,7 @@ export function CompanyRoom() {
     pauseProject,
     resumeProject,
     deleteProject,
-  } = useCompanyProjects(company?.id, user?.email);
+  } = useCompanyProjects(company?.id, user?.email, { enabled: isOwner });
 
   // Attach future-proof Sound FX subscriber to Client Event Bus
   useEffect(() => {
@@ -265,9 +274,12 @@ export function CompanyRoom() {
     let active = true;
 
     const loadCompany = async (): Promise<void> => {
+      const selectCols = isOwner
+        ? 'id, slug, name, domain_type, workflow_graph'
+        : 'id, slug, name, domain_type';
       const { data } = await supabase
         .from('companies')
-        .select('id, slug, name, domain_type, workflow_graph')
+        .select(selectCols)
         .eq('slug', slug)
         .maybeSingle();
 
@@ -286,12 +298,20 @@ export function CompanyRoom() {
           slug: data.slug,
           name: data.name,
           domain_type: data.domain_type,
-          workflow_graph: parseWorkflowGraph(data.workflow_graph),
+          workflow_graph: isOwner
+            ? parseWorkflowGraph(data.workflow_graph)
+            : { nodes: [], edges: [] },
         });
       }
     };
 
     void loadCompany();
+
+    if (!isOwner) {
+      return () => {
+        active = false;
+      };
+    }
 
     const channel = supabase
       .channel(`company-detail-${slug}`)
@@ -325,7 +345,7 @@ export function CompanyRoom() {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [slug]);
+  }, [isOwner, slug]);
 
   // Keep selectedProjectId valid, honoring optional ?project=<id> deep-link first
   useEffect(() => {
@@ -374,6 +394,29 @@ export function CompanyRoom() {
   const selectedProject = useMemo<Project | null>(
     () => projects.find((item) => item.id === selectedProjectId) ?? null,
     [projects, selectedProjectId],
+  );
+
+  const hydratedActiveAgent = useMemo(
+    () =>
+      isVisitor
+        ? null
+        : deriveActiveWorkingAgent({
+            projects,
+            activeProjectId: selectedProjectId,
+            messages: projectMessagesResult.messages,
+            agents:
+              officeSnapshot.orderedAgents.length > 0 ? officeSnapshot.orderedAgents : poolAgents,
+            workflowGraph: company?.workflow_graph ?? null,
+          }),
+    [
+      isVisitor,
+      projects,
+      selectedProjectId,
+      projectMessagesResult.messages,
+      officeSnapshot.orderedAgents,
+      poolAgents,
+      company?.workflow_graph,
+    ],
   );
 
   const handleCreateProject = useCallback(
@@ -489,10 +532,6 @@ export function CompanyRoom() {
     [presence.broadcastEmote],
   );
 
-  const handleLocalVisitorSkinReady = useCallback((skinKey: string): void => {
-    setLocalVisitorSkinKey(skinKey);
-  }, []);
-
   const handleMailboxSentSound = useCallback((): void => {
     void soundFxController.play('mailbox:send', { bypassCooldown: true });
   }, []);
@@ -585,7 +624,7 @@ export function CompanyRoom() {
     isCommandPaletteOpen: commandPaletteOpen,
     isControllingAgent: officeSnapshot.isControllingAgent,
     onToggleCommandPalette: handleToggleCommandPalette,
-    onToggleChatPanel: handleToggleChatPanelShortcut,
+    onToggleChatPanel: isOwner ? handleToggleChatPanelShortcut : undefined,
     onToggleMasterMute: handleToggleMasterMuteShortcut,
     onFocusAgentIndex: handleFocusAgentShortcut,
   });
@@ -593,14 +632,18 @@ export function CompanyRoom() {
   const commandPaletteItems = useMemo<readonly CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
       // 1. Quick Actions
-      {
-        id: 'action:toggle-panel',
-        group: 'Quick Actions',
-        label: 'Toggle Chat / Control Panel',
-        keywords: 'collapse expand split pane sidebar feed',
-        shortcut: 'Ctrl+B',
-        onSelect: handleToggleChatPanelShortcut,
-      },
+      ...(isOwner
+        ? [
+            {
+              id: 'action:toggle-panel',
+              group: 'Quick Actions',
+              label: 'Toggle Chat / Control Panel',
+              keywords: 'collapse expand split pane sidebar feed',
+              shortcut: 'Ctrl+B',
+              onSelect: handleToggleChatPanelShortcut,
+            },
+          ]
+        : []),
       {
         id: 'action:toggle-sound',
         group: 'Quick Actions',
@@ -787,11 +830,14 @@ export function CompanyRoom() {
       realtimeStatus={realtimeStatus}
       lastEvent={lastEvent}
       activeProject={selectedProject}
-      recentMessages={projectMessagesResult.messages}
+      hydratedActiveAgent={hydratedActiveAgent}
+      recentMessages={isVisitor ? [] : projectMessagesResult.messages}
       overlayOpen={isOwner && workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
-      isReadOnlyVisitor={isVisitor}
+      authReady={authReady}
+      isReadOnlyVisitor={!isOwner}
       visitorDisplayName={visitorDisplayName}
+      visitorSkinKey={localVisitorSkinKey}
       mailboxUnreadCount={isOwner ? mailbox.unreadCount : 0}
       onlineCount={presence.onlineCount}
       remotePeers={presence.remotePeers}
@@ -811,9 +857,22 @@ export function CompanyRoom() {
       onRequestVisitorExit={isVisitor ? handleRequestVisitorExit : undefined}
       onLocalPlayerMove={handleLocalPlayerMove}
       onLocalEmote={handleLocalEmote}
-      onLocalVisitorSkinReady={handleLocalVisitorSkinReady}
       onStateSnapshot={setOfficeSnapshot}
     />
+  );
+
+  const officeStageWithMailbox = (
+    <div className="relative h-full w-full overflow-hidden">
+      {officeStageSlot}
+      {!(isOwner && workflowOverlayOpen) && (
+        <GameMailboxButton
+          isOwner={isOwner}
+          unreadCount={isOwner ? mailbox.unreadCount : 0}
+          onClick={handleOpenMailbox}
+          className="absolute right-3 top-14 z-20"
+        />
+      )}
+    </div>
   );
 
   const workflowOverlaySlot = isOwner ? (
@@ -827,7 +886,7 @@ export function CompanyRoom() {
     />
   ) : null;
 
-  const sidePanelSlot = (
+  const sidePanelSlot = isOwner ? (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-950/95 px-3 py-2 backdrop-blur">
         <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5">
@@ -866,7 +925,7 @@ export function CompanyRoom() {
             companyReady={company !== null}
             companySlug={company?.slug ?? slug}
             hasOnlineWorker={availability.hasOnlineWorker}
-            isReadOnlyVisitor={isVisitor}
+            isReadOnlyVisitor={false}
             projects={projects}
             queuePositionMap={queuePositionMap}
             queuedCount={queuedCount}
@@ -882,11 +941,11 @@ export function CompanyRoom() {
             prefetchedMessages={projectMessagesResult}
           />
         ) : (
-          <PreviewPanel project={selectedProject} isReadOnlyVisitor={isVisitor} />
+          <PreviewPanel project={selectedProject} isReadOnlyVisitor={false} />
         )}
       </div>
     </div>
-  );
+  ) : null;
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-50">
@@ -909,17 +968,26 @@ export function CompanyRoom() {
         }
       />
 
-      <SplitScreenShell
-        stageSlot={officeStageSlot}
-        panelSlot={sidePanelSlot}
-        overlaySlot={workflowOverlaySlot}
-        overlayOpen={isOwner && workflowOverlayOpen}
-        stageLabel="Office"
-        panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
-        storageKey="poh-company:room-split-pane"
-        toggleCollapseSignal={panelToggleSignal}
-        onPanelCollapsedChange={handlePanelCollapsedChange}
-      />
+      {isOwner ? (
+        <SplitScreenShell
+          stageSlot={officeStageWithMailbox}
+          panelSlot={sidePanelSlot}
+          overlaySlot={workflowOverlaySlot}
+          overlayOpen={workflowOverlayOpen}
+          stageLabel="Office"
+          panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
+          storageKey="poh-company:room-split-pane"
+          toggleCollapseSignal={panelToggleSignal}
+          onPanelCollapsedChange={handlePanelCollapsedChange}
+        />
+      ) : (
+        <main
+          aria-label="Office stage"
+          className="relative h-[calc(100dvh-3.5rem)] w-full flex-1 overflow-hidden bg-zinc-950"
+        >
+          {officeStageWithMailbox}
+        </main>
+      )}
 
       <CommandPalette
         open={commandPaletteOpen}
@@ -933,6 +1001,7 @@ export function CompanyRoom() {
         userEmail={user?.email}
         messages={mailbox.messages}
         unreadCount={mailbox.unreadCount}
+        quota={mailbox.quota}
         loading={mailbox.loading}
         error={mailbox.error}
         onClose={() => setMailboxOpen(false)}

@@ -11,8 +11,10 @@ import type { OfficeFloorplan } from '@/features/office-canvas/office-floorplan'
 import { resolveFloorSurface } from '@/features/office-canvas/office-interaction';
 import type { OfficeAnchor, OfficeThemeId } from '@/features/office-canvas/office-theme-registry';
 import {
-  VISITOR_SKIN_KEYS,
-  loadVisitorTextures,
+  getCachedVisitorTextures,
+  isVisitorSkinKey,
+  loadVisitorSkinTextures,
+  pickDeterministicVisitorSkin,
   type LoadedFxAssets,
   type VisitorSkinKey,
 } from '@/features/office-canvas/pixel-asset-loader';
@@ -24,13 +26,11 @@ const INTERPOLATION_RATE = 12;
 const ARRIVAL_EPSILON = 0.035;
 const REMOTE_DUST_STRIDE_TILES = 0.75;
 
-const VALID_SKIN_SET: ReadonlySet<string> = new Set<string>(VISITOR_SKIN_KEYS);
-
 interface RemoteVisitorEntry {
   readonly sessionId: string;
   readonly entityId: string;
   readonly displayName: string;
-  readonly skinKey: VisitorSkinKey;
+  skinKey: VisitorSkinKey;
   readonly joinedAt: number;
   sprite: VisitorSprite | null;
   currentX: number;
@@ -70,11 +70,11 @@ export interface RemotePeerManagerOptions {
   readonly onRemoteWarpSound?: (kind: 'in' | 'out') => void;
 }
 
-function normalizeSkinKey(raw: string | null): VisitorSkinKey {
-  if (raw !== null && VALID_SKIN_SET.has(raw)) {
-    return raw as VisitorSkinKey;
+function resolvePeerSkinKey(raw: string | null, sessionId: string): VisitorSkinKey {
+  if (isVisitorSkinKey(raw)) {
+    return raw;
   }
-  return 'guest-cyan';
+  return pickDeterministicVisitorSkin(sessionId);
 }
 
 export function toRemoteVisitorEntityId(sessionId: string): string {
@@ -136,6 +136,12 @@ export class RemotePeerManager {
           existing.targetX = peer.gridX;
           existing.targetY = peer.gridY;
           existing.facingSign = peer.facingSign;
+          // Hot-swap visitor skin live if Presence synced a real skinKey after initial spawn
+          const resolvedSkin = resolvePeerSkinKey(peer.skinKey, peer.sessionId);
+          if (isVisitorSkinKey(peer.skinKey) && resolvedSkin !== existing.skinKey) {
+            existing.skinKey = resolvedSkin;
+            this.hydrateVisitorSpriteSkin(existing, resolvedSkin);
+          }
         }
       } else if (peer.role === 'owner') {
         this.syncRemoteOwnerControl(
@@ -410,8 +416,32 @@ export class RemotePeerManager {
     this.latestPeersBySession.clear();
   }
 
+  private hydrateVisitorSpriteSkin(
+    entry: RemoteVisitorEntry,
+    skinKey: VisitorSkinKey,
+  ): void {
+    const cached = getCachedVisitorTextures(skinKey);
+    if (cached !== null && cached.idle !== null && entry.sprite !== null) {
+      entry.sprite.applyTextures(cached);
+      return;
+    }
+
+    void loadVisitorSkinTextures(skinKey).then((loaded) => {
+      if (
+        entry.disposed ||
+        entry.warpingOut ||
+        entry.sprite === null ||
+        entry.skinKey !== skinKey ||
+        loaded.idle === null
+      ) {
+        return;
+      }
+      entry.sprite.applyTextures(loaded);
+    });
+  }
+
   private spawnRemoteVisitor(peer: RemotePresencePeer, playWarpIn: boolean): void {
-    const skinKey = normalizeSkinKey(peer.skinKey);
+    const skinKey = resolvePeerSkinKey(peer.skinKey, peer.sessionId);
     const entry: RemoteVisitorEntry = {
       sessionId: peer.sessionId,
       entityId: toRemoteVisitorEntityId(peer.sessionId),
@@ -433,7 +463,7 @@ export class RemotePeerManager {
 
     this.visitorsBySession.set(peer.sessionId, entry);
 
-    void loadVisitorTextures(skinKey).then((textures) => {
+    const mountWithTextures = (textures: ReturnType<typeof getCachedVisitorTextures>): void => {
       if (entry.disposed || entry.warpingOut) {
         return;
       }
@@ -458,6 +488,11 @@ export class RemotePeerManager {
       entityLayer.addChild(sprite.container);
       overlayLayer.addChild(sprite.labelContainer);
 
+      // If textures were not yet cached synchronously, hydrate immediately once loaded
+      if (textures === null || textures.idle === null) {
+        this.hydrateVisitorSpriteSkin(entry, entry.skinKey);
+      }
+
       if (playWarpIn) {
         sprite.setWarpVisual(0, 0.58, 1.35, -18);
         const anchor = sprite.getHeadAnchorWorldPos();
@@ -480,6 +515,25 @@ export class RemotePeerManager {
             }
           });
       }
+    };
+
+    const cached = getCachedVisitorTextures(skinKey);
+    if (cached !== null && cached.idle !== null) {
+      mountWithTextures(cached);
+      return;
+    }
+
+    void loadVisitorSkinTextures(skinKey).then((loaded) => {
+      if (entry.disposed || entry.warpingOut) {
+        return;
+      }
+      if (entry.sprite !== null) {
+        if (entry.skinKey === loaded.skinKey && loaded.idle !== null) {
+          entry.sprite.applyTextures(loaded);
+        }
+        return;
+      }
+      mountWithTextures(loaded);
     });
   }
 

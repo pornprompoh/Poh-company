@@ -9,6 +9,19 @@ import {
   type WorkflowNode,
 } from '@poh-company/shared';
 import { normalizeErrorFingerprint } from '../agents/self-heal-helper.js';
+import { buildRepoMap } from '../context/repo-map-builder.js';
+import { buildCompactContractContext } from '../contracts/contract-loader.js';
+import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
+import { retrieveLessonsForRole } from '../memory/memory-retriever.js';
+import { recordLessons, resolveMemoryRootDir } from '../memory/memory-store.js';
+import { getPromotedSkillsDir } from '../memory/skill-promoter.js';
+import { selectSkillsForRole } from '../skills/skill-loader.js';
+import {
+  detectWorkspaceStack,
+  extractTriggerKeywords,
+  type StackTag,
+} from '../skills/stack-detector.js';
+import type { ParsedDiagnostic } from '../verification/smart-error-parser.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -23,7 +36,7 @@ import {
   NoopPreviewTunnelProvider,
   type PreviewTunnelProvider,
 } from '../extensions/preview-tunnel.interface.js';
-import type { ModelRouter } from '../llm/model-router.js';
+import type { LlmCompletionRequest, ModelRouter } from '../llm/model-router.js';
 import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import type { GitManagerTool } from '../tools/git-manager.tool.js';
 import type { GithubPrTool } from '../tools/github-pr.tool.js';
@@ -52,11 +65,48 @@ const AUTO_COMMIT_ROLES = new Set<string>([
   'backend_dev',
 ]);
 
+const REPO_MAP_ROLES = new Set<string>([
+  'architect',
+  'frontend_dev',
+  'backend_dev',
+  'qa_engineer',
+  'visual_reviewer',
+  'devops_release',
+]);
+
+const CONTRACT_CONTEXT_ROLES = new Set<string>([
+  'frontend_dev',
+  'backend_dev',
+  'qa_engineer',
+  'visual_reviewer',
+]);
+
 function buildStepCommitMessage(roleKey: string, summary: string): string {
   const scope = roleKey.replace(/_/g, '-');
   const prefix = roleKey === 'frontend_dev' || roleKey === 'backend_dev' ? 'feat' : 'chore';
   const cleanSummary = summary.replace(/\s+/g, ' ').trim().slice(0, 72) || 'complete step';
   return `${prefix}(${scope}): ${cleanSummary}`;
+}
+
+function createAbortScopedModelRouter(
+  modelRouter: ModelRouter,
+  abortSignal: AbortSignal,
+  roleKey: string,
+): ModelRouter {
+  return new Proxy(modelRouter, {
+    get(target, prop, receiver) {
+      if (prop === 'complete') {
+        return (request: LlmCompletionRequest) =>
+          target.complete({
+            ...request,
+            roleKey: request.roleKey ?? roleKey,
+            abortSignal: request.abortSignal ?? abortSignal,
+          });
+      }
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 export type StepOutcomeDecision = 'next' | 'retry' | 'done' | 'pause';
@@ -69,6 +119,12 @@ export interface AgentStepContext {
   readonly roleKey: string;
   readonly stepIndex: number;
   readonly sandbox: FileSandboxTool;
+  readonly repoMap?: string;
+  readonly contractContext?: string;
+  readonly roleSkills?: string;
+  readonly lessonsLearned?: string;
+  readonly detectedStacks?: readonly StackTag[];
+  readonly memoryRootDir?: string;
   readonly terminalWhitelist: TerminalWhitelistTool;
   readonly hybridContext: HybridContextService;
   readonly modelRouter: ModelRouter;
@@ -93,6 +149,7 @@ export interface AgentStepResult {
   readonly retryTargetNodeId?: string;
   readonly retryIncrement?: number;
   readonly errorFingerprint?: string;
+  readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
   readonly markdownOutputs?: Readonly<Record<string, string>>;
@@ -124,6 +181,8 @@ export interface OrchestratorOptions {
   readonly workerId: string;
   readonly workspaceRoot: string;
   readonly workspaceLayout?: WorkspaceLayout;
+  readonly memoryRootDir?: string;
+  readonly skillsDir?: string;
   readonly hybridContext: HybridContextService;
   readonly pauseController: PauseController;
   readonly modelRouter: ModelRouter;
@@ -672,11 +731,14 @@ export class Orchestrator {
   private readonly pollIntervalMs: number;
   private readonly maxRetries: number;
   private readonly defaultStepHandler: AgentStepHandler;
+  private readonly memoryRootDir: string;
+  private readonly skillsDir?: string;
   private readonly agentHandlers = new Map<string, AgentStepHandler>();
 
   private isStarted = false;
   private isStopping = false;
   private isClaiming = false;
+  private pendingPollRequested = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeFn: (() => Promise<void>) | null = null;
   private readonly activeProjectIds = new Set<string>();
@@ -700,6 +762,8 @@ export class Orchestrator {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.maxRetries = clampLoopRetries(options.maxRetries);
     this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
+    this.memoryRootDir = options.memoryRootDir ?? resolveMemoryRootDir(options.workspaceRoot);
+    this.skillsDir = options.skillsDir;
 
     if (options.store !== undefined) {
       this.store = options.store;
@@ -792,15 +856,20 @@ export class Orchestrator {
   }
 
   public triggerPoll(): void {
+    if (this.isStopping) {
+      return;
+    }
+
     if (
-      this.isStopping ||
       this.isClaiming ||
       this.activeProjectIds.size >= this.maxConcurrency ||
       this.activeRunPromises.size >= this.maxConcurrency
     ) {
+      this.pendingPollRequested = true;
       return;
     }
 
+    this.pendingPollRequested = false;
     let processedAny = false;
     const runPromise = this.processNextQueuedProject()
       .then((processed) => {
@@ -812,7 +881,9 @@ export class Orchestrator {
       })
       .finally(() => {
         this.activeRunPromises.delete(runPromise);
-        if (processedAny && this.isStarted && !this.isStopping) {
+        const shouldRepoll = processedAny || this.pendingPollRequested;
+        this.pendingPollRequested = false;
+        if (shouldRepoll && this.isStarted && !this.isStopping) {
           this.triggerPoll();
         }
       });
@@ -855,6 +926,26 @@ export class Orchestrator {
       const reason = error instanceof Error ? error.message : String(error);
       console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
 
+      const failedSnapshot = this.hybridContext.getActiveSnapshot(project.company_id);
+      const failedAgentId =
+        failedSnapshot?.payload.project_id === project.id
+          ? failedSnapshot.payload.agent_id
+          : undefined;
+      this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
+      if (failedAgentId !== undefined) {
+        try {
+          await this.hybridContext.broadcastAgentEvent({
+            company_id: project.company_id,
+            project_id: project.id,
+            agent_id: failedAgentId,
+            event: 'agent:idle',
+            timestamp: new Date().toISOString(),
+          });
+        } catch {
+          // Best-effort visual reset on failure
+        }
+      }
+
       await this.processManager.stop(project.id);
       await this.updateProjectStatus(project.id, {
         status: 'failed',
@@ -882,6 +973,7 @@ export class Orchestrator {
       });
       return true;
     } finally {
+      this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
       this.pauseController.unregisterActiveProject(project.id);
       this.activeProjectIds.delete(project.id);
     }
@@ -988,8 +1080,20 @@ export class Orchestrator {
         .filter((edge) => isRetryEdge(edge))
         .map((edge) => edge.source),
     );
-    let lastRetrySignature: string | null = null;
-    let consecutiveSameErrorCount = 0;
+    const retryCountByGateNode = new Map<string, number>();
+    const lastRetrySignatureByGateNode = new Map<string, string>();
+    const consecutiveSameErrorByGateNode = new Map<string, number>();
+    const pendingRetryFeedbackByRole = new Map<
+      string,
+      {
+        readonly sourceRole: string;
+        readonly feedback: string;
+        readonly stackTags: readonly StackTag[];
+        readonly smartDiagnostics?: readonly ParsedDiagnostic[];
+      }
+    >();
+    let activeRetryOwnerNodeId: string | null = null;
+    let totalRetriesInRun = 0;
 
     while (currentNode !== null && stepIndex <= maxStepsGuard) {
       if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
@@ -1026,43 +1130,111 @@ export class Orchestrator {
       });
 
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
-      const outcome = await handler.execute({
-        project,
-        company,
-        node: currentNode,
-        agent,
+      const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal, roleKey);
+      const repoMapMarkdown = REPO_MAP_ROLES.has(roleKey)
+        ? (await buildRepoMap(sandbox)).markdown
+        : undefined;
+      const contractContext = CONTRACT_CONTEXT_ROLES.has(roleKey)
+        ? await buildCompactContractContext(sandbox, roleKey)
+        : undefined;
+
+      const stackDetection = await detectWorkspaceStack(sandbox);
+      const pendingRetryForRole = pendingRetryFeedbackByRole.get(roleKey);
+      const triggerKeywords = extractTriggerKeywords([
+        project.title,
+        project.prompt,
+        pendingRetryForRole?.feedback,
+      ]);
+      const promotedSkillsDir = getPromotedSkillsDir(this.memoryRootDir, company.slug);
+      const skillSelection = await selectSkillsForRole({
         roleKey,
-        stepIndex,
-        sandbox,
-        terminalWhitelist,
-        hybridContext: this.hybridContext,
-        modelRouter: this.modelRouter,
-        processManager: this.processManager,
-        ...(this.playwrightQaTool !== undefined ? { playwrightQaTool: this.playwrightQaTool } : {}),
-        ...(this.storageCleanerTool !== undefined
-          ? { storageCleanerTool: this.storageCleanerTool }
-          : {}),
-        ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
-        ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
-        previewTunnel: this.previewTunnel,
-        updateProjectPort: async (port: number | null) => {
-          project = { ...project, local_port: port };
-          await this.updateProjectStatus(project.id, { local_port: port });
-        },
-        updateProjectRelease: async (patch) => {
-          const nextPatch: ProjectStatusPatch = {
-            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
-            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
-          };
-          project = {
-            ...project,
-            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
-            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
-          };
-          await this.updateProjectStatus(project.id, nextPatch);
-        },
-        abortSignal,
+        detectedStacks: stackDetection.stacks,
+        triggerKeywords,
+        ...(this.skillsDir !== undefined ? { skillsDir: this.skillsDir } : {}),
+        extraSkillDirs: [promotedSkillsDir],
       });
+      if (skillSelection.selected.length > 0) {
+        console.info(
+          `[skills] ${roleKey} loaded [${skillSelection.selected.map((s) => s.id).join(', ')}] (stacks: ${stackDetection.stacks.join(', ') || 'none'})`,
+        );
+      }
+
+      let lessonsLearnedMarkdown = '';
+      try {
+        const excludeFingerprints = new Set<string>(skillSelection.loadedPromotedFingerprints);
+        const retrieved = await retrieveLessonsForRole({
+          memoryRootDir: this.memoryRootDir,
+          companySlug: company.slug,
+          roleKey,
+          stackTags: stackDetection.stacks,
+          promptText: project.prompt,
+          ...(pendingRetryForRole !== undefined
+            ? { retryFeedback: pendingRetryForRole.feedback }
+            : {}),
+          ...(excludeFingerprints.size > 0
+            ? { excludeFingerprints, excludePromoted: true }
+            : {}),
+        });
+        lessonsLearnedMarkdown = retrieved.markdown;
+      } catch (memoryErr: unknown) {
+        const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+        console.warn(`[memory] Non-fatal lesson retrieval warning: ${reason}`);
+      }
+
+      let outcome: AgentStepResult;
+      try {
+        outcome = await handler.execute({
+          project,
+          company,
+          node: currentNode,
+          agent,
+          roleKey,
+          stepIndex,
+          sandbox,
+          ...(repoMapMarkdown !== undefined ? { repoMap: repoMapMarkdown } : {}),
+          ...(contractContext !== undefined && contractContext.length > 0
+            ? { contractContext }
+            : {}),
+          ...(skillSelection.markdown.length > 0 ? { roleSkills: skillSelection.markdown } : {}),
+          ...(lessonsLearnedMarkdown.length > 0 ? { lessonsLearned: lessonsLearnedMarkdown } : {}),
+          detectedStacks: stackDetection.stacks,
+          memoryRootDir: this.memoryRootDir,
+          terminalWhitelist,
+          hybridContext: this.hybridContext,
+          modelRouter: scopedModelRouter,
+          processManager: this.processManager,
+          ...(this.playwrightQaTool !== undefined ? { playwrightQaTool: this.playwrightQaTool } : {}),
+          ...(this.storageCleanerTool !== undefined
+            ? { storageCleanerTool: this.storageCleanerTool }
+            : {}),
+          ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
+          ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
+          previewTunnel: this.previewTunnel,
+          updateProjectPort: async (port: number | null) => {
+            project = { ...project, local_port: port };
+            await this.updateProjectStatus(project.id, { local_port: port });
+          },
+          updateProjectRelease: async (patch) => {
+            const nextPatch: ProjectStatusPatch = {
+              ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+              ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+            };
+            project = {
+              ...project,
+              ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+              ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+            };
+            await this.updateProjectStatus(project.id, nextPatch);
+          },
+          abortSignal,
+        });
+      } catch (stepError: unknown) {
+        if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
+          await this.handlePausedExit(project, currentNode.id);
+          return;
+        }
+        throw stepError;
+      }
 
       if (outcome.markdownOutputs !== undefined) {
         for (const [fileName, content] of Object.entries(outcome.markdownOutputs)) {
@@ -1118,6 +1290,7 @@ export class Orchestrator {
           message: outcome.summary,
           timestamp: new Date().toISOString(),
         });
+        this.hybridContext.clearActiveSnapshot(company.id, project.id);
         this.emitNotificationNonBlocking({
           type: 'agent:alert',
           companyName: company.name,
@@ -1152,47 +1325,102 @@ export class Orchestrator {
         break;
       }
 
-      if (
-        outcome.decision === 'next' &&
-        retryGateNodeIds.has(currentNode.id) &&
-        project.retry_count > 0
-      ) {
-        // Gate passed cleanly after previous retries — reset retry counter for downstream stages
-        project = { ...project, retry_count: 0 };
-        lastRetrySignature = null;
-        consecutiveSameErrorCount = 0;
-        await this.updateProjectStatus(project.id, { retry_count: 0 });
+      if (outcome.decision === 'next' && retryGateNodeIds.has(currentNode.id)) {
+        // Clear ONLY this gate's own retry state.
+        // CRITICAL: Never let an upstream gate (e.g. qa_engineer) wipe out a downstream gate's
+        // retry count (e.g. visual_reviewer), which otherwise causes an infinite retry loop.
+        retryCountByGateNode.delete(currentNode.id);
+        lastRetrySignatureByGateNode.delete(currentNode.id);
+        consecutiveSameErrorByGateNode.delete(currentNode.id);
+
+        if (activeRetryOwnerNodeId === currentNode.id && project.retry_count > 0) {
+          activeRetryOwnerNodeId = null;
+          project = { ...project, retry_count: 0 };
+          await this.updateProjectStatus(project.id, { retry_count: 0 });
+        }
+
+        // Record resolved retry lessons into Episodic Memory now that the fix passed this gate
+        for (const [recoveredRole, pending] of Array.from(pendingRetryFeedbackByRole.entries())) {
+          if (pending.sourceRole !== roleKey) {
+            continue;
+          }
+          pendingRetryFeedbackByRole.delete(recoveredRole);
+          try {
+            const drafts = extractLessonsDeterministically({
+              roleKey: recoveredRole,
+              stackTags: pending.stackTags,
+              ...(pending.smartDiagnostics !== undefined
+                ? { smartDiagnostics: pending.smartDiagnostics }
+                : {}),
+              retrySourceRole: pending.sourceRole,
+              retryFeedback: pending.feedback,
+            });
+            if (drafts.length > 0) {
+              const rec = await recordLessons({
+                memoryRootDir: this.memoryRootDir,
+                companySlug: company.slug,
+                drafts,
+              });
+              console.info(
+                `[memory] recorded ${drafts.length} lesson(s) for ${recoveredRole} (recovered from ${roleKey}; total=${rec.totalLessons})`,
+              );
+              await this.hybridContext.writeRawLog(sandbox, {
+                projectId: project.id,
+                nodeId: currentNode.id,
+                roleKey: recoveredRole,
+                event: 'memory_lesson_recorded',
+                note: `Recorded ${drafts.length} lesson(s) after passing ${roleKey} (added=${rec.addedCount}, updated=${rec.updatedCount}).`,
+              });
+            }
+          } catch (memoryErr: unknown) {
+            const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+            console.warn(`[memory] Non-fatal retry-recovery lesson warning: ${reason}`);
+          }
+        }
       }
 
       if (outcome.decision === 'retry') {
         const increment = outcome.retryIncrement ?? 1;
-        const nextRetryCount = project.retry_count + increment;
-        project = { ...project, retry_count: nextRetryCount };
-        await this.updateProjectStatus(project.id, { retry_count: nextRetryCount });
+        const prevGateRetries =
+          retryCountByGateNode.get(currentNode.id) ??
+          (activeRetryOwnerNodeId === null ? project.retry_count : 0);
+        const nextGateRetryCount = prevGateRetries + increment;
+        retryCountByGateNode.set(currentNode.id, nextGateRetryCount);
+        activeRetryOwnerNodeId = currentNode.id;
+        totalRetriesInRun += increment;
+
+        project = { ...project, retry_count: nextGateRetryCount };
+        await this.updateProjectStatus(project.id, { retry_count: nextGateRetryCount });
 
         const currentFingerprint =
           outcome.errorFingerprint ?? normalizeErrorFingerprint(outcome.summary);
         const signature = `${currentNode.id}::${currentFingerprint}`;
-        if (lastRetrySignature === signature) {
-          consecutiveSameErrorCount += 1;
+        const prevGateSig = lastRetrySignatureByGateNode.get(currentNode.id);
+        let consecutiveSameErrorCount = 1;
+        if (prevGateSig === signature) {
+          consecutiveSameErrorCount = (consecutiveSameErrorByGateNode.get(currentNode.id) ?? 1) + 1;
         } else {
-          lastRetrySignature = signature;
-          consecutiveSameErrorCount = 1;
+          lastRetrySignatureByGateNode.set(currentNode.id, signature);
         }
+        consecutiveSameErrorByGateNode.set(currentNode.id, consecutiveSameErrorCount);
 
-        // Strict Loop Protection with Progress Awareness:
-        // - If the SAME error repeats, enforce the tight ceiling (this.maxRetries, default 3).
-        // - If each retry surfaces a genuinely DIFFERENT error (agent fixed the previous bug!),
-        //   allow up to LOOP_GUARDRAILS.maxRetriesCeiling (5) before pausing so multi-issue
-        //   projects finish end-to-end without looping forever.
+        // Strict Per-Gate Loop Protection with Progress Awareness:
+        // - Same error repeating at the same gate -> stop tightly at this.maxRetries (default 3).
+        // - Visual Reviewer retries (often slightly reworded Vision descriptions) -> cap at this.maxRetries (default 3).
+        // - Genuinely different progressive errors at QA -> allow up to LOOP_GUARDRAILS.maxRetriesCeiling (5).
+        // - Hard per-run total retry cap across all gates prevents ping-pong loops forever.
         const isStuckSameError = consecutiveSameErrorCount >= this.maxRetries;
+        const isVisualGate = currentNode.id === 'visual_reviewer' || roleKey === 'visual_reviewer';
         const effectiveCeiling =
-          consecutiveSameErrorCount >= 2 ? this.maxRetries : LOOP_GUARDRAILS.maxRetriesCeiling;
+          consecutiveSameErrorCount >= 2 || isVisualGate
+            ? this.maxRetries
+            : LOOP_GUARDRAILS.maxRetriesCeiling;
+        const hitHardRunCap = totalRetriesInRun >= LOOP_GUARDRAILS.maxRetriesCeiling + 2;
 
-        if (isStuckSameError || nextRetryCount >= effectiveCeiling) {
+        if (isStuckSameError || nextGateRetryCount >= effectiveCeiling || hitHardRunCap) {
           const ceilingLabel = isStuckSameError ? this.maxRetries : effectiveCeiling;
           const alertMessage =
-            `Loop ceiling reached (${nextRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
+            `Loop ceiling reached (${nextGateRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
             `Auto-paused for Owner review. Last note: ${outcome.summary}`;
 
           await this.hybridContext.writeRawLog(sandbox, {
@@ -1218,6 +1446,7 @@ export class Orchestrator {
             message: alertMessage,
             timestamp: new Date().toISOString(),
           });
+          this.hybridContext.clearActiveSnapshot(company.id, project.id);
           this.emitNotificationNonBlocking({
             type: 'agent:alert',
             companyName: company.name,
@@ -1245,6 +1474,17 @@ export class Orchestrator {
         nextNode !== null && typeof nextNode.data.role_key === 'string'
           ? nextNode.data.role_key
           : nextNode?.id;
+
+      if (outcome.decision === 'retry' && nextRoleKey !== undefined) {
+        pendingRetryFeedbackByRole.set(nextRoleKey, {
+          sourceRole: roleKey,
+          feedback: outcome.summary,
+          stackTags: stackDetection.stacks,
+          ...(outcome.smartDiagnostics !== undefined
+            ? { smartDiagnostics: outcome.smartDiagnostics }
+            : {}),
+        });
+      }
       const nextAgent =
         nextNode !== null && typeof nextNode.data.agent_id === 'string'
           ? (agentById.get(nextNode.data.agent_id) ??
@@ -1317,11 +1557,42 @@ export class Orchestrator {
   }
 
   private async handlePausedExit(project: Project, currentNodeId: string): Promise<void> {
+    const activeSnapshot = this.hybridContext.getActiveSnapshot(project.company_id);
+    const pausedAgentId =
+      activeSnapshot?.payload.project_id === project.id
+        ? activeSnapshot.payload.agent_id
+        : undefined;
+    this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
+
     await this.processManager.stop(project.id);
-    await this.updateProjectStatus(project.id, {
-      status: 'paused',
-      current_node_id: currentNodeId,
-      local_port: null,
-    });
+
+    // CRITICAL: Only persist 'paused' if the project is still paused.
+    // If the user already submitted a new Revision or clicked Resume while this old run was stopping,
+    // NEVER overwrite the newly queued status or reset current_node_id back to the old step.
+    const stillPaused = this.pauseController.isPaused(project.id) || this.isStopping;
+    if (stillPaused) {
+      await this.updateProjectStatus(project.id, {
+        status: 'paused',
+        current_node_id: currentNodeId,
+        local_port: null,
+      });
+    } else {
+      console.info(
+        `[orchestrator] Previous run for "${project.slug}" yielded cleanly to newly queued revision/resume.`,
+      );
+      if (project.local_port !== null) {
+        await this.updateProjectStatus(project.id, { local_port: null });
+      }
+    }
+
+    if (pausedAgentId !== undefined) {
+      await this.hybridContext.broadcastAgentEvent({
+        company_id: project.company_id,
+        project_id: project.id,
+        agent_id: pausedAgentId,
+        event: 'agent:idle',
+        timestamp: new Date().toISOString(),
+      });
+    }
   }
 }

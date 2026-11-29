@@ -152,13 +152,25 @@ function parseAgentRow(row: unknown): Agent | null {
   };
 }
 
-export function useAgentPool(): UseAgentPoolResult {
+export interface UseAgentPoolOptions {
+  readonly enabled?: boolean;
+}
+
+export function useAgentPool(options?: UseAgentPoolOptions): UseAgentPoolResult {
+  const enabled = options?.enabled !== false;
   const instanceId = useId();
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
 
   const loadAgents = useCallback(async (): Promise<void> => {
+    if (!enabled) {
+      setAgents([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
     const supabase = getSupabaseClient();
     const { data, error: queryError } = await supabase
       .from('agents')
@@ -180,9 +192,16 @@ export function useAgentPool(): UseAgentPoolResult {
     setAgents(parsed);
     setError(null);
     setLoading(false);
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      setAgents([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
     const supabase = getSupabaseClient();
     let active = true;
 
@@ -229,7 +248,7 @@ export function useAgentPool(): UseAgentPoolResult {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [instanceId, loadAgents]);
+  }, [enabled, instanceId, loadAgents]);
 
   const createAgent = useCallback(
     async (input: CreateAgentInput): Promise<Agent | null> => {

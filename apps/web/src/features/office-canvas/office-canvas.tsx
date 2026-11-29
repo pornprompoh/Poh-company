@@ -32,6 +32,7 @@ import {
   setStoredLightingMode,
   type LightingMode,
 } from '@/features/office-canvas/day-night-lighting';
+import type { HydratedAgentState } from '@/features/office-canvas/hydrate-working-state';
 import { LightingModeSwitcher } from '@/features/office-canvas/lighting-mode-switcher';
 import { MobileInteractButton } from '@/features/office-canvas/mobile-interact-button';
 import {
@@ -106,11 +107,14 @@ export interface OfficeCanvasProps {
   readonly realtimeStatus: RealtimeBridgeStatus;
   readonly lastEvent: AgentRealtimeBroadcastPayload | null;
   readonly activeProject?: Project | null;
+  readonly hydratedActiveAgent?: HydratedAgentState | null;
   readonly recentMessages?: readonly ProjectMessage[];
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
+  readonly authReady?: boolean;
   readonly isReadOnlyVisitor?: boolean;
   readonly visitorDisplayName?: string;
+  readonly visitorSkinKey?: VisitorSkinKey | null;
   readonly mailboxUnreadCount?: number;
   readonly onlineCount?: number;
   readonly remotePeers?: readonly RemotePresencePeer[];
@@ -143,11 +147,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       realtimeStatus,
       lastEvent,
       activeProject = null,
+      hydratedActiveAgent = null,
       recentMessages = [],
       overlayOpen = false,
       agentRefreshToken = 0,
-      isReadOnlyVisitor = false,
+      authReady = true,
+      isReadOnlyVisitor = true,
       visitorDisplayName,
+      visitorSkinKey = null,
       mailboxUnreadCount = 0,
       onlineCount = 1,
       remotePeers = [],
@@ -191,6 +198,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const onLocalVisitorSkinReadyRef = useRef(onLocalVisitorSkinReady);
     const onStateSnapshotRef = useRef(onStateSnapshot);
     const remotePeersRef = useRef(remotePeers);
+    const hydratedActiveAgentRef = useRef(hydratedActiveAgent);
     const prevSelectedIdRef = useRef<string | null>(null);
     onSelectSoundRef.current = onSelectSound;
     onThemeChangeRef.current = onThemeChange;
@@ -208,6 +216,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     onLocalVisitorSkinReadyRef.current = onLocalVisitorSkinReady;
     onStateSnapshotRef.current = onStateSnapshot;
     remotePeersRef.current = remotePeers;
+    hydratedActiveAgentRef.current = hydratedActiveAgent;
 
     const companyKey = companySlug ?? companyId ?? null;
     const defaultCompanyThemeId = resolveCompanyThemeId({
@@ -230,7 +239,13 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const seenMessageIdsRef = useRef<Set<string>>(new Set());
     const lastMessagesProjectIdRef = useRef<string | null>(null);
 
-    const { entities, loading, error, refetch } = useCompanyAgents(companyId);
+    const { entities, loading, error, refetch } = useCompanyAgents(
+      companyId,
+      isReadOnlyVisitor,
+      authReady,
+    );
+    const entitiesRef = useRef(entities);
+    entitiesRef.current = entities;
     const orderedEntities = useMemo(() => sortEntitiesByPipelineOrder(entities), [entities]);
     const orderedAgents = useMemo(
       () => orderedEntities.map((item) => item.agent),
@@ -322,6 +337,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         lightingMode: initialLightingMode,
         isVisitorMode: isReadOnlyVisitor,
         visitorDisplayName,
+        visitorSkinKey,
         mailboxUnreadCount,
         onAgentSelect: (info) => {
           const nextId = info?.agent.id ?? null;
@@ -390,9 +406,16 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         },
       });
       sceneRef.current = scene;
+      scene.hydrateActiveAgent(hydratedActiveAgentRef.current ?? null);
       void scene.init().then(() => {
-        if (sceneRef.current === scene && remotePeersRef.current.length > 0) {
-          scene.syncRemotePeers(remotePeersRef.current);
+        if (sceneRef.current === scene) {
+          if (entitiesRef.current.length > 0) {
+            scene.setEntities(entitiesRef.current);
+          }
+          if (remotePeersRef.current.length > 0) {
+            scene.syncRemotePeers(remotePeersRef.current);
+          }
+          scene.hydrateActiveAgent(hydratedActiveAgentRef.current ?? null);
         }
       });
 
@@ -413,6 +436,11 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     useEffect(() => {
       sceneRef.current?.syncRemotePeers(remotePeers);
     }, [remotePeers]);
+
+    // Sync Layer 2 instant working state hydration (strictly yields to Live Worker Broadcast events inside OfficeScene)
+    useEffect(() => {
+      sceneRef.current?.hydrateActiveAgent(hydratedActiveAgent ?? null);
+    }, [hydratedActiveAgent]);
 
     // Block 1-finger touch camera pan during mobile Control Mode while keeping 2-finger pinch-zoom active
     useEffect(() => {
@@ -891,6 +919,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       [orderedEntities, selectedEntityIndex],
     );
 
+    const hasActiveWorkingAgent = useMemo(
+      () =>
+        Object.values(agentVisualStates).some(
+          (state) => state === 'working' || state === 'walk_handoff',
+        ),
+      [agentVisualStates],
+    );
+
     const showPipelineBar =
       stageWidthPx >= PIPELINE_BAR_MIN_STAGE_WIDTH_PX &&
       activeProject !== null &&
@@ -1069,8 +1105,10 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           <BoardSummaryModal
             board={openBoard}
             project={activeProject}
-            recentMessages={recentMessages}
+            recentMessages={isReadOnlyVisitor ? [] : recentMessages}
             agentNameById={agentNameById}
+            isReadOnlyVisitor={isReadOnlyVisitor}
+            hasActiveWorkingAgent={hasActiveWorkingAgent}
             onClose={() => setOpenBoard(null)}
           />
         )}

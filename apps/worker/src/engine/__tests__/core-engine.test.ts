@@ -9,6 +9,7 @@ import {
   type AgentRealtimeBroadcastPayload,
   type Company,
   type Project,
+  type StateRequestPayload,
 } from '@poh-company/shared';
 import { ModelRouter } from '../../llm/model-router.js';
 import { OllamaClient } from '../../llm/ollama-client.js';
@@ -383,6 +384,7 @@ describe('Phase 2 Step 2.3 — Core Engine & Guardrails', () => {
     assert.equal(projectState.current_node_id, 'pm_ba');
     assert.equal(projectState.local_port, null);
     assert.ok(stoppedProcesses.includes('proj-pause-resume'));
+    assert.equal(hybridContext.getActiveSnapshot(company.id), null);
 
     // Simulate user clicking Resume -> status returns to 'queued', pause flag cleared
     pauseController.handleResume('proj-pause-resume');
@@ -515,5 +517,444 @@ describe('Phase 2 Step 2.3 — Core Engine & Guardrails', () => {
     assert.ok(stoppedProcesses.includes('proj-loop-guard'));
     assert.ok(broadcasts.some((evt) => evt.event === 'agent:alert'));
     assert.ok(messages.some((m) => m.stepStatus === 'paused' && m.summaryText.includes('Loop ceiling')));
+    // Snapshot MUST be cleared after loop-ceiling auto-pause so refreshed clients never see stale working/alert state
+    assert.equal(hybridContext.getActiveSnapshot(company.id), null);
+  });
+
+  it('HybridContextService stores active visual snapshot, replies to state:request with 300ms throttle, and clears on done/idle/expiry', async () => {
+    let fakeNow = 1_000_000;
+    const broadcasts: Array<{ channel: string; payload: AgentRealtimeBroadcastPayload }> = [];
+    const stateListeners = new Map<string, (req: StateRequestPayload) => void>();
+
+    const store: HybridContextStore = {
+      async insertProjectMessage(): Promise<void> {
+        return;
+      },
+      async broadcastEvent(
+        channelName: string,
+        payload: AgentRealtimeBroadcastPayload,
+      ): Promise<void> {
+        broadcasts.push({ channel: channelName, payload });
+      },
+      async subscribeStateRequest(
+        channelName: string,
+        onRequest: (payload: StateRequestPayload) => void,
+      ): Promise<void> {
+        stateListeners.set(channelName, onRequest);
+      },
+    };
+
+    const hybrid = new HybridContextService({
+      store,
+      stateReplyThrottleMs: 300,
+      maxSnapshotAgeMs: 15 * 60 * 1_000,
+      now: () => fakeNow,
+    });
+
+    // 1. Before any job starts, state:request produces NO broadcast
+    const emptyReply = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-1',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(emptyReply, false);
+    assert.equal(broadcasts.length, 0);
+
+    // 2. Worker broadcasts agent:working -> snapshot stored and listener registered
+    await hybrid.broadcastAgentEvent({
+      company_id: 'comp-live',
+      project_id: 'proj-live',
+      agent_id: 'agent-fe',
+      event: 'agent:working',
+      message: 'Running frontend_dev',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(broadcasts.length, 1);
+    assert.equal(hybrid.getActiveSnapshot('comp-live')?.payload.agent_id, 'agent-fe');
+    assert.ok(stateListeners.has('company:comp-live'));
+
+    // 3. Client enters/refreshes and sends state:request -> Worker replies immediately
+    fakeNow += 100;
+    const repliedFirst = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-owner',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(repliedFirst, true);
+    assert.equal(broadcasts.length, 2);
+    assert.equal(broadcasts[1]?.channel, 'company:comp-live');
+    assert.equal(broadcasts[1]?.payload.event, 'agent:working');
+    assert.equal(broadcasts[1]?.payload.agent_id, 'agent-fe');
+
+    // 4. Second client requests within 300ms throttle window -> deduplicated (no extra broadcast)
+    fakeNow += 150;
+    const throttledReply = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-visitor',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(throttledReply, false);
+    assert.equal(broadcasts.length, 2);
+
+    // 5. After 300ms throttle passes -> reply succeeds again
+    fakeNow += 200;
+    const repliedAfterThrottle = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-visitor-2',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(repliedAfterThrottle, true);
+    assert.equal(broadcasts.length, 3);
+    assert.equal(broadcasts[2]?.payload.agent_id, 'agent-fe');
+
+    // 6. Agent alert overwrites snapshot and replies with agent:alert
+    fakeNow += 400;
+    await hybrid.broadcastAgentEvent({
+      company_id: 'comp-live',
+      project_id: 'proj-live',
+      agent_id: 'agent-qa',
+      event: 'agent:alert',
+      message: 'QA needs review',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    fakeNow += 350;
+    const alertReply = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-owner-2',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(alertReply, true);
+    assert.equal(broadcasts[broadcasts.length - 1]?.payload.event, 'agent:alert');
+    assert.equal(broadcasts[broadcasts.length - 1]?.payload.agent_id, 'agent-qa');
+
+    // 7. task:done clears snapshot -> subsequent state:request produces NO broadcast
+    fakeNow += 400;
+    await hybrid.broadcastAgentEvent({
+      company_id: 'comp-live',
+      project_id: 'proj-live',
+      agent_id: 'worker-1',
+      event: 'task:done',
+      message: 'Done',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(hybrid.getActiveSnapshot('comp-live'), null);
+    const afterDoneReply = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-after-done',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(afterDoneReply, false);
+
+    // 8. Stale snapshot (> 15 min old) auto-expires and is never re-broadcast
+    await hybrid.broadcastAgentEvent({
+      company_id: 'comp-live',
+      project_id: 'proj-stale-snap',
+      agent_id: 'agent-be',
+      event: 'agent:working',
+      message: 'Running backend_dev',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    fakeNow += 16 * 60 * 1_000;
+    const staleReply = await hybrid.handleStateRequest({
+      company_id: 'comp-live',
+      requester_id: 'tab-late',
+      timestamp: new Date(fakeNow).toISOString(),
+    });
+    assert.equal(staleReply, false);
+    assert.equal(hybrid.getActiveSnapshot('comp-live'), null);
+  });
+
+  it('Orchestrator clears active snapshot on user pause and project failure so state:request never returns stale working state', async () => {
+    const company: Company = {
+      id: 'comp-clear-snap',
+      slug: 'software-house',
+      name: 'Poh Software House',
+      domain_type: 'software_house',
+      workflow_graph: {
+        nodes: [
+          { id: 'pm_ba', position: { x: 0, y: 0 }, data: { role_key: 'pm_ba', label: 'PM' } },
+        ],
+        edges: [],
+      },
+    };
+
+    const projectState: Project = {
+      id: 'proj-fail-snap',
+      company_id: company.id,
+      worker_id: null,
+      slug: 'fail-snap-app',
+      title: 'Fail Snap App',
+      prompt: 'Throw error mid-step',
+      status: 'queued',
+      current_node_id: null,
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const broadcasts: AgentRealtimeBroadcastPayload[] = [];
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent(_ch, payload) {
+          broadcasts.push(payload);
+        },
+      },
+    });
+
+    const processManager = createMockProcessManager([]);
+    const pauseController = new PauseController({
+      workerId: 'worker-test',
+      processManager,
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+      onPauseRequested: (projectId) => {
+        hybridContext.clearActiveSnapshotByProject(projectId);
+      },
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext,
+      pauseController,
+      modelRouter: createMockModelRouter(),
+      processManager,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return company;
+        },
+        async loadCompanyAgents() {
+          return [];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    let snapshotSeenDuringStep: string | null = null;
+    orchestrator.registerAgentHandler('pm_ba', {
+      async execute() {
+        snapshotSeenDuringStep = hybridContext.getActiveSnapshot(company.id)?.payload.agent_id ?? null;
+        throw new Error('Simulated unhandled crash');
+      },
+    });
+
+    await orchestrator.processNextQueuedProject();
+
+    // Snapshot WAS active during step execution
+    assert.equal(snapshotSeenDuringStep, 'pm_ba');
+    // Snapshot MUST be cleared after failure, and agent:idle broadcast sent
+    assert.equal(projectState.status, 'failed');
+    assert.equal(hybridContext.getActiveSnapshot(company.id), null);
+    assert.ok(broadcasts.some((evt) => evt.event === 'agent:idle' && evt.agent_id === 'pm_ba'));
+  });
+
+  it('Orchestrator aborts in-flight LLM call on Pause and immediately runs a newly submitted Revision without overwriting DB back to paused', async () => {
+    const company: Company = {
+      id: 'comp-pause-rev',
+      slug: 'software-house',
+      name: 'Poh Software House',
+      domain_type: 'software_house',
+      workflow_graph: {
+        nodes: [
+          { id: 'ceo_manager', position: { x: 0, y: 0 }, data: { role_key: 'ceo_manager', label: 'CEO' } },
+          { id: 'pm_ba', position: { x: 100, y: 0 }, data: { role_key: 'pm_ba', label: 'PM' } },
+        ],
+        edges: [{ id: 'e1', source: 'ceo_manager', target: 'pm_ba' }],
+      },
+    };
+
+    const projectState: Project = {
+      id: 'proj-pause-rev',
+      company_id: company.id,
+      worker_id: null,
+      slug: 'pause-rev-app',
+      title: 'Pause Revision App',
+      prompt: 'Old first prompt',
+      status: 'queued',
+      current_node_id: null,
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+
+    const processManager = createMockProcessManager([]);
+    let orchestratorRef: Orchestrator | null = null;
+    const pauseController = new PauseController({
+      workerId: 'worker-test',
+      processManager,
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+          projectState.local_port = null;
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+      onResumeRequested: () => {
+        orchestratorRef?.triggerPoll();
+      },
+    });
+
+    // Mock fetch that hangs until signal aborts on first call (simulating slow LLM), then succeeds
+    let fetchCallCount = 0;
+    let firstCallStartedResolve: (() => void) | null = null;
+    const firstCallStarted = new Promise<void>((resolve) => {
+      firstCallStartedResolve = resolve;
+    });
+
+    const slowAbortableRouter = new ModelRouter({
+      geminiApiKey: 'test-key',
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+      fetchFn: (async (_url, init) => {
+        fetchCallCount += 1;
+        if (fetchCallCount === 1) {
+          firstCallStartedResolve?.();
+          return new Promise<Response>((_resolve, reject) => {
+            const sig = init?.signal;
+            if (sig?.aborted) {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+              return;
+            }
+            sig?.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Revision completed cleanly.' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext,
+      pauseController,
+      modelRouter: slowAbortableRouter,
+      processManager,
+      pollIntervalMs: 60_000,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return company;
+        },
+        async loadCompanyAgents() {
+          return [];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+      },
+    });
+    orchestratorRef = orchestrator;
+
+    const promptsExecuted: Array<{ node: string; prompt: string }> = [];
+    const trackingHandler: AgentStepHandler = {
+      async execute(ctx) {
+        promptsExecuted.push({ node: ctx.node.id, prompt: ctx.project.prompt });
+        await ctx.modelRouter.complete({
+          primaryModel: 'gemini-flash',
+          messages: [{ role: 'user', content: ctx.project.prompt }],
+        });
+        return { decision: 'next', summary: `${ctx.node.id} done` };
+      },
+    };
+    orchestrator.registerAgentHandler('ceo_manager', trackingHandler);
+    orchestrator.registerAgentHandler('pm_ba', trackingHandler);
+
+    await orchestrator.start();
+
+    // Wait until Run #1 is mid-flight inside the hanging LLM fetch
+    await firstCallStarted;
+
+    // 1. User clicks Pause while Run #1 is mid-LLM-call
+    await pauseController.requestPause(projectState.id, 'PAUSED_VIA_REALTIME_BROADCAST');
+
+    // 2. User immediately submits a new Revision prompt (sets status='queued', current_node_id=null)
+    projectState.prompt = 'Brand new revision prompt';
+    projectState.status = 'queued';
+    projectState.current_node_id = null;
+    projectState.retry_count = 0;
+    pauseController.handleResume(projectState.id);
+
+    // 3. Wait up to 3s for Run #2 to auto-claim and complete the new revision without manual Resume!
+    const getStatus = () => projectState.status;
+    const deadline = Date.now() + 3_000;
+    while (getStatus() !== 'done' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    await orchestrator.stop();
+
+    assert.equal(getStatus(), 'done');
+    assert.deepEqual(promptsExecuted, [
+      { node: 'ceo_manager', prompt: 'Old first prompt' },
+      { node: 'ceo_manager', prompt: 'Brand new revision prompt' },
+      { node: 'pm_ba', prompt: 'Brand new revision prompt' },
+    ]);
   });
 });

@@ -122,6 +122,11 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       .map((c) => `- ${c.hash.slice(0, 7)} ${c.message}`)
       .join('\n');
 
+    const repoMapSection =
+      context.repoMap !== undefined && context.repoMap.trim().length > 0
+        ? `\n### Compact Repo Map\n${context.repoMap}\n`
+        : '';
+
     const userPrompt = [
       `Project: ${context.project.title} (branch: ${branchName})`,
       '',
@@ -130,7 +135,13 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       '',
       'Context Reports:',
       contextBlock || '(none)',
-      '',
+      repoMapSection,
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}\n`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}\n`
+        : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "prTitle": "<concise conventional PR title>",',

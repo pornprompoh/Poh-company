@@ -81,10 +81,12 @@ import {
   type DeskObstacle,
 } from '@/features/office-canvas/office-walkability';
 import {
+  isVisitorSkinKey,
   loadOfficeAssetBundle,
   loadThemeAssetsOnly,
-  loadVisitorTextures,
+  loadVisitorSkinTextures,
   pickRandomVisitorSkin,
+  preloadAllVisitorSkins,
   type LoadedOfficeAssetBundle,
   type LoadedThemeAssets,
   type LoadedVisitorTextures,
@@ -132,6 +134,7 @@ export interface OfficeSceneOptions {
   readonly onPinchStateChange?: (isPinching: boolean) => void;
   readonly isVisitorMode?: boolean;
   readonly visitorDisplayName?: string;
+  readonly visitorSkinKey?: VisitorSkinKey | null;
   readonly mailboxUnreadCount?: number;
   readonly onOpenMailbox?: () => void;
   readonly onWarpSound?: (kind: 'in' | 'out') => void;
@@ -250,6 +253,15 @@ export class OfficeScene {
   private autoDirectorEnabled = false;
   private autoDirectorWasTracking = false;
   private lastEmittedVisualStateSig = '';
+  private hydratedActiveAgent: { readonly agentId: string; readonly statusText?: string } | null =
+    null;
+  private appliedHydratedAgentId: string | null = null;
+  private hasShownHydratedBubbleForAgentId: string | null = null;
+  private lastLiveRealtimeEventAt = 0;
+  private readonly liveVisualByAgentKey = new Map<
+    string,
+    { readonly state: AgentVisualState; readonly message?: string }
+  >();
   private visitorSkinKey: VisitorSkinKey | null = null;
   private visitorTextures: LoadedVisitorTextures | null = null;
   private visitorSprite: VisitorSprite | null = null;
@@ -286,7 +298,9 @@ export class OfficeScene {
     this.visitorDisplayName = options.visitorDisplayName?.trim() || 'Visitor';
     this.mailboxUnreadCount = Math.max(0, options.mailboxUnreadCount ?? 0);
     if (this.isVisitorMode) {
-      this.visitorSkinKey = pickRandomVisitorSkin();
+      this.visitorSkinKey = isVisitorSkinKey(options.visitorSkinKey)
+        ? options.visitorSkinKey
+        : pickRandomVisitorSkin();
       options.onLocalVisitorSkinReady?.(this.visitorSkinKey);
     }
     this.walkability = new OfficeWalkability(this.floorplan);
@@ -402,6 +416,11 @@ export class OfficeScene {
         this.onLocalEmote?.(emote, entity?.kind === 'agent' ? entity.id : null);
       },
     });
+
+    // Subscribe immediately so early `state:request` replies arriving during async WebGL/asset init are never missed
+    this.unsubscribeBus = this.eventBus.onAny((event, payload) => {
+      this.handleBusEvent(event, payload);
+    });
   }
 
   public async init(): Promise<void> {
@@ -488,10 +507,6 @@ export class OfficeScene {
     });
     this.camera.setTouchPanBlocked(this.touchPanBlocked);
 
-    this.unsubscribeBus = this.eventBus.onAny((event, payload) => {
-      this.handleBusEvent(event, payload);
-    });
-
     app.ticker.add(this.handleTick);
 
     this.resizeObserver = new ResizeObserver(() => {
@@ -516,6 +531,32 @@ export class OfficeScene {
     if (this.isInitialized && !this.isDestroyed) {
       void this.loadAssetsAndRebuild();
     }
+  }
+
+  /**
+   * Layer 2 Instant Client Hydration (0ms fallback before Live Realtime reply):
+   * Sets initial `working` visual state (`[...]` bubble + typing animation + monitor glow + break protection)
+   * when a project is actively `running`, while strictly yielding to any Live Worker Broadcast event.
+   * Passing `null` cleanly reverts any hydrated agent back to `idle`.
+   */
+  public hydrateActiveAgent(
+    state: { readonly agentId: string; readonly statusText?: string } | null,
+  ): void {
+    this.hydratedActiveAgent = state;
+
+    if (state === null) {
+      this.hasShownHydratedBubbleForAgentId = null;
+      this.clearAppliedHydratedAgent();
+      return;
+    }
+
+    // Priority Guard: once a live Worker broadcast (including `state:request` reply) has arrived,
+    // never let client hydration overwrite live ground-truth state.
+    if (this.lastLiveRealtimeEventAt > 0) {
+      return;
+    }
+
+    this.applyHydratedStateToScene(state);
   }
 
   public selectAgent(
@@ -1034,6 +1075,10 @@ export class OfficeScene {
     this.remotePeerManager.destroy();
     this.coworkerBumpCooldownById.clear();
     this.npcDustTrackById.clear();
+    this.liveVisualByAgentKey.clear();
+    this.hydratedActiveAgent = null;
+    this.appliedHydratedAgentId = null;
+    this.hasShownHydratedBubbleForAgentId = null;
     this.camera?.destroy();
     this.camera = null;
 
@@ -1060,17 +1105,16 @@ export class OfficeScene {
     const entitiesSnapshot = this.pendingEntities;
     const themeSnapshot = this.activeThemeId;
 
-    const visitorLoadPromise =
-      this.isVisitorMode && this.visitorSkinKey !== null && this.visitorTextures === null
-        ? loadVisitorTextures(this.visitorSkinKey)
-        : Promise.resolve(this.visitorTextures);
+    // Preload ALL 4 visitor skins on EVERY client (both Owner and Visitor) so remote visitors
+    // always render crisp pixel-art sprites immediately on Frame 0 with zero fallback placeholder.
+    const allVisitorSkinsPromise = preloadAllVisitorSkins();
 
-    const [bundle, loadedVisitor] = await Promise.all([
+    const [bundle, allVisitorSkins] = await Promise.all([
       loadOfficeAssetBundle(
         themeSnapshot,
         entitiesSnapshot.map((item) => item.agent),
       ),
-      visitorLoadPromise,
+      allVisitorSkinsPromise,
     ]);
 
     if (this.isDestroyed || generation !== this.assetLoadGeneration) {
@@ -1078,8 +1122,12 @@ export class OfficeScene {
     }
 
     this.loadedAssets = bundle;
-    if (loadedVisitor !== null) {
-      this.visitorTextures = loadedVisitor;
+    if (this.isVisitorMode && this.visitorSkinKey !== null) {
+      const preloadedLocal = allVisitorSkins.get(this.visitorSkinKey) ?? null;
+      this.visitorTextures =
+        preloadedLocal !== null && preloadedLocal.idle !== null
+          ? preloadedLocal
+          : await loadVisitorSkinTextures(this.visitorSkinKey);
     }
     this.rebuildWorld(entitiesSnapshot);
   }
@@ -1302,6 +1350,10 @@ export class OfficeScene {
 
     // 9. Re-mount any live multiplayer remote visitors cleanly onto the freshly built layers
     this.remotePeerManager.remountAfterSceneRebuild();
+
+    // 10. Re-apply live Worker visual state (Priority 1) or instant hydrated running state (Priority 2)
+    this.applyPendingVisualStatesAfterRebuild();
+    this.emitVisualStatesIfChanged();
 
     // Preserve active selection highlight & refresh inspector metadata after entity updates
     if (this.selectedAgentId !== null) {
@@ -1891,27 +1943,190 @@ export class OfficeScene {
     }
   }
 
-  private handleBusEvent(event: ClientEventType, payload: AgentRealtimeBroadcastPayload): void {
+  private clearAppliedHydratedAgent(): void {
+    if (this.appliedHydratedAgentId === null) {
+      return;
+    }
+    const prevId = this.appliedHydratedAgentId;
+    this.appliedHydratedAgentId = null;
+
+    const prevSprite = this.spritesById.get(prevId);
+    if (
+      prevSprite !== undefined &&
+      prevSprite.getState() === 'working' &&
+      !prevSprite.isUnderManualControl()
+    ) {
+      prevSprite.setState('idle');
+      const desk = this.desksById.get(prevSprite.agent.id);
+      if (desk !== undefined) {
+        this.syncDeskVisualState(desk, 'idle');
+      }
+      this.emitVisualStatesIfChanged();
+    }
+  }
+
+  private applyHydratedStateToScene(state: {
+    readonly agentId: string;
+    readonly statusText?: string;
+  }): void {
+    const sprite = this.resolveSprite(state.agentId);
+    if (sprite === undefined) {
+      return;
+    }
+
+    if (this.appliedHydratedAgentId !== null && this.appliedHydratedAgentId !== sprite.agent.id) {
+      this.clearAppliedHydratedAgent();
+    }
+
+    const statusText = state.statusText ?? 'Working on task...';
+    this.idleBreakScheduler.forceCancelBreakToDesk(sprite.agent.id);
+
+    if (sprite.isUnderManualControl()) {
+      sprite.setPendingVisualState('working', statusText);
+    } else {
+      sprite.setState('working', statusText);
+    }
+
+    const desk = this.desksById.get(sprite.agent.id);
+    if (desk !== undefined) {
+      this.syncDeskVisualState(desk, sprite.getState());
+    }
+
+    this.appliedHydratedAgentId = sprite.agent.id;
+
+    if (
+      state.statusText !== undefined &&
+      state.statusText.trim().length > 0 &&
+      this.hasShownHydratedBubbleForAgentId !== sprite.agent.id
+    ) {
+      this.hasShownHydratedBubbleForAgentId = sprite.agent.id;
+      this.speechBubbleLayer.showBubble({
+        agentId: sprite.agent.id,
+        text: state.statusText,
+        accentColor: 0x38bdf8,
+        durationSec: 2.8,
+      });
+    }
+
+    this.emitVisualStatesIfChanged();
+  }
+
+  private applyPendingVisualStatesAfterRebuild(): void {
+    if (this.liveVisualByAgentKey.size > 0) {
+      for (const [agentKey, visual] of this.liveVisualByAgentKey.entries()) {
+        const sprite = this.resolveSprite(agentKey);
+        if (sprite === undefined) {
+          continue;
+        }
+        this.idleBreakScheduler.forceCancelBreakToDesk(sprite.agent.id);
+        if (sprite.isUnderManualControl()) {
+          sprite.setPendingVisualState(visual.state, visual.message);
+        } else {
+          sprite.setState(visual.state, visual.message);
+        }
+        const desk = this.desksById.get(sprite.agent.id);
+        if (desk !== undefined) {
+          this.syncDeskVisualState(desk, sprite.getState());
+        }
+      }
+      return;
+    }
+
+    if (this.hydratedActiveAgent !== null && this.lastLiveRealtimeEventAt === 0) {
+      this.applyHydratedStateToScene(this.hydratedActiveAgent);
+    }
+  }
+
+  private recordLiveVisualState(
+    event: ClientEventType,
+    payload: AgentRealtimeBroadcastPayload,
+    resolvedSprite: AgentSprite | undefined,
+  ): void {
     if (event === 'task:done') {
+      this.liveVisualByAgentKey.clear();
+      return;
+    }
+
+    const canonicalKey = resolvedSprite?.agent.id ?? payload.agent_id;
+
+    if (event === 'agent:idle') {
+      this.liveVisualByAgentKey.delete(payload.agent_id);
+      if (resolvedSprite !== undefined) {
+        this.liveVisualByAgentKey.delete(resolvedSprite.agent.id);
+        this.liveVisualByAgentKey.delete(resolvedSprite.agent.role_key);
+      }
+      return;
+    }
+
+    if (event === 'agent:working') {
+      // Only one agent per company actively works at a time; clear stale working markers
+      for (const [key, entry] of Array.from(this.liveVisualByAgentKey.entries())) {
+        if (entry.state === 'working') {
+          this.liveVisualByAgentKey.delete(key);
+        }
+      }
+      this.liveVisualByAgentKey.set(canonicalKey, {
+        state: 'working',
+        ...(payload.message !== undefined ? { message: payload.message } : {}),
+      });
+      return;
+    }
+
+    if (event === 'agent:alert') {
+      this.liveVisualByAgentKey.set(canonicalKey, {
+        state: 'alert',
+        ...(payload.message !== undefined ? { message: payload.message } : {}),
+      });
+      return;
+    }
+
+    if (event === 'agent:handoff') {
+      this.liveVisualByAgentKey.delete(payload.agent_id);
+      if (resolvedSprite !== undefined) {
+        this.liveVisualByAgentKey.delete(resolvedSprite.agent.id);
+        this.liveVisualByAgentKey.delete(resolvedSprite.agent.role_key);
+      }
+      if (payload.target_agent_id !== undefined) {
+        const targetSprite = this.resolveSprite(payload.target_agent_id);
+        const targetKey = targetSprite?.agent.id ?? payload.target_agent_id;
+        this.liveVisualByAgentKey.set(targetKey, {
+          state: 'working',
+          ...(payload.message !== undefined ? { message: payload.message } : {}),
+        });
+      }
+    }
+  }
+
+  private handleBusEvent(event: ClientEventType, payload: AgentRealtimeBroadcastPayload): void {
+    this.lastLiveRealtimeEventAt = Date.now();
+    const sprite = event === 'task:done' ? undefined : this.resolveSprite(payload.agent_id);
+    this.recordLiveVisualState(event, payload, sprite);
+
+    if (event === 'task:done') {
+      this.appliedHydratedAgentId = null;
+      this.hasShownHydratedBubbleForAgentId = null;
+      if (!this.isInitialized || this.spritesById.size === 0) {
+        return;
+      }
       this.ambientFxLayer.triggerCelebration(this.worldBounds);
       const celebrateTexts = ['Shipped!', 'Done!', 'All green!'];
       let idx = 0;
 
-      for (const sprite of this.spritesById.values()) {
-        if (sprite.isUnderManualControl()) {
-          sprite.setPendingVisualState('idle', 'Task completed');
+      for (const s of this.spritesById.values()) {
+        if (s.isUnderManualControl()) {
+          s.setPendingVisualState('idle', 'Task completed');
           continue;
         }
-        sprite.triggerCelebrateJump(idx * 0.045);
+        s.triggerCelebrateJump(idx * 0.045);
         if (idx < celebrateTexts.length) {
           this.speechBubbleLayer.showBubble({
-            agentId: sprite.agent.id,
+            agentId: s.agent.id,
             text: celebrateTexts[idx] ?? 'Done!',
             accentColor: 0x34d399,
             durationSec: 2.6,
           });
         }
-        const pos = sprite.getCurrentGridPosition();
+        const pos = s.getCurrentGridPosition();
         const iso = gridToIso(pos.x, pos.y);
         this.ripples.push({
           x: iso.x,
@@ -1925,9 +2140,15 @@ export class OfficeScene {
       return;
     }
 
-    const sprite = this.resolveSprite(payload.agent_id);
     if (sprite === undefined) {
       return;
+    }
+
+    // Live Worker broadcast supersedes any Layer 2 hydrated agent; revert if a different agent was hydrated
+    if (this.appliedHydratedAgentId !== null && this.appliedHydratedAgentId !== sprite.agent.id) {
+      this.clearAppliedHydratedAgent();
+    } else if (this.appliedHydratedAgentId === sprite.agent.id) {
+      this.appliedHydratedAgentId = null;
     }
 
     if (event === 'agent:idle') {
@@ -1940,12 +2161,16 @@ export class OfficeScene {
     }
 
     if (event === 'agent:working') {
-      this.speechBubbleLayer.showBubble({
-        agentId: sprite.agent.id,
-        text: payload.message ?? 'Working on task...',
-        accentColor: 0x38bdf8,
-        durationSec: 3.1,
-      });
+      const alreadyWorking = sprite.getState() === 'working';
+      const nextText = payload.message ?? 'Working on task...';
+      if (!alreadyWorking || sprite.getLastMessage() !== nextText) {
+        this.speechBubbleLayer.showBubble({
+          agentId: sprite.agent.id,
+          text: nextText,
+          accentColor: 0x38bdf8,
+          durationSec: 3.1,
+        });
+      }
       if (sprite.isUnderManualControl()) {
         sprite.setPendingVisualState('working', payload.message);
         this.playerController.recallForWork('Incoming task');

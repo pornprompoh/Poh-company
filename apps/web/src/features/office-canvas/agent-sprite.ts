@@ -427,6 +427,10 @@ export class AgentSprite implements ControllableEntity {
     }
 
     if (nextState !== 'walk_handoff') {
+      if (nextState === 'working' || nextState === 'alert') {
+        this.breakWalkActive = false;
+        this.breakWalkMoving = false;
+      }
       this.handoffPhase = 'none';
       this.forwardWaypoints = [];
       this.returnWaypoints = [];

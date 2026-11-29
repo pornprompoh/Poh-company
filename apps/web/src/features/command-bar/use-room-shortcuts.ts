@@ -4,7 +4,7 @@ export interface UseRoomShortcutsOptions {
   readonly isCommandPaletteOpen: boolean;
   readonly isControllingAgent: boolean;
   readonly onToggleCommandPalette: () => void;
-  readonly onToggleChatPanel: () => void;
+  readonly onToggleChatPanel?: () => void;
   readonly onToggleMasterMute: () => void;
   readonly onFocusAgentIndex: (zeroBasedIndex: number) => void;
 }
@@ -50,9 +50,9 @@ export function useRoomShortcuts(options: UseRoomShortcutsOptions): void {
       const typing =
         isEditableElement(document.activeElement) || isEditableElement(event.target);
 
-      // 2. Ctrl/Cmd + B toggles right chat panel when not typing in text inputs
+      // 2. Ctrl/Cmd + B toggles right chat panel when available and not typing in text inputs
       if (hasPrimaryMod && !event.altKey && lowerKey === 'b') {
-        if (typing) {
+        if (typing || opts.onToggleChatPanel === undefined) {
           return;
         }
         event.preventDefault();

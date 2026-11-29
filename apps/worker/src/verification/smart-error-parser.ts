@@ -1,0 +1,585 @@
+import path from 'node:path';
+import type { ApiContract } from '../contracts/contract-schemas.js';
+import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
+import { readFileRangeInSandbox } from '../tools/read-file-range-tool.js';
+
+export type ErrorCategory =
+  | 'syntax'
+  | 'missing_module'
+  | 'missing_export'
+  | 'type_error'
+  | 'test_assertion'
+  | 'http_endpoint'
+  | 'build_script'
+  | 'css_or_dom'
+  | 'runtime'
+  | 'unknown';
+
+export type FaultTargetRole = 'frontend_dev' | 'backend_dev' | 'architect';
+export type FailedStage = 'build' | 'test' | 'dev_server' | 'contract_http' | 'visual';
+
+export interface SmartErrorInput {
+  readonly rawOutput: string;
+  readonly workspaceDir: string;
+  readonly sandbox?: FileSandboxTool;
+  readonly apiContract?: ApiContract | null;
+  readonly failedStage: FailedStage;
+}
+
+export interface ParsedDiagnostic {
+  readonly category: ErrorCategory;
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly symbol?: string;
+  readonly message: string;
+  readonly excerpt?: string;
+}
+
+export interface SmartErrorReport {
+  readonly failedStage: FailedStage;
+  readonly primaryCategory: ErrorCategory;
+  readonly targetRole: FaultTargetRole;
+  readonly targetReason: string;
+  readonly diagnostics: readonly ParsedDiagnostic[];
+  readonly retryBrief: string;
+}
+
+export const MAX_SMART_DIAGNOSTICS = 6;
+export const MAX_RETRY_BRIEF_CHARS = 1_500;
+const EXCERPT_RADIUS_LINES = 4;
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;]*[A-Za-z]|\u001b\][^\u0007]*\u0007/g;
+
+export function stripAnsiCodes(raw: string): string {
+  return raw.replace(ANSI_ESCAPE_PATTERN, '');
+}
+
+function toPosix(filePath: string): string {
+  return filePath.replace(/\\/g, '/');
+}
+
+function normalizeWorkspaceFile(rawPath: string | undefined, workspaceDir: string): string | undefined {
+  if (rawPath === undefined) {
+    return undefined;
+  }
+  let cleaned = rawPath
+    .trim()
+    .replace(/^file:\/\/\//i, '')
+    .replace(/^file:\/\//i, '')
+    .replace(/^['"`(]+|['"`),:;]+$/g, '');
+
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+
+  // Convert Windows URI leading slash `/D:/...` -> `D:/...`
+  if (/^\/[A-Za-z]:\//.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+
+  const normalizedWorkspace = toPosix(path.resolve(workspaceDir)).replace(/\/+$/, '');
+  const normalizedCandidate = toPosix(cleaned);
+
+  if (
+    normalizedWorkspace.length > 0 &&
+    normalizedCandidate.toLowerCase().startsWith(`${normalizedWorkspace.toLowerCase()}/`)
+  ) {
+    cleaned = normalizedCandidate.slice(normalizedWorkspace.length + 1);
+  } else {
+    cleaned = normalizedCandidate.replace(/^\.\//, '');
+  }
+
+  // Strip lingering absolute drive/root paths if outside workspace
+  if (/^[A-Za-z]:\//.test(cleaned) || cleaned.startsWith('/')) {
+    const parts = cleaned.split('/').filter((p) => p.length > 0);
+    cleaned = parts.slice(-2).join('/');
+  }
+
+  if (
+    cleaned.length === 0 ||
+    cleaned.includes('node_modules/') ||
+    cleaned.startsWith('node:internal') ||
+    cleaned.startsWith('node:')
+  ) {
+    return undefined;
+  }
+
+  return cleaned;
+}
+
+export function cleanStackTraceNoise(raw: string, workspaceDir: string): string {
+  const noAnsi = stripAnsiCodes(raw);
+  const normalizedRoot = toPosix(path.resolve(workspaceDir)).replace(/\/+$/, '');
+  const lines = noAnsi.split(/\r?\n/);
+  const kept: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (
+      /^\s*at\s+.*(?:node:internal|node_modules|internal\/modules)/i.test(line) ||
+      /^\s*Node\.js\s+v\d+/i.test(trimmed)
+    ) {
+      continue;
+    }
+    const sanitized = toPosix(line)
+      .replace(new RegExp(normalizedRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '.')
+      .replace(/[A-Za-z]:\/[^\s"'`():]+\//g, '');
+    kept.push(sanitized);
+  }
+
+  return kept.join('\n');
+}
+
+function isServerLikePath(filePath: string, apiContract?: ApiContract | null): boolean {
+  const lower = filePath.toLowerCase();
+  if (apiContract?.serverEntry !== undefined && lower === apiContract.serverEntry.toLowerCase()) {
+    return true;
+  }
+  if (
+    /(?:^|\/)(?:server|api|routes|route|backend|db|database|controller|middleware)(?:\/|\.)/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  if (/\.test\.(?:mjs|cjs|js)$/i.test(lower) && !lower.includes('public/') && !lower.includes('src/components/')) {
+    return true;
+  }
+  return false;
+}
+
+function isFrontendLikePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  if (/\.(?:html|htm|css|scss|sass|tsx|jsx|vue|svelte)$/i.test(lower)) {
+    return true;
+  }
+  if (/(?:^|\/)(?:public|frontend|client|components|pages|styles|ui)\//i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function extractRawDiagnostics(
+  cleanedText: string,
+  workspaceDir: string,
+  failedStage: FailedStage,
+): ParsedDiagnostic[] {
+  const lines = cleanedText.split(/\r?\n/);
+  const diagnostics: ParsedDiagnostic[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? '';
+    if (line.length === 0) {
+      continue;
+    }
+
+    // 1. Node ESM Missing Export: SyntaxError: The requested module './server.mjs' does not provide an export named 'createAppServer'
+    const esmExportMatch =
+      /The requested module ['"]([^'"]+)['"] does not provide an export named ['"]([^'"]+)['"]/i.exec(
+        line,
+      );
+    if (esmExportMatch !== null && esmExportMatch[1] !== undefined && esmExportMatch[2] !== undefined) {
+      const file = normalizeWorkspaceFile(esmExportMatch[1], workspaceDir);
+      diagnostics.push({
+        category: 'missing_export',
+        ...(file !== undefined ? { file } : {}),
+        symbol: esmExportMatch[2],
+        message: `Module "${esmExportMatch[1]}" does not export "${esmExportMatch[2]}".`,
+      });
+      continue;
+    }
+
+    // 2. Contract / static missing export phrasing
+    const missingExportMatch =
+      /Missing (?:required )?export ["']([^"']+)["'] in ["']([^"']+)["']/i.exec(line);
+    if (
+      missingExportMatch !== null &&
+      missingExportMatch[1] !== undefined &&
+      missingExportMatch[2] !== undefined
+    ) {
+      const file = normalizeWorkspaceFile(missingExportMatch[2], workspaceDir);
+      diagnostics.push({
+        category: 'missing_export',
+        ...(file !== undefined ? { file } : {}),
+        symbol: missingExportMatch[1],
+        message: line.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 3. TypeScript compiler errors: src/App.tsx(14,7): error TS2322: ... OR src/App.tsx:14:7 - error TS2322: ...
+    const tsMatch =
+      /^(.+?)(?:\((\d+),(\d+)\)|:(\d+):(\d+))(?:\s*-\s*|\s*:\s*)(error\s+TS\d+:\s*.+)$/i.exec(line);
+    if (tsMatch !== null && tsMatch[1] !== undefined && tsMatch[6] !== undefined) {
+      const file = normalizeWorkspaceFile(tsMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(tsMatch[2] ?? tsMatch[4] ?? '', 10);
+      const colNum = Number.parseInt(tsMatch[3] ?? tsMatch[5] ?? '', 10);
+      diagnostics.push({
+        category: 'type_error',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: tsMatch[6].trim().slice(0, 220),
+      });
+      continue;
+    }
+
+    // 4. Missing module / Cannot find package / ERR_MODULE_NOT_FOUND
+    const missingModMatch =
+      /(?:Cannot find (?:module|package)|Failed to resolve import)\s+['"]([^'"]+)['"](?:.*imported from\s+['"]?([^\s'"]+))?/i.exec(
+        line,
+      );
+    if (missingModMatch !== null && missingModMatch[1] !== undefined) {
+      const importedFrom = normalizeWorkspaceFile(missingModMatch[2], workspaceDir);
+      const modTarget = missingModMatch[1];
+      const fallbackFile =
+        importedFrom ??
+        (modTarget.startsWith('.') ? normalizeWorkspaceFile(modTarget, workspaceDir) : undefined);
+      diagnostics.push({
+        category: 'missing_module',
+        ...(fallbackFile !== undefined ? { file: fallbackFile } : {}),
+        symbol: modTarget,
+        message: `Cannot resolve "${modTarget}"${importedFrom !== undefined ? ` (imported from ${importedFrom})` : ''}.`,
+      });
+      continue;
+    }
+
+    // 5. HTTP / API Contract endpoint failures
+    const httpFailMatch =
+      /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/\S*)\s+(?:returned\s+HTTP\s+(\d{3})|->\s+HTTP\s+([45]\d\d)|JSON response missing key|probe failed)/i.exec(
+        line,
+      );
+    if (httpFailMatch !== null) {
+      diagnostics.push({
+        category: 'http_endpoint',
+        symbol: `${httpFailMatch[1]} ${httpFailMatch[2]}`,
+        message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      });
+      continue;
+    }
+
+    // 6. Visual / CSS / DOM layout violations
+    if (
+      failedStage === 'visual' ||
+      /(?:horizontal overflow|font-size is \d|off-center|overlap by \d|clipped outside viewport)/i.test(
+        line,
+      )
+    ) {
+      if (/^[-*]?\s*\[\d+px\]|overflow|font-size|overlap|off-center|clipped/i.test(line)) {
+        diagnostics.push({
+          category: 'css_or_dom',
+          message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+        });
+        continue;
+      }
+    }
+
+    // 7. Node SyntaxError / ReferenceError / TypeError + lookback for file:line
+    const jsErrMatch = /^(SyntaxError|TypeError|ReferenceError|RangeError|Error):\s*(.+)$/.exec(line);
+    if (jsErrMatch !== null && jsErrMatch[1] !== undefined && jsErrMatch[2] !== undefined) {
+      const errType = jsErrMatch[1];
+      const prevLine = lines[i - 1]?.trim() ?? '';
+      const prevLine2 = lines[i - 2]?.trim() ?? '';
+      const nextLine = lines[i + 1]?.trim() ?? '';
+      const locMatch =
+        /([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/.exec(
+          `${prevLine}\n${prevLine2}\n${nextLine}`,
+        );
+      const file = normalizeWorkspaceFile(locMatch?.[1], workspaceDir);
+      const lineNum = locMatch?.[2] !== undefined ? Number.parseInt(locMatch[2], 10) : Number.NaN;
+      const colNum = locMatch?.[3] !== undefined ? Number.parseInt(locMatch[3], 10) : Number.NaN;
+      const category: ErrorCategory =
+        errType === 'SyntaxError'
+          ? 'syntax'
+          : errType === 'TypeError'
+            ? 'type_error'
+            : /EADDRINUSE|ECONNREFUSED/i.test(jsErrMatch[2])
+              ? 'http_endpoint'
+              : 'runtime';
+
+      diagnostics.push({
+        category,
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: `${errType}: ${jsErrMatch[2]}`.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 8. Test Assertion failures (node --test / Vitest)
+    if (/(?:AssertionError|ERR_ASSERTION|not ok \d+|✖\s)/i.test(line)) {
+      const nextContext = `${lines[i + 1] ?? ''} ${lines[i + 2] ?? ''}`;
+      const locMatch = /([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)/.exec(
+        `${line} ${nextContext}`,
+      );
+      const file = normalizeWorkspaceFile(locMatch?.[1], workspaceDir);
+      const lineNum = locMatch?.[2] !== undefined ? Number.parseInt(locMatch[2], 10) : Number.NaN;
+      diagnostics.push({
+        category: 'test_assertion',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        message: line.replace(/^✖\s*/, '').slice(0, 220),
+      });
+      continue;
+    }
+
+    // 9. Build script / package.json script failures
+    if (/(?:Missing script|ERR_PNPM|ENOENT.*package\.json|Build Failure|exit code [1-9])/i.test(line)) {
+      diagnostics.push({
+        category: 'build_script',
+        file: 'package.json',
+        message: line.slice(0, 220),
+      });
+    }
+  }
+
+  // Deduplicate and cap at MAX_SMART_DIAGNOSTICS
+  const seen = new Set<string>();
+  const unique: ParsedDiagnostic[] = [];
+  for (const diag of diagnostics) {
+    const key = `${diag.category}|${diag.file ?? ''}|${diag.line ?? 0}|${diag.message.toLowerCase().slice(0, 80)}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(diag);
+    if (unique.length >= MAX_SMART_DIAGNOSTICS) {
+      break;
+    }
+  }
+
+  if (unique.length === 0) {
+    const fallbackLine =
+      lines.find((l) => l.trim().length > 0 && !l.trim().startsWith('at '))?.trim() ??
+      'Verification step failed with unspecified error.';
+    const category: ErrorCategory =
+      failedStage === 'visual'
+        ? 'css_or_dom'
+        : failedStage === 'contract_http'
+          ? 'http_endpoint'
+          : failedStage === 'build'
+            ? 'build_script'
+            : 'unknown';
+    unique.push({
+      category,
+      message: fallbackLine.slice(0, 220),
+    });
+  }
+
+  return unique;
+}
+
+export function determineTargetRole(params: {
+  readonly failedStage: FailedStage;
+  readonly diagnostics: readonly ParsedDiagnostic[];
+  readonly apiContract?: ApiContract | null;
+  readonly cleanedText: string;
+}): { readonly targetRole: FaultTargetRole; readonly targetReason: string } {
+  const { failedStage, diagnostics, apiContract, cleanedText } = params;
+  const primaryCategory = diagnostics[0]?.category ?? 'unknown';
+
+  // 1. Visual / CSS / DOM issues always belong to frontend_dev
+  if (failedStage === 'visual' || primaryCategory === 'css_or_dom') {
+    return {
+      targetRole: 'frontend_dev',
+      targetReason: 'Visual/CSS/DOM layout issue detected.',
+    };
+  }
+
+  // 2. Contract HTTP / API endpoint failures always belong to backend_dev
+  if (failedStage === 'contract_http' || primaryCategory === 'http_endpoint') {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: 'HTTP API endpoint or server binding failure detected.',
+    };
+  }
+
+  // 3. File-based ownership attribution
+  let serverScore = 0;
+  let frontendScore = 0;
+  let matchedServerFile: string | undefined;
+  let matchedFrontendFile: string | undefined;
+
+  for (const diag of diagnostics) {
+    if (diag.file !== undefined) {
+      if (isServerLikePath(diag.file, apiContract)) {
+        serverScore += 3;
+        matchedServerFile ??= diag.file;
+      } else if (isFrontendLikePath(diag.file)) {
+        frontendScore += 3;
+        matchedFrontendFile ??= diag.file;
+      }
+    }
+    if (
+      diag.symbol !== undefined &&
+      (apiContract?.requiredExports?.includes(diag.symbol) ||
+        /createAppServer|startServer|createServer/i.test(diag.symbol))
+    ) {
+      serverScore += 3;
+    }
+  }
+
+  if (/\b(?:EADDRINUSE|createAppServer|\/api\/|http\.createServer)\b/i.test(cleanedText)) {
+    serverScore += 2;
+  }
+
+  if (serverScore > frontendScore) {
+    return {
+      targetRole: 'backend_dev',
+      targetReason:
+        matchedServerFile !== undefined
+          ? `Server-side diagnostic in "${matchedServerFile}" (${primaryCategory}).`
+          : `Backend server/API diagnostic (${primaryCategory}).`,
+    };
+  }
+
+  if (frontendScore > serverScore) {
+    return {
+      targetRole: 'frontend_dev',
+      targetReason:
+        matchedFrontendFile !== undefined
+          ? `Frontend file diagnostic in "${matchedFrontendFile}" (${primaryCategory}).`
+          : `Frontend build/UI diagnostic (${primaryCategory}).`,
+    };
+  }
+
+  // 4. Stage-based fallback
+  if (failedStage === 'test' || failedStage === 'dev_server') {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: `Stage "${failedStage}" failed (${primaryCategory}); routed to backend_dev.`,
+    };
+  }
+
+  return {
+    targetRole: 'frontend_dev',
+    targetReason: `Stage "${failedStage}" failed (${primaryCategory}); routed to frontend_dev.`,
+  };
+}
+
+function formatRetryBrief(params: {
+  readonly failedStage: FailedStage;
+  readonly primaryCategory: ErrorCategory;
+  readonly targetRole: FaultTargetRole;
+  readonly targetReason: string;
+  readonly diagnostics: readonly ParsedDiagnostic[];
+}): string {
+  const lines: string[] = [
+    `## Smart Error Brief (${params.failedStage} -> ${params.targetRole})`,
+    `- Category: \`${params.primaryCategory}\` | Routing: ${params.targetReason}`,
+    '- Key Diagnostics:',
+  ];
+
+  for (const diag of params.diagnostics) {
+    const loc =
+      diag.file !== undefined
+        ? diag.line !== undefined
+          ? `${diag.file}:${diag.line}${diag.column !== undefined ? `:${diag.column}` : ''}`
+          : diag.file
+        : '(workspace)';
+    const sym = diag.symbol !== undefined ? ` [${diag.symbol}]` : '';
+    lines.push(`  - [${diag.category}] \`${loc}\`${sym}: ${diag.message}`);
+    if (diag.excerpt !== undefined && diag.excerpt.length > 0) {
+      lines.push(`    \`\`\`\n${diag.excerpt}\n    \`\`\``);
+    }
+  }
+
+  const combined = lines.join('\n');
+  if (combined.length <= MAX_RETRY_BRIEF_CHARS) {
+    return combined;
+  }
+  return `${combined.slice(0, MAX_RETRY_BRIEF_CHARS - 3).trimEnd()}...`;
+}
+
+/**
+ * Synchronous deterministic error parser (ideal for unit tests and fast non-I/O checks).
+ */
+export function parseSmartErrorsSync(input: SmartErrorInput): SmartErrorReport {
+  const cleanedText = cleanStackTraceNoise(input.rawOutput, input.workspaceDir);
+  const diagnostics = extractRawDiagnostics(cleanedText, input.workspaceDir, input.failedStage);
+  const primaryCategory = diagnostics[0]?.category ?? 'unknown';
+  const { targetRole, targetReason } = determineTargetRole({
+    failedStage: input.failedStage,
+    diagnostics,
+    ...(input.apiContract !== undefined ? { apiContract: input.apiContract } : {}),
+    cleanedText,
+  });
+
+  const retryBrief = formatRetryBrief({
+    failedStage: input.failedStage,
+    primaryCategory,
+    targetRole,
+    targetReason,
+    diagnostics,
+  });
+
+  return {
+    failedStage: input.failedStage,
+    primaryCategory,
+    targetRole,
+    targetReason,
+    diagnostics,
+    retryBrief,
+  };
+}
+
+/**
+ * Full Smart Error Parser & Fault Router: strips ANSI/internal frames, extracts up to 6
+ * deduplicated diagnostics, attaches ±4 line code excerpts from `FileSandboxTool` when available,
+ * determines owning role (`backend_dev` / `frontend_dev`), and emits a compact `RetryBrief` (<= 1,500 chars).
+ */
+export async function parseSmartErrors(input: SmartErrorInput): Promise<SmartErrorReport> {
+  const base = parseSmartErrorsSync(input);
+  if (input.sandbox === undefined) {
+    return base;
+  }
+
+  const enriched: ParsedDiagnostic[] = [];
+  let excerptCount = 0;
+
+  for (const diag of base.diagnostics) {
+    if (
+      excerptCount < 2 &&
+      diag.file !== undefined &&
+      diag.line !== undefined &&
+      (await input.sandbox.exists(diag.file))
+    ) {
+      try {
+        const range = await readFileRangeInSandbox(input.sandbox, {
+          path: diag.file,
+          startLine: Math.max(1, diag.line - EXCERPT_RADIUS_LINES),
+          endLine: diag.line + EXCERPT_RADIUS_LINES,
+        });
+        enriched.push({
+          ...diag,
+          excerpt: range.content.slice(0, 320),
+        });
+        excerptCount += 1;
+        continue;
+      } catch {
+        // Ignore unreadable file excerpt
+      }
+    }
+    enriched.push(diag);
+  }
+
+  const retryBrief = formatRetryBrief({
+    failedStage: base.failedStage,
+    primaryCategory: base.primaryCategory,
+    targetRole: base.targetRole,
+    targetReason: base.targetReason,
+    diagnostics: enriched,
+  });
+
+  return {
+    ...base,
+    diagnostics: enriched,
+    retryBrief,
+  };
+}

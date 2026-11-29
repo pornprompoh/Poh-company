@@ -43,6 +43,7 @@ export interface OllamaChatRequest {
   readonly maxTokens?: number;
   readonly jsonMode?: boolean;
   readonly timeoutMs?: number;
+  readonly abortSignal?: AbortSignal;
 }
 
 export interface OllamaChatResponse {
@@ -238,6 +239,17 @@ export class OllamaClient {
       payload.response_format = { type: 'json_object' };
     }
 
+    if (request.abortSignal?.aborted) {
+      const abortErr = new Error('Ollama request aborted by caller.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    const requestSignal =
+      request.abortSignal !== undefined
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), request.abortSignal])
+        : AbortSignal.timeout(timeoutMs);
+
     let response: Response;
     try {
       response = await this.fetchFn(this.completionsEndpoint, {
@@ -247,9 +259,14 @@ export class OllamaClient {
           Accept: 'application/json',
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: requestSignal,
       });
     } catch (error: unknown) {
+      if (request.abortSignal?.aborted) {
+        const abortErr = new Error('Ollama request aborted by caller.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const isTimeout =
         error instanceof Error &&
         (error.name === 'TimeoutError' || error.name === 'AbortError');

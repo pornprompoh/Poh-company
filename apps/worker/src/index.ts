@@ -54,6 +54,7 @@ async function main(): Promise<void> {
     ...(env.groqApiKey !== undefined ? { groqApiKey: env.groqApiKey } : {}),
     modelOverrides: env.llmModels,
     defaultTimeoutMs: env.llmRequestTimeoutMs,
+    tieringMode: env.modelTieringMode,
   });
   const hybridContext = new HybridContextService({ supabase });
   const playwrightQaTool = new PlaywrightQaTool();
@@ -113,6 +114,9 @@ async function main(): Promise<void> {
     workerId: env.workerId,
     processManager,
     supabase,
+    onPauseRequested: (projectId) => {
+      hybridContext.clearActiveSnapshotByProject(projectId);
+    },
     onResumeRequested: () => {
       orchestratorRef?.triggerPoll();
     },

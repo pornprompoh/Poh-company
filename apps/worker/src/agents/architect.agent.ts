@@ -1,3 +1,8 @@
+import {
+  ensureApiContractFromArchitecture,
+  saveApiContract,
+} from '../contracts/contract-loader.js';
+import { validateAndNormalizeApiContract } from '../contracts/contract-schemas.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -44,6 +49,13 @@ export class ArchitectAgent implements AgentStepHandler {
       ? await context.sandbox.readFile('TASKS.md')
       : '';
 
+    const repoMapSection =
+      context.repoMap !== undefined &&
+      context.repoMap.trim().length > 0 &&
+      !context.repoMap.includes('(empty workspace)')
+        ? `\n### Compact Repo Map (Existing Workspace)\n${context.repoMap}`
+        : '';
+
     const userPrompt = [
       `Project: ${context.project.title}`,
       '',
@@ -51,6 +63,13 @@ export class ArchitectAgent implements AgentStepHandler {
       briefContent,
       specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
       tasksContent.length > 0 ? `\n### TASKS.md\n${tasksContent}` : '',
+      repoMapSection,
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
@@ -58,6 +77,7 @@ export class ArchitectAgent implements AgentStepHandler {
       '  "requiresDatabase": true | false,',
       '  "sqlFilePath": "db/migrations/001_init.sql",',
       '  "sqlContent": "<valid SQLite/PostgreSQL CREATE TABLE migration when requiresDatabase is true, otherwise empty string>",',
+      '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
       '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
       '}',
       'Do not write application source code files.',
@@ -131,6 +151,16 @@ export class ArchitectAgent implements AgentStepHandler {
     }
 
     await context.sandbox.writeMarkdown('ARCHITECTURE.md', architectureMarkdown);
+
+    const parsedContract =
+      parsed !== null && 'apiContract' in parsed
+        ? validateAndNormalizeApiContract(parsed.apiContract)
+        : null;
+    if (parsedContract !== null) {
+      await saveApiContract(context.sandbox, parsedContract);
+    } else {
+      await ensureApiContractFromArchitecture(context.sandbox, architectureMarkdown);
+    }
 
     const defaultSummary =
       writtenSqlPath !== null

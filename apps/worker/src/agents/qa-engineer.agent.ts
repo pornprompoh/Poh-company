@@ -1,9 +1,17 @@
+import { loadApiContract } from '../contracts/contract-loader.js';
+import type { ApiContract } from '../contracts/contract-schemas.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
+import { verifyContractEndpoints } from '../verification/contract-verifier.js';
+import {
+  parseSmartErrors,
+  type FailedStage,
+  type SmartErrorReport,
+} from '../verification/smart-error-parser.js';
 import {
   buildTargetedDiagnosticHint,
   listWorkspaceTreeSummary,
@@ -156,7 +164,9 @@ export class QaEngineerAgent implements AgentStepHandler {
     let buildFailed = false;
     let testFailed = false;
     let devServerFailed = false;
+    let contractHttpFailed = false;
     let rootReturned404 = false;
+    let loadedApiContract: ApiContract | null = null;
 
     // ------------------------------------------------------------------------
     // Gate 1: Build Verification (terminal_whitelist)
@@ -270,6 +280,36 @@ export class QaEngineerAgent implements AgentStepHandler {
           failureExcerpts.push(`### Dev Server Probe Failure\n${probeDetail}`);
           gates.push({ name: 'Dev Server', status: 'fail', detail: probeDetail });
         }
+
+        // Gate 4: Live API_CONTRACT.json Endpoint Probes (while Dev Server is running)
+        const apiContract = await loadApiContract(context.sandbox);
+        loadedApiContract = apiContract;
+        if (apiContract !== null) {
+          const contractProbe = await verifyContractEndpoints(proc.url, apiContract);
+          if (contractProbe.checkedCount > 0) {
+            rawLogs.push(
+              `[GATE 4: API CONTRACT] ${contractProbe.summary}\n${contractProbe.results.map((r) => `- ${r.detail}`).join('\n')}`,
+            );
+            if (contractProbe.passed) {
+              gates.push({
+                name: 'API Contract',
+                status: 'pass',
+                detail: contractProbe.summary,
+              });
+            } else {
+              devServerFailed = true;
+              contractHttpFailed = true;
+              failureExcerpts.push(
+                `### API Contract Endpoint Failures\n${contractProbe.failures.map((f) => `- ${f.detail}`).join('\n')}`,
+              );
+              gates.push({
+                name: 'API Contract',
+                status: 'fail',
+                detail: contractProbe.summary,
+              });
+            }
+          }
+        }
       } catch (error: unknown) {
         devServerFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
@@ -326,6 +366,25 @@ export class QaEngineerAgent implements AgentStepHandler {
         ? buildTargetedDiagnosticHint(combinedFailureText, workspaceTree.allFiles)
         : '';
 
+    let smartErrorReport: SmartErrorReport | null = null;
+    if (!overallPassed) {
+      const apiContractForRouting = loadedApiContract ?? (await loadApiContract(context.sandbox));
+      const failedStage: FailedStage = contractHttpFailed
+        ? 'contract_http'
+        : devServerFailed
+          ? 'dev_server'
+          : testFailed
+            ? 'test'
+            : 'build';
+      smartErrorReport = await parseSmartErrors({
+        rawOutput: combinedFailureText.length > 0 ? combinedFailureText : rawLogs.join('\n\n'),
+        workspaceDir: context.sandbox.projectRoot,
+        sandbox: context.sandbox,
+        apiContract: apiContractForRouting,
+        failedStage,
+      });
+    }
+
     await context.hybridContext.writeRawLog(context.sandbox, {
       projectId: context.project.id,
       nodeId: context.node.id,
@@ -343,6 +402,7 @@ export class QaEngineerAgent implements AgentStepHandler {
       '',
       '## Verification Gates',
       ...gates.map((gate) => `- **${gate.name}** [${gate.status.toUpperCase()}]: ${gate.detail}`),
+      ...(!overallPassed && smartErrorReport !== null ? ['', smartErrorReport.retryBrief] : []),
       ...(!overallPassed && diagnosticHints.length > 0
         ? ['', '## Root-Cause Diagnosis & Fix Hints', diagnosticHints]
         : []),
@@ -355,6 +415,14 @@ export class QaEngineerAgent implements AgentStepHandler {
               : '- HTML Entry Files: *(none found in workspace)*',
             workspaceTree.treeText,
           ]
+        : []),
+      ...(!overallPassed && context.repoMap !== undefined && context.repoMap.trim().length > 0
+        ? ['', '## Compact Repo Map', context.repoMap]
+        : []),
+      ...(!overallPassed &&
+      context.contractContext !== undefined &&
+      context.contractContext.trim().length > 0
+        ? ['', '## Machine-Readable Contracts', context.contractContext]
         : []),
       ...(!overallPassed && failureExcerpts.length > 0
         ? ['', '## Detailed Failure Output', combinedFailureText]
@@ -391,6 +459,11 @@ export class QaEngineerAgent implements AgentStepHandler {
       workspaceTree.htmlFiles.length === 0;
     const missingSpec = !(await context.sandbox.exists('SPEC.md'));
 
+    const smartTargetNodeId =
+      smartErrorReport !== null && availableNodeIds.has(smartErrorReport.targetRole)
+        ? smartErrorReport.targetRole
+        : undefined;
+
     const retryTargetNodeId = workspaceIntegrityFailed
       ? missingSpec && availableNodeIds.has('ceo_manager')
         ? 'ceo_manager'
@@ -401,24 +474,39 @@ export class QaEngineerAgent implements AgentStepHandler {
             : undefined
       : missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
         ? 'frontend_dev'
-        : testOrServerFailed && availableNodeIds.has('backend_dev')
-          ? 'backend_dev'
-          : buildFailed && availableNodeIds.has('frontend_dev')
-            ? 'frontend_dev'
-            : availableNodeIds.has('ceo_manager')
-              ? 'ceo_manager'
-              : undefined;
+        : smartTargetNodeId !== undefined
+          ? smartTargetNodeId
+          : testOrServerFailed && availableNodeIds.has('backend_dev')
+            ? 'backend_dev'
+            : buildFailed && availableNodeIds.has('frontend_dev')
+              ? 'frontend_dev'
+              : availableNodeIds.has('ceo_manager')
+                ? 'ceo_manager'
+                : undefined;
 
     const failedSummary = gates
       .filter((g) => g.status === 'fail')
       .map((g) => `${g.name} failed (${g.detail})`)
       .join('; ');
+    const smartDiagHeadline =
+      smartErrorReport !== null && smartErrorReport.diagnostics[0] !== undefined
+        ? ` [${smartErrorReport.primaryCategory}${
+            smartErrorReport.diagnostics[0].file !== undefined
+              ? ` @ ${smartErrorReport.diagnostics[0].file}${
+                  smartErrorReport.diagnostics[0].line !== undefined
+                    ? `:${smartErrorReport.diagnostics[0].line}`
+                    : ''
+                }`
+              : ''
+          }]`
+        : '';
 
     return {
       decision: 'retry',
       ...(retryTargetNodeId !== undefined ? { retryTargetNodeId } : {}),
+      ...(smartErrorReport !== null ? { smartDiagnostics: smartErrorReport.diagnostics } : {}),
       errorFingerprint: normalizeErrorFingerprint(failedSummary),
-      summary: `QA failed: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
+      summary: `QA failed${smartDiagHeadline}: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
       stepStatus: 'retry',
     };
   }

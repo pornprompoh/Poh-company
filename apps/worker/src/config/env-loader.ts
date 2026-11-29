@@ -7,6 +7,7 @@ import {
   DEFAULT_WORKSPACE_LAYOUT,
   type WorkspaceLayout,
 } from './workspace-path.js';
+import type { ModelTieringMode } from '../llm/model-tier-router.js';
 
 const DEFAULT_WINDOWS_WORKSPACE_ROOT = 'D:\\poh-company';
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
@@ -24,6 +25,7 @@ const DEFAULT_WORKER_MAX_CONCURRENCY = 1;
 const MIN_WORKER_MAX_CONCURRENCY = 1;
 const MAX_WORKER_MAX_CONCURRENCY = 3;
 const DEFAULT_CLOUDFLARE_TUNNEL_ENABLED = false;
+const DEFAULT_MODEL_TIERING_MODE: ModelTieringMode = 'auto';
 
 export type GitHubRepoMode = 'auto_create' | 'single_repo';
 
@@ -72,6 +74,7 @@ export interface WorkerEnvConfig {
   readonly groqApiKey?: string;
   readonly llmModels: LlmModelOverrides;
   readonly llmRequestTimeoutMs: number;
+  readonly modelTieringMode: ModelTieringMode;
   readonly github: GitHubReleaseConfig;
   readonly discordWebhookUrl?: string;
   readonly maxConcurrency: number;
@@ -250,6 +253,19 @@ function parseWorkspaceLayout(rawValue: string | undefined): WorkspaceLayout {
   );
 }
 
+function parseModelTieringMode(rawValue: string | undefined): ModelTieringMode {
+  if (rawValue === undefined) {
+    return DEFAULT_MODEL_TIERING_MODE;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'auto' || normalized === 'strict_agent_config') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid environment variable MODEL_TIERING_MODE="${rawValue}". Expected "auto" or "strict_agent_config".`,
+  );
+}
+
 function resolveDefaultWorkspaceRoot(repoRootDir: string): string {
   if (process.platform === 'win32') {
     return DEFAULT_WINDOWS_WORKSPACE_ROOT;
@@ -312,6 +328,7 @@ export function loadEnv(): WorkerEnvConfig {
     DEFAULT_LLM_REQUEST_TIMEOUT_MS,
     MIN_LLM_REQUEST_TIMEOUT_MS,
   );
+  const modelTieringMode = parseModelTieringMode(readTrimmedEnv('MODEL_TIERING_MODE'));
 
   const geminiApiKey = readTrimmedEnv('GEMINI_API_KEY');
   const groqApiKey = readTrimmedEnv('GROQ_API_KEY');
@@ -382,6 +399,7 @@ export function loadEnv(): WorkerEnvConfig {
     ...(groqApiKey !== undefined ? { groqApiKey } : {}),
     llmModels,
     llmRequestTimeoutMs,
+    modelTieringMode,
     github,
     ...(discordWebhookUrl !== undefined ? { discordWebhookUrl } : {}),
     maxConcurrency,

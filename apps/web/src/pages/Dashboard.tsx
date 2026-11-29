@@ -23,7 +23,7 @@ export function Dashboard() {
     totalProjectsCount,
     loading: overviewLoading,
     error: overviewError,
-  } = useDashboardOverview();
+  } = useDashboardOverview({ isVisitor });
 
   const onlineCount = workers.filter((worker) => worker.effectiveStatus === 'online').length;
   const hasMultipleCompanies = companySummaries.length > 1;
@@ -71,7 +71,7 @@ export function Dashboard() {
                   )}
                 >
                   {companySummaries.map((summary) => (
-                    <CompanyOverviewCard key={summary.company.id} summary={summary} />
+                    <CompanyOverviewCard key={summary.company.id} summary={summary} isVisitor />
                   ))}
                 </div>
               )}

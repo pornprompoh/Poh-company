@@ -5,9 +5,14 @@ import type {
   CompanyAgent,
   Project,
   ProjectStatus,
+  PublicCompanySummary,
 } from '@poh-company/shared';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
+
+export interface UseDashboardOverviewOptions {
+  readonly isVisitor?: boolean;
+}
 
 export type DashboardCompanyItem = Pick<Company, 'id' | 'slug' | 'name' | 'domain_type'>;
 export type DashboardAgentItem = Pick<Agent, 'id' | 'name' | 'role_key' | 'sprite_config'>;
@@ -159,8 +164,43 @@ function sortProjectsByUpdatedDesc(
   return [...list].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
 }
 
-export function useDashboardOverview(): UseDashboardOverviewResult {
+function parsePublicCompanyRow(row: unknown): PublicCompanySummary | null {
+  if (!isRecord(row)) {
+    return null;
+  }
+  const { id, name, slug, domain_type, updated_at, agent_count, agent_accent_colors } = row;
+  if (
+    typeof id !== 'string' ||
+    typeof name !== 'string' ||
+    typeof slug !== 'string' ||
+    typeof domain_type !== 'string'
+  ) {
+    return null;
+  }
+
+  const parsedColors = Array.isArray(agent_accent_colors)
+    ? agent_accent_colors.filter(
+        (color): color is string => typeof color === 'string' && color.trim().length > 0,
+      )
+    : [];
+
+  return {
+    id,
+    name,
+    slug,
+    domain_type,
+    updated_at: typeof updated_at === 'string' ? updated_at : new Date().toISOString(),
+    agent_count: typeof agent_count === 'number' && Number.isFinite(agent_count) ? agent_count : 0,
+    agent_accent_colors: parsedColors,
+  };
+}
+
+export function useDashboardOverview(
+  options?: UseDashboardOverviewOptions,
+): UseDashboardOverviewResult {
+  const isVisitor = options?.isVisitor === true;
   const instanceId = useId();
+  const [publicCompanies, setPublicCompanies] = useState<PublicCompanySummary[]>([]);
   const [companies, setCompanies] = useState<DashboardCompanyItem[]>([]);
   const [agents, setAgents] = useState<DashboardAgentItem[]>([]);
   const [companyAgents, setCompanyAgents] = useState<DashboardCompanyAgentItem[]>([]);
@@ -171,6 +211,44 @@ export function useDashboardOverview(): UseDashboardOverviewResult {
   useEffect(() => {
     const supabase = getSupabaseClient();
     let active = true;
+
+    if (isVisitor) {
+      setCompanies([]);
+      setAgents([]);
+      setCompanyAgents([]);
+      setProjects([]);
+      setLoading(true);
+
+      const loadPublicDirectory = async (): Promise<void> => {
+        const { data, error: rpcError } = await supabase.rpc('get_public_companies');
+
+        if (!active) {
+          return;
+        }
+
+        if (rpcError !== null) {
+          setError(rpcError.message);
+          setLoading(false);
+          return;
+        }
+
+        const parsed = Array.isArray(data)
+          ? data
+              .map((row: unknown) => parsePublicCompanyRow(row))
+              .filter((item): item is PublicCompanySummary => item !== null)
+          : [];
+
+        setPublicCompanies(parsed);
+        setError(null);
+        setLoading(false);
+      };
+
+      void loadPublicDirectory();
+
+      return () => {
+        active = false;
+      };
+    }
 
     const loadOverview = async (): Promise<void> => {
       const [companiesRes, agentsRes, companyAgentsRes, projectsRes] = await Promise.all([
@@ -297,9 +375,29 @@ export function useDashboardOverview(): UseDashboardOverviewResult {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [instanceId]);
+  }, [instanceId, isVisitor]);
 
   const companySummaries = useMemo<readonly CompanyOverviewSummary[]>(() => {
+    if (isVisitor) {
+      return publicCompanies.map((item) => ({
+        company: {
+          id: item.id,
+          slug: item.slug,
+          name: item.name,
+          domain_type: item.domain_type,
+        },
+        agentCount: item.agent_count,
+        agentAccentColors: item.agent_accent_colors,
+        runningCount: 0,
+        queuedCount: 0,
+        doneCount: 0,
+        pausedCount: 0,
+        failedCount: 0,
+        totalProjects: 0,
+        lastActivityAt: item.updated_at,
+      }));
+    }
+
     const agentColorById = new Map<string, string>();
     for (const agent of agents) {
       const color =
@@ -362,7 +460,7 @@ export function useDashboardOverview(): UseDashboardOverviewResult {
         lastActivityAt,
       };
     });
-  }, [companies, agents, companyAgents, projects]);
+  }, [isVisitor, publicCompanies, companies, agents, companyAgents, projects]);
 
   const recentProjects = useMemo<readonly RecentProjectSummary[]>(() => {
     const companyById = new Map<string, DashboardCompanyItem>();

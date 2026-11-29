@@ -1,5 +1,7 @@
 import { SCREENSHOT_POLICY, type ScreenshotViewport } from '@poh-company/shared';
 import sharp from 'sharp';
+import type { ViewportDomSnapshot } from '../verification/layout-audit-evaluator.js';
+import { collectViewportDomSnapshotFromPage } from '../verification/playwright-layout-auditor.js';
 
 const DEFAULT_WEBP_QUALITY = 78;
 const FALLBACK_WEBP_QUALITY = 60;
@@ -34,6 +36,7 @@ export interface ViewportCaptureResult {
   readonly pageErrors: readonly string[];
   readonly failedRequests: readonly FailedNetworkRequest[];
   readonly domHealth: DomHealthSnapshot;
+  readonly auditSnapshot?: ViewportDomSnapshot;
 }
 
 export interface DomFallbackIssue {
@@ -282,6 +285,16 @@ export class PlaywrightQaTool {
             };
           });
 
+          const auditSnapshot = await collectViewportDomSnapshotFromPage(page, {
+            viewport,
+            width: dims.width,
+            height: dims.height,
+            targetUrl,
+            pageErrors,
+            consoleErrors,
+            failedRequests,
+          });
+
           const captureHeight = Math.min(
             Math.max(domHealth.renderedHeight, dims.height),
             MAX_CAPTURE_HEIGHT_PX,
@@ -310,6 +323,7 @@ export class PlaywrightQaTool {
             pageErrors,
             failedRequests,
             domHealth,
+            auditSnapshot,
           });
         } finally {
           await context.close();

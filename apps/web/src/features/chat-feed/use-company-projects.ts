@@ -193,18 +193,25 @@ export function buildCleanProjectSlug(
   return `${base}-${suffix}`;
 }
 
+export interface UseCompanyProjectsOptions {
+  readonly enabled?: boolean;
+}
+
 export function useCompanyProjects(
   companyId: string | undefined,
   requestedByEmail?: string,
+  options?: UseCompanyProjectsOptions,
 ): UseCompanyProjectsResult {
+  const enabled = options?.enabled !== false;
   const [entries, setEntries] = useState<StoredProjectEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (companyId === undefined || companyId.length === 0) {
+    if (!enabled || companyId === undefined || companyId.length === 0) {
       setEntries([]);
       setLoading(false);
+      setError(null);
       return;
     }
 
@@ -294,7 +301,7 @@ export function useCompanyProjects(
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [companyId]);
+  }, [companyId, enabled]);
 
   const sendWorkerControlBroadcast = useCallback(
     (project: Project, command: WorkerControlCommand): void => {
@@ -387,42 +394,48 @@ export function useCompanyProjects(
     [companyId, entries],
   );
 
-  const submitRevision = useCallback(async (input: SubmitRevisionInput): Promise<boolean> => {
-    const cleanPrompt = input.revisionPrompt.trim();
-    if (cleanPrompt.length === 0) {
-      return false;
-    }
+  const submitRevision = useCallback(
+    async (input: SubmitRevisionInput): Promise<boolean> => {
+      const cleanPrompt = input.revisionPrompt.trim();
+      if (cleanPrompt.length === 0) {
+        return false;
+      }
 
-    setError(null);
-    const supabase = getSupabaseClient();
-    const { data, error: updateError } = await supabase
-      .from('projects')
-      .update({
-        prompt: cleanPrompt,
-        status: 'queued',
-        current_node_id: null,
-        retry_count: 0,
-      })
-      .eq('id', input.projectId)
-      .select(PROJECT_SELECT_COLUMNS)
-      .single();
+      setError(null);
+      const supabase = getSupabaseClient();
+      const { data, error: updateError } = await supabase
+        .from('projects')
+        .update({
+          prompt: cleanPrompt,
+          status: 'queued',
+          worker_id: null,
+          current_node_id: null,
+          retry_count: 0,
+        })
+        .eq('id', input.projectId)
+        .select(PROJECT_SELECT_COLUMNS)
+        .single();
 
-    if (updateError) {
-      setError(updateError.message);
-      return false;
-    }
+      if (updateError) {
+        setError(updateError.message);
+        return false;
+      }
 
-    const updated = parseProjectEntry(data);
-    if (updated !== null) {
-      setEntries((prev) => [
-        updated,
-        ...prev.filter((item) => item.project.id !== updated.project.id),
-      ]);
-    }
+      const updated = parseProjectEntry(data);
+      if (updated !== null) {
+        setEntries((prev) => [
+          updated,
+          ...prev.filter((item) => item.project.id !== updated.project.id),
+        ]);
+        // Wake worker immediately, clear any lingering paused flag, and supersede any winding-down run
+        sendWorkerControlBroadcast(updated.project, 'resume');
+      }
 
-    void soundFxController.play('task:queued');
-    return true;
-  }, []);
+      void soundFxController.play('task:queued');
+      return true;
+    },
+    [sendWorkerControlBroadcast],
+  );
 
   const pauseProject = useCallback(
     async (project: Project): Promise<boolean> => {
@@ -458,8 +471,8 @@ export function useCompanyProjects(
       setError(null);
       const shouldResetRetries = project.retry_count >= LOOP_GUARDRAILS.defaultMaxRetries;
       const updatePayload = shouldResetRetries
-        ? { status: 'queued' as const, retry_count: 0 }
-        : { status: 'queued' as const };
+        ? { status: 'queued' as const, worker_id: null, retry_count: 0 }
+        : { status: 'queued' as const, worker_id: null };
       const supabase = getSupabaseClient();
       const { error: updateError } = await supabase
         .from('projects')

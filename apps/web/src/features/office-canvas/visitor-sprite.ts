@@ -52,20 +52,22 @@ export class VisitorSprite implements ControllableEntity {
   public readonly id: string;
   public readonly kind = 'visitor' as const;
   public readonly displayName: string;
-  public readonly accentColorHex: string;
-  public readonly avatarSrc: string;
-  public readonly skinKey: VisitorSkinKey;
+  public accentColorHex: string;
+  public avatarSrc: string;
+  public skinKey: VisitorSkinKey;
   public readonly container: Container;
   public readonly labelContainer: Container;
 
   private readonly spawnPosition: DeskPosition;
-  private readonly accentColor: number;
+  private readonly characterAnchor: OfficeAnchor;
   private readonly isRemote: boolean;
   private readonly bodyLayer: Container;
   private readonly ringLayer: Graphics;
-  private readonly pixelSprite: Sprite | null;
-  private readonly fallbackBody: Graphics | null;
-  private readonly textures: LoadedVisitorTextures | null;
+  private accentColor: number;
+  private pixelSprite: Sprite | null;
+  private fallbackBody: Graphics | null;
+  private textures: LoadedVisitorTextures | null;
+  private destroyed = false;
 
   private currentGridPos: DeskPosition;
   private facingDir: 1 | -1 = 1;
@@ -88,6 +90,7 @@ export class VisitorSprite implements ControllableEntity {
     this.avatarSrc = getVisitorAssetPaths(options.skinKey).idle;
     this.spawnPosition = { ...options.spawnPosition };
     this.currentGridPos = { ...options.spawnPosition };
+    this.characterAnchor = options.characterAnchor ?? DEFAULT_CHARACTER_ANCHOR;
     this.textures = options.textures;
 
     this.container = new Container();
@@ -110,19 +113,15 @@ export class VisitorSprite implements ControllableEntity {
     }
 
     this.bodyLayer = new Container();
-    const anchor = options.characterAnchor ?? DEFAULT_CHARACTER_ANCHOR;
-    if (options.textures?.idle !== null && options.textures?.idle !== undefined) {
-      const sp = new Sprite(options.textures.idle);
-      sp.anchor.set(anchor.x, anchor.y);
-      this.bodyLayer.addChild(sp);
-      this.pixelSprite = sp;
-      this.fallbackBody = null;
+    this.pixelSprite = null;
+    this.fallbackBody = null;
+    if (options.textures !== null && options.textures.idle !== null) {
+      this.mountPixelSprite(options.textures);
     } else {
       const g = new Graphics();
       g.roundRect(-8, -32, 16, 20, 4).fill({ color: this.accentColor });
       g.circle(0, -40, 8).fill({ color: 0xf3c6a5 });
       this.bodyLayer.addChild(g);
-      this.pixelSprite = null;
       this.fallbackBody = g;
     }
     this.container.addChild(this.bodyLayer);
@@ -196,6 +195,68 @@ export class VisitorSprite implements ControllableEntity {
     this.labelContainer.visible = visible;
   }
 
+  /**
+   * Hydrates or hot-swaps pixel-art visitor textures after async loading or skin sync.
+   * Immediately removes any fallback placeholder graphics and preserves facing/warp scale.
+   */
+  public applyTextures(textures: LoadedVisitorTextures): void {
+    if (this.destroyed || textures.idle === null) {
+      return;
+    }
+
+    const skinChanged = this.skinKey !== textures.skinKey;
+    this.skinKey = textures.skinKey;
+    this.accentColorHex = VISITOR_SKIN_ACCENTS[textures.skinKey] ?? '#38bdf8';
+    this.accentColor = parseCssHexToNumber(this.accentColorHex, 0x38bdf8);
+    this.avatarSrc = getVisitorAssetPaths(textures.skinKey).idle;
+    this.textures = textures;
+
+    textures.idle.source.scaleMode = 'nearest';
+    if (textures.walk !== null) {
+      textures.walk.source.scaleMode = 'nearest';
+    }
+
+    if (this.fallbackBody !== null) {
+      this.fallbackBody.removeFromParent();
+      this.fallbackBody.destroy();
+      this.fallbackBody = null;
+    }
+
+    this.mountPixelSprite(textures);
+    this.syncTexture();
+    this.applyBodyTransform(0);
+
+    if (skinChanged) {
+      this.rebuildNamePill();
+    }
+  }
+
+  private mountPixelSprite(textures: LoadedVisitorTextures): void {
+    if (textures.idle === null) {
+      return;
+    }
+    textures.idle.source.scaleMode = 'nearest';
+    if (textures.walk !== null) {
+      textures.walk.source.scaleMode = 'nearest';
+    }
+    if (this.pixelSprite === null) {
+      const sp = new Sprite(textures.idle);
+      sp.anchor.set(this.characterAnchor.x, this.characterAnchor.y);
+      this.bodyLayer.addChild(sp);
+      this.pixelSprite = sp;
+    } else {
+      this.pixelSprite.texture = textures.idle;
+      this.pixelSprite.anchor.set(this.characterAnchor.x, this.characterAnchor.y);
+    }
+  }
+
+  private rebuildNamePill(): void {
+    this.labelContainer
+      .removeChildren()
+      .forEach((child) => child.destroy({ children: true, texture: false, textureSource: false }));
+    this.buildNamePill();
+  }
+
   public tick(deltaSec: number): void {
     this.elapsedSec += deltaSec;
 
@@ -219,6 +280,10 @@ export class VisitorSprite implements ControllableEntity {
   }
 
   public destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
     this.container.removeFromParent();
     this.container.destroy({ children: true, texture: false, textureSource: false });
     this.labelContainer.removeFromParent();
