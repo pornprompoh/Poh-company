@@ -1,9 +1,11 @@
+import { loadApiContract } from '../contracts/contract-loader.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
+import { verifyContractEndpoints } from '../verification/contract-verifier.js';
 import {
   buildTargetedDiagnosticHint,
   listWorkspaceTreeSummary,
@@ -270,6 +272,34 @@ export class QaEngineerAgent implements AgentStepHandler {
           failureExcerpts.push(`### Dev Server Probe Failure\n${probeDetail}`);
           gates.push({ name: 'Dev Server', status: 'fail', detail: probeDetail });
         }
+
+        // Gate 4: Live API_CONTRACT.json Endpoint Probes (while Dev Server is running)
+        const apiContract = await loadApiContract(context.sandbox);
+        if (apiContract !== null) {
+          const contractProbe = await verifyContractEndpoints(proc.url, apiContract);
+          if (contractProbe.checkedCount > 0) {
+            rawLogs.push(
+              `[GATE 4: API CONTRACT] ${contractProbe.summary}\n${contractProbe.results.map((r) => `- ${r.detail}`).join('\n')}`,
+            );
+            if (contractProbe.passed) {
+              gates.push({
+                name: 'API Contract',
+                status: 'pass',
+                detail: contractProbe.summary,
+              });
+            } else {
+              devServerFailed = true;
+              failureExcerpts.push(
+                `### API Contract Endpoint Failures\n${contractProbe.failures.map((f) => `- ${f.detail}`).join('\n')}`,
+              );
+              gates.push({
+                name: 'API Contract',
+                status: 'fail',
+                detail: contractProbe.summary,
+              });
+            }
+          }
+        }
       } catch (error: unknown) {
         devServerFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
@@ -358,6 +388,11 @@ export class QaEngineerAgent implements AgentStepHandler {
         : []),
       ...(!overallPassed && context.repoMap !== undefined && context.repoMap.trim().length > 0
         ? ['', '## Compact Repo Map', context.repoMap]
+        : []),
+      ...(!overallPassed &&
+      context.contractContext !== undefined &&
+      context.contractContext.trim().length > 0
+        ? ['', '## Machine-Readable Contracts', context.contractContext]
         : []),
       ...(!overallPassed && failureExcerpts.length > 0
         ? ['', '## Detailed Failure Output', combinedFailureText]

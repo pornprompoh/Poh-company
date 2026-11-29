@@ -666,4 +666,301 @@ describe('Phase 3 Step 3.3 — Visual QA, WebP Storage Cleaner & Visual Reviewer
     assert.equal(result.nextNodeId, 'devops_release');
     assert.ok(result.summary.includes('advisory notes'));
   });
+
+  it('Step 6.2: VisualReviewerAgent fails fast on deterministic DESIGN_TOKENS font-size violation without calling Gemini Vision', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'visual-det-fail',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'DESIGN_TOKENS.json',
+      JSON.stringify({
+        version: 1,
+        typography: { headingDesktopPx: 72, headingMobilePx: 48, bodyPx: 16 },
+        layout: { centered: true, allowHorizontalOverflow: false },
+      }),
+    );
+    await sandbox.writeFile('public/index.html', '<!doctype html><html><body><h1>Hi</h1></body></html>');
+
+    const pngBuffer = await createTinyPngBuffer();
+    const browserLauncher = async (): Promise<PlaywrightBrowserLike> => ({
+      async newContext({ viewport }) {
+        return {
+          async newPage() {
+            return {
+              on() {
+                return;
+              },
+              async goto() {
+                return null;
+              },
+              async evaluate<T>() {
+                // Return rich audit metrics where 390px h1 is 72px instead of expected 48px!
+                const headingWidth = 140;
+                const left = (viewport.width - headingWidth) / 2;
+                return {
+                  hasVisibleContent: true,
+                  hasHorizontalOverflow: false,
+                  brokenImagesCount: 0,
+                  interactiveElementsCount: 1,
+                  title: 'Det Fail',
+                  renderedHeight: viewport.height,
+                  scrollWidth: viewport.width,
+                  scrollHeight: viewport.height,
+                  visibleTextLength: 2,
+                  visibleTextSample: 'Hi',
+                  hasVisibleGraphic: false,
+                  bodyFontSizePx: 16,
+                  bodyColor: 'rgb(255, 255, 255)',
+                  bodyBackgroundColor: 'rgb(9, 9, 11)',
+                  primaryHeading: {
+                    selector: 'h1',
+                    tag: 'h1',
+                    text: 'Hi',
+                    rect: { left, top: 100, right: left + headingWidth, bottom: 172, width: headingWidth, height: 72 },
+                    fontSizePx: 72,
+                    color: 'rgb(255, 255, 255)',
+                    backgroundColor: 'rgba(0, 0, 0, 0)',
+                    textAlign: 'center',
+                    visible: true,
+                    domPath: '0/0/0',
+                  },
+                  primaryContainer: null,
+                  overflowingElements: [],
+                  interactiveElements: [],
+                } as T;
+              },
+              async screenshot() {
+                return pngBuffer;
+              },
+            };
+          },
+          async close() {
+            return;
+          },
+        };
+      },
+      async close() {
+        return;
+      },
+    });
+
+    let visionFetchCalls = 0;
+    const mockFetchSpy: typeof fetch = async () => {
+      visionFetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    };
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: { gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 } },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetchSpy,
+    });
+
+    const { cleaner } = createMockStorageCleaner();
+    const project: Project = {
+      id: 'proj-det-fail',
+      company_id: VISUAL_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'visual-det-fail',
+      title: 'Deterministic Fail App',
+      prompt: 'Render centered Hi',
+      status: 'running',
+      current_node_id: 'visual_reviewer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const result = await new VisualReviewerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project,
+      company: VISUAL_COMPANY,
+      node: VISUAL_COMPANY.workflow_graph.nodes[1]!,
+      agent: VISUAL_AGENT,
+      roleKey: 'visual_reviewer',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter,
+      processManager,
+      playwrightQaTool: new PlaywrightQaTool({ browserLauncher }),
+      storageCleanerTool: cleaner,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'retry');
+    assert.equal(result.retryTargetNodeId, 'frontend_dev');
+    assert.equal(visionFetchCalls, 0); // Gemini Vision quota completely spared!
+    const report = await sandbox.readFile('VISUAL_REPORT.md');
+    assert.ok(report.includes('actual=72px'));
+    assert.ok(report.includes('expected=48px'));
+  });
+
+  it('Step 6.2: VisualReviewerAgent passes with full deterministic metrics when layout passes and Gemini Vision is on 429 cooldown', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'visual-det-pass-cooldown',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'DESIGN_TOKENS.json',
+      JSON.stringify({
+        version: 1,
+        typography: { headingDesktopPx: 72, headingMobilePx: 48, bodyPx: 16 },
+        layout: { centered: true, allowHorizontalOverflow: false },
+      }),
+    );
+    await sandbox.writeFile('public/index.html', '<!doctype html><html><body><h1>Hi</h1></body></html>');
+
+    const pngBuffer = await createTinyPngBuffer();
+    const browserLauncher = async (): Promise<PlaywrightBrowserLike> => ({
+      async newContext({ viewport }) {
+        return {
+          async newPage() {
+            return {
+              on() {
+                return;
+              },
+              async goto() {
+                return null;
+              },
+              async evaluate<T>() {
+                const px = viewport.width === 390 ? 48 : 72;
+                const headingWidth = 140;
+                const left = (viewport.width - headingWidth) / 2;
+                return {
+                  hasVisibleContent: true,
+                  hasHorizontalOverflow: false,
+                  brokenImagesCount: 0,
+                  interactiveElementsCount: 1,
+                  title: 'Det Pass',
+                  renderedHeight: viewport.height,
+                  scrollWidth: viewport.width,
+                  scrollHeight: viewport.height,
+                  visibleTextLength: 2,
+                  visibleTextSample: 'Hi',
+                  hasVisibleGraphic: false,
+                  bodyFontSizePx: 16,
+                  bodyColor: 'rgb(255, 255, 255)',
+                  bodyBackgroundColor: 'rgb(9, 9, 11)',
+                  primaryHeading: {
+                    selector: 'h1',
+                    tag: 'h1',
+                    text: 'Hi',
+                    rect: { left, top: 100, right: left + headingWidth, bottom: 100 + px, width: headingWidth, height: px },
+                    fontSizePx: px,
+                    color: 'rgb(255, 255, 255)',
+                    backgroundColor: 'rgba(0, 0, 0, 0)',
+                    textAlign: 'center',
+                    visible: true,
+                    domPath: '0/0/0',
+                  },
+                  primaryContainer: null,
+                  overflowingElements: [],
+                  interactiveElements: [],
+                } as T;
+              },
+              async screenshot() {
+                return pngBuffer;
+              },
+            };
+          },
+          async close() {
+            return;
+          },
+        };
+      },
+      async close() {
+        return;
+      },
+    });
+
+    const mockFetch429: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'RESOURCE_EXHAUSTED' } }), { status: 429 });
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: { gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 60_000 } },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetch429,
+    });
+
+    const { cleaner } = createMockStorageCleaner();
+    const project: Project = {
+      id: 'proj-det-pass',
+      company_id: VISUAL_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'visual-det-pass-cooldown',
+      title: 'Deterministic Pass Cooldown App',
+      prompt: 'Render centered Hi',
+      status: 'running',
+      current_node_id: 'visual_reviewer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const result = await new VisualReviewerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project,
+      company: VISUAL_COMPANY,
+      node: VISUAL_COMPANY.workflow_graph.nodes[1]!,
+      agent: VISUAL_AGENT,
+      roleKey: 'visual_reviewer',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter,
+      processManager,
+      playwrightQaTool: new PlaywrightQaTool({ browserLauncher }),
+      storageCleanerTool: cleaner,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'devops_release');
+    assert.ok(result.summary.includes('1440px'));
+    assert.ok(result.summary.includes('390px'));
+    assert.ok(result.summary.includes('h1=72px'));
+    assert.ok(result.summary.includes('h1=48px'));
+    const report = await sandbox.readFile('VISUAL_REPORT.md');
+    assert.ok(report.includes('**PASS**'));
+  });
 });

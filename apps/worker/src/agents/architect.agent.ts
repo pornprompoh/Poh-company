@@ -1,3 +1,8 @@
+import {
+  ensureApiContractFromArchitecture,
+  saveApiContract,
+} from '../contracts/contract-loader.js';
+import { validateAndNormalizeApiContract } from '../contracts/contract-schemas.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -66,6 +71,7 @@ export class ArchitectAgent implements AgentStepHandler {
       '  "requiresDatabase": true | false,',
       '  "sqlFilePath": "db/migrations/001_init.sql",',
       '  "sqlContent": "<valid SQLite/PostgreSQL CREATE TABLE migration when requiresDatabase is true, otherwise empty string>",',
+      '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
       '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
       '}',
       'Do not write application source code files.',
@@ -139,6 +145,16 @@ export class ArchitectAgent implements AgentStepHandler {
     }
 
     await context.sandbox.writeMarkdown('ARCHITECTURE.md', architectureMarkdown);
+
+    const parsedContract =
+      parsed !== null && 'apiContract' in parsed
+        ? validateAndNormalizeApiContract(parsed.apiContract)
+        : null;
+    if (parsedContract !== null) {
+      await saveApiContract(context.sandbox, parsedContract);
+    } else {
+      await ensureApiContractFromArchitecture(context.sandbox, architectureMarkdown);
+    }
 
     const defaultSummary =
       writtenSqlPath !== null

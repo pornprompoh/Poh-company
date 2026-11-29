@@ -7,7 +7,9 @@ import {
   stripJsComments,
   type ExtractedExportInfo,
 } from '../context/repo-map-builder.js';
+import { loadApiContract } from '../contracts/contract-loader.js';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
+import { verifyApiContractStatic } from './contract-verifier.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,6 +40,7 @@ export interface SelfCheckResult {
 
 export interface RunDevSelfCheckOptions {
   readonly touchedFiles?: readonly string[];
+  readonly roleKey?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -552,6 +555,32 @@ export async function runDevSelfCheck(
   await checkJsonFiles(sandbox, targetFiles, issues);
   await runNodeSyntaxCheck(sandbox, targetFiles, issues);
   await checkRelativeImportsAndExports(sandbox, targetFiles, issues);
+
+  const apiContract = await loadApiContract(sandbox);
+  if (apiContract !== null) {
+    const isFrontendRole = options.roleKey === 'frontend_dev';
+    const isBackendRole = options.roleKey === 'backend_dev';
+    const serverEntryExists =
+      apiContract.serverEntry !== undefined ? await sandbox.exists(apiContract.serverEntry) : false;
+
+    const contractCheck = await verifyApiContractStatic(sandbox, {
+      contract: apiContract,
+      // Frontend runs before Backend in pipeline: only validate serverEntry if it already exists
+      checkServerEntry: !isFrontendRole || serverEntryExists,
+      checkStaticFiles: !isBackendRole,
+    });
+    for (const contractIssue of contractCheck.issues) {
+      issues.push({
+        category: contractIssue.category,
+        file: contractIssue.file,
+        message: contractIssue.message,
+        ...(contractIssue.suggestion !== undefined
+          ? { suggestion: contractIssue.suggestion }
+          : {}),
+      });
+    }
+  }
+
   await runConditionalTscCheck(sandbox, issues);
 
   const passed = issues.length === 0;

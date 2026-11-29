@@ -24,6 +24,7 @@ export interface SelfCorrectionFixTurnContext {
 export interface DevSelfCorrectionLoopOptions {
   readonly sandbox: FileSandboxTool;
   readonly touchedFiles: readonly string[];
+  readonly roleKey?: string;
   readonly maxAttempts?: number;
   readonly isCancelledOrPaused: () => boolean;
   readonly onStatusUpdate?: (message: string) => Promise<void> | void;
@@ -135,6 +136,7 @@ export async function runDevSelfCorrectionLoop(
 
   let currentCheck = await runDevSelfCheck(options.sandbox, {
     touchedFiles: Array.from(touchedSet),
+    ...(options.roleKey !== undefined ? { roleKey: options.roleKey } : {}),
   });
 
   if (currentCheck.passed) {
@@ -234,6 +236,7 @@ export async function runDevSelfCorrectionLoop(
 
     currentCheck = await runDevSelfCheck(options.sandbox, {
       touchedFiles: Array.from(touchedSet),
+      ...(options.roleKey !== undefined ? { roleKey: options.roleKey } : {}),
     });
 
     if (currentCheck.passed) {

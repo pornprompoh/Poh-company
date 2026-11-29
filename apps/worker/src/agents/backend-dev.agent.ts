@@ -1,4 +1,5 @@
 import { buildRepoMap } from '../context/repo-map-builder.js';
+import { buildCompactContractContext } from '../contracts/contract-loader.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -152,6 +153,9 @@ export class BackendDevAgent implements AgentStepHandler {
     );
     const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
     const repoMapMarkdown = context.repoMap ?? (await buildRepoMap(context.sandbox)).markdown;
+    const contractContext =
+      context.contractContext ??
+      (await buildCompactContractContext(context.sandbox, context.roleKey));
     const { sqlFiles, codeFiles } = await readExistingBackendAndSqlFiles(context);
 
     const isFixOrRevision =
@@ -181,6 +185,9 @@ export class BackendDevAgent implements AgentStepHandler {
       '',
       'Compact Repo Map (Files & Real Exports):',
       repoMapMarkdown,
+      contractContext.length > 0
+        ? `\nMachine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
+        : '',
       '',
       'Workspace File Tree:',
       workspaceTree.treeText,
@@ -326,6 +333,7 @@ export class BackendDevAgent implements AgentStepHandler {
       const selfCheckLoop = await runDevSelfCorrectionLoop({
         sandbox: context.sandbox,
         touchedFiles: Array.from(writtenFilesSet),
+        roleKey: context.roleKey,
         isCancelledOrPaused: () => context.abortSignal.aborted,
         onStatusUpdate: async (statusMsg) => {
           await context.hybridContext.broadcastAgentEvent({

@@ -1,3 +1,8 @@
+import {
+  ensureDesignTokensFromDesignMd,
+  saveDesignTokens,
+} from '../contracts/contract-loader.js';
+import { validateAndNormalizeDesignTokens } from '../contracts/contract-schemas.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -64,6 +69,7 @@ export class UiDesignerAgent implements AgentStepHandler {
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "designMarkdown": "<full DESIGN.md including Design Tokens (colors, typography, spacing, radius, shadows), Component & Layout Spec (navigation, empty/loading/error states, interactions), and explicit Responsive Rules for BOTH Desktop 1440px and Mobile 390px>",',
+      '  "designTokens": { "version": 1, "theme": { "background": "#0f172a", "surface": "#1e293b", "textPrimary": "#f8fafc", "accent": "#38bdf8" }, "typography": { "headingDesktopPx": 48, "headingMobilePx": 32, "bodyPx": 16, "fontFamily": "Inter, sans-serif" }, "layout": { "centered": false, "maxWidthPx": 1200, "allowHorizontalOverflow": false } },',
       '  "summary": "<concise 1-2 sentence handoff summary for Frontend and Backend Dev>"',
       '}',
     ].join('\n');
@@ -115,6 +121,16 @@ export class UiDesignerAgent implements AgentStepHandler {
     const designMarkdown = ensureResponsiveViewportSpecs(rawDesignMarkdown);
 
     await context.sandbox.writeMarkdown('DESIGN.md', designMarkdown);
+
+    const parsedTokens =
+      parsed !== null && 'designTokens' in parsed
+        ? validateAndNormalizeDesignTokens(parsed.designTokens)
+        : null;
+    if (parsedTokens !== null) {
+      await saveDesignTokens(context.sandbox, parsedTokens);
+    } else {
+      await ensureDesignTokensFromDesignMd(context.sandbox, designMarkdown);
+    }
 
     const summary =
       (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??

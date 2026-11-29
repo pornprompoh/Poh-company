@@ -2,6 +2,11 @@ import { readFile, stat } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import type { ProjectScreenshot } from '@poh-company/shared';
+import {
+  buildCompactContractContext,
+  extractDesignTokensFromMarkdown,
+  loadDesignTokens,
+} from '../contracts/contract-loader.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -11,6 +16,11 @@ import {
   evaluateDomFallback,
   type ViewportCaptureResult,
 } from '../tools/playwright-qa.tool.js';
+import {
+  evaluateLayoutAudit,
+  type ViewportDomSnapshot,
+} from '../verification/layout-audit-evaluator.js';
+import { normalizeLegacyCaptureToSnapshot } from '../verification/playwright-layout-auditor.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
@@ -126,6 +136,23 @@ function parseVisionIssues(raw: unknown): VisualIssueItem[] {
     issues.push({ viewport, severity, description, suggestedFix });
   }
   return issues;
+}
+
+function formatViewportAuditMetrics(snapshots: readonly ViewportDomSnapshot[]): string {
+  return snapshots
+    .map((s) => {
+      const parts: string[] = [`scrollWidth=${Math.round(s.scrollWidth)}/${s.width}px`];
+      if (s.primaryHeading !== null && s.primaryHeading.fontSizePx !== null) {
+        parts.push(
+          `${s.primaryHeading.selector}=${Math.round(s.primaryHeading.fontSizePx * 10) / 10}px`,
+        );
+      }
+      if (s.bodyFontSizePx !== null) {
+        parts.push(`body=${Math.round(s.bodyFontSizePx * 10) / 10}px`);
+      }
+      return `${s.viewport}px(${parts.join(', ')})`;
+    })
+    .join(' | ');
 }
 
 function summarizeDiagnosticsForPrompt(captures: readonly ViewportCaptureResult[]): string {
@@ -342,23 +369,108 @@ export class VisualReviewerAgent implements AgentStepHandler {
     }
 
     // ------------------------------------------------------------------------
-    // 3. Evaluate via Gemini Vision or Auto-Fallback to dom_check_queue
+    // 3. Stage 1 — Deterministic 6-Rule Playwright Layout & Design Token Audit
+    //    Runs ALWAYS before Vision LLM; fails fast with exact px/selector feedback
+    //    to save Gemini Vision quota and eliminate subjective guessing.
     // ------------------------------------------------------------------------
+    const designTokens =
+      (await loadDesignTokens(context.sandbox)) ??
+      extractDesignTokensFromMarkdown(mdContext['DESIGN.md'] ?? '');
+    const contractContext =
+      context.contractContext ??
+      (await buildCompactContractContext(context.sandbox, context.roleKey));
+
+    const auditSnapshots: ViewportDomSnapshot[] = captures.map(
+      (capture) =>
+        capture.auditSnapshot ??
+        normalizeLegacyCaptureToSnapshot({
+          viewport: capture.viewport,
+          width: capture.width,
+          height: capture.height,
+          domHealth: capture.domHealth,
+          pageErrors: capture.pageErrors,
+          consoleErrors: capture.consoleErrors,
+          failedRequests: capture.failedRequests,
+        }),
+    );
+    const layoutAudit = evaluateLayoutAudit(auditSnapshots, designTokens);
+    const viewportMetricsSummary = formatViewportAuditMetrics(auditSnapshots);
     const diagnosticsText = summarizeDiagnosticsForPrompt(captures);
+    const hasFrontendNode = context.company.workflow_graph.nodes.some(
+      (node) => node.id === 'frontend_dev',
+    );
+
+    if (!layoutAudit.passed) {
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'visual_review_deterministic_fail',
+        rawPrompt: viewportMetricsSummary,
+        rawOutput: layoutAudit.actionableFeedback,
+      });
+
+      const deterministicFailReport = [
+        '# Visual Review Report',
+        '',
+        `- Project: ${context.project.title}`,
+        '- Evaluation Mode: Deterministic Playwright Layout Audit (dom_check_queue — Vision skipped on blocking layout error)',
+        '- Overall Status: **FAIL**',
+        `- Measured Viewport Metrics: ${viewportMetricsSummary}`,
+        `- Uploaded WebP Screenshots (${uploadedScreenshots.length}):`,
+        ...uploadedScreenshots.map((shot) => `  - \`${shot.viewport}px\`: \`${shot.storage_path}\``),
+        '',
+        '## Deterministic Layout Audit Findings (Actionable Pixel-Level Feedback)',
+        layoutAudit.actionableFeedback,
+        '',
+        '## Playwright Diagnostics',
+        diagnosticsText,
+        '',
+      ].join('\n');
+
+      await context.hybridContext.writeContextMarkdown(
+        context.sandbox,
+        'VISUAL_REPORT.md',
+        deterministicFailReport,
+      );
+
+      const failSummary = `Visual Reviewer Deterministic Audit failed (${layoutAudit.errorCount} blocking error(s) | ${viewportMetricsSummary}): ${layoutAudit.violations
+        .filter((v) => v.severity === 'error')
+        .slice(0, 2)
+        .map((v) => `[${v.viewport}px] ${v.category}: ${v.message}`)
+        .join('; ')}`;
+
+      return {
+        decision: 'retry',
+        ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
+        errorFingerprint: normalizeErrorFingerprint(layoutAudit.actionableFeedback),
+        summary: failSummary,
+        stepStatus: 'retry',
+      };
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Stage 2 — Optional Gemini Vision Polish Check (or Deterministic Audit Pass on Cooldown)
+    // ------------------------------------------------------------------------
     const imagesBase64Webp = captures.map((capture) => capture.webpBuffer.toString('base64'));
 
     const repoMapSection =
       context.repoMap !== undefined && context.repoMap.trim().length > 0
         ? `\n### Compact Repo Map\n${context.repoMap}\n`
         : '';
+    const contractSection =
+      contractContext.length > 0
+        ? `\n### DESIGN_TOKENS.json (Machine-Readable Contract)\n${contractContext}\n`
+        : '';
 
     const userPrompt = [
       `Project: ${context.project.title}`,
       'Review the attached Desktop (1440px) and Mobile (390px) WebP screenshots against DESIGN.md.',
+      `Deterministic Playwright Audit ALREADY PASSED (${viewportMetricsSummary}).`,
       '',
       '### DESIGN.md',
       mdContext['DESIGN.md'] ?? '(no DESIGN.md provided)',
-      '',
+      contractSection,
       '### Playwright DOM & Console Diagnostics',
       diagnosticsText,
       repoMapSection,
@@ -370,7 +482,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
       '}',
       'Rule 1: Fail ("passed": false with at least one "severity": "high" issue) ONLY for real blocking visual/functional defects (blank page, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, missing core feature from SPEC.md, broken images, or runtime errors).',
-      'Rule 2: NEVER fail by guessing exact CSS pixel numbers (e.g. estimating whether a heading is 72px vs 64px, exact margin px, or exact hex shade) from a compressed screenshot when layout and DOM diagnostics are healthy. Record minor styling polish as "severity": "low" or "medium" with "passed": true.',
+      'Rule 2: NEVER fail by guessing exact CSS pixel numbers (e.g. estimating whether a heading is 72px vs 64px, exact margin px, or exact hex shade) from a compressed screenshot when Deterministic Playwright Audit already verified typography & layout.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.visual_reviewer;
@@ -396,7 +508,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       roleKey: context.roleKey,
       event:
         completion.mode === 'dom_check_queue'
-          ? 'visual_review_dom_fallback'
+          ? 'visual_review_deterministic_pass_vision_cooldown'
           : 'visual_review_gemini_vision',
       model: {
         provider: completion.provider,
@@ -414,19 +526,25 @@ export class VisualReviewerAgent implements AgentStepHandler {
 
     const domEval = evaluateDomFallback(captures);
     let passed = false;
-    let evaluationModeLabel = 'Gemini Vision';
+    let evaluationModeLabel = 'Gemini Vision + Deterministic Layout Audit';
     let reportIssuesLines: string[] = [];
     let summary = '';
 
     if (completion.mode === 'dom_check_queue') {
-      evaluationModeLabel = `DOM & Console Check Fallback (dom_check_queue — ${
+      evaluationModeLabel = `Deterministic Playwright Layout Audit (dom_check_queue — ${
         completion.fallbackReason ?? 'Vision quota unavailable'
       })`;
-      passed = domEval.passed;
-      reportIssuesLines = domEval.issues.map(
-        (issue) => `- **[${issue.severity.toUpperCase()} · ${issue.viewport}px]** ${issue.message}`,
-      );
-      summary = `Visual Reviewer (${evaluationModeLabel}): ${domEval.summary}`;
+      passed = layoutAudit.passed && domEval.passed;
+      reportIssuesLines = [
+        ...layoutAudit.violations.map(
+          (v) =>
+            `- **[${v.severity.toUpperCase()} · ${v.viewport}px]** ${v.category}: ${v.message} → Fix: ${v.fixHint}`,
+        ),
+        ...domEval.issues.map(
+          (issue) => `- **[${issue.severity.toUpperCase()} · ${issue.viewport}px]** ${issue.message}`,
+        ),
+      ];
+      summary = `Visual Reviewer (${evaluationModeLabel}) passed all 6 layout/token rules (${viewportMetricsSummary}).`;
     } else {
       const parsed = parseStructuredLlmJson(completion.content);
       const visionIssues = parsed !== null ? parseVisionIssues(parsed.issues) : [];
@@ -447,6 +565,10 @@ export class VisualReviewerAgent implements AgentStepHandler {
       passed = (visionPassed || onlyNonBlockingPolish) && !hasCriticalRuntimeError;
 
       reportIssuesLines = [
+        ...layoutAudit.violations.map(
+          (v) =>
+            `- **[${v.severity.toUpperCase()} · ${v.viewport}px]** ${v.category}: ${v.message} → Fix: ${v.fixHint}`,
+        ),
         ...visionIssues.map(
           (i) =>
             `- **[${i.severity.toUpperCase()} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`,
@@ -458,11 +580,12 @@ export class VisualReviewerAgent implements AgentStepHandler {
 
       const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
       summary = onlyNonBlockingPolish
-        ? `Visual Reviewer passed with minor advisory notes (no high-severity or DOM/runtime defects): ${rawSummary ?? `${visionIssues.length} minor polish note(s).`}`
-        : (rawSummary ??
-          (passed
-            ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel}.`
-            : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s).`));
+        ? `Visual Reviewer passed with minor advisory notes (${viewportMetricsSummary}): ${rawSummary ?? `${visionIssues.length} minor polish note(s).`}`
+        : (rawSummary !== undefined
+          ? `${rawSummary} [${viewportMetricsSummary}]`
+          : passed
+            ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel} (${viewportMetricsSummary}).`
+            : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s) (${viewportMetricsSummary}).`);
     }
 
     const visualReportMarkdown = [
@@ -471,8 +594,12 @@ export class VisualReviewerAgent implements AgentStepHandler {
       `- Project: ${context.project.title}`,
       `- Evaluation Mode: ${evaluationModeLabel}`,
       `- Overall Status: **${passed ? 'PASS' : 'FAIL'}**`,
+      `- Measured Viewport Metrics: ${viewportMetricsSummary}`,
       `- Uploaded WebP Screenshots (${uploadedScreenshots.length}):`,
       ...uploadedScreenshots.map((shot) => `  - \`${shot.viewport}px\`: \`${shot.storage_path}\``),
+      '',
+      '## Deterministic Layout Audit',
+      layoutAudit.actionableFeedback,
       '',
       '## Playwright Diagnostics',
       diagnosticsText,
@@ -497,9 +624,6 @@ export class VisualReviewerAgent implements AgentStepHandler {
       };
     }
 
-    const hasFrontendNode = context.company.workflow_graph.nodes.some(
-      (node) => node.id === 'frontend_dev',
-    );
     return {
       decision: 'retry',
       ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
