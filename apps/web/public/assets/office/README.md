@@ -28,8 +28,9 @@ apps/web/public/assets/office/
 │       ├── partitions/    # glass-wall-left, glass-wall-right, partition-low-left, partition-low-right
 │       ├── doors/         # glass-door-closed, glass-door-half, glass-door-open
 │       ├── furniture/     # desk-{idle,working,alert}, desk-ceo-{idle,working,alert}
-│       └── props/         # server-rack, plant, coffee-station, whiteboard-kanban, whiteboard-wireframe, blueprint-board, water-cooler, trophy-shelf
+│       └── props/         # server-rack, plant, coffee-station, whiteboard-kanban, whiteboard-wireframe, blueprint-board, water-cooler, trophy-shelf, mailbox
 ├── characters/            # 9 ตำแหน่ง + default (แต่ละโฟลเดอร์มี idle.png, working.png, alert.png, walk.png)
+├── visitors/              # 4 สกินผู้เข้าชมแบบสุ่ม (guest-cyan, guest-amber, guest-rose, guest-mint — idle.png, walk.png)
 └── fx/                    # shadow, handoff-package, bubble-working, bubble-alert, bubble-done
 ```
 
@@ -47,8 +48,9 @@ apps/web/public/assets/office/
 | **Doors (3 เฟรม)** | `glass-door-closed`, `glass-door-half`, `glass-door-open` | `56 × 96` px | `(0.5, 0.844)` |
 | **Furniture** | `desk-{idle,working,alert}` | `96 × 80` px | `(0.5, 0.68)` |
 | **Furniture (CEO)** | `desk-ceo-{idle,working,alert}` | `108 × 88` px | `(0.5, 0.68)` |
-| **Props** | `server-rack`, `trophy-shelf` (`64×88`), `whiteboard-*`, `blueprint-board` (`64×84`), `coffee-station` (`64×76`), `water-cooler` (`48×72`), `plant` (`48×64`) | ตามรายการ | `(0.5, 0.80)` |
+| **Props** | `server-rack`, `trophy-shelf` (`64×88`), `whiteboard-*`, `blueprint-board` (`64×84`), `coffee-station` (`64×76`), `water-cooler` (`48×72`), `plant`, `mailbox` (`48×64`) | ตามรายการ | `(0.5, 0.80)` |
 | **Characters** | `idle.png`, `working.png`, `alert.png`, `walk.png` | `48 × 64` px | `(0.5, 0.85)` |
+| **Visitors** | `guest-{cyan,amber,rose,mint}/{idle,walk}.png` | `48 × 64` px | `(0.5, 0.85)` |
 | **FX** | `shadow` (`40×20`), `handoff-package` (`24×24`), `bubble-working` (`32×24`), `bubble-alert/done` (`28×28`) | ตามรายการ | `(0.5, 0.5 / 1.0)` |
 
 > ทุก Texture โหลดด้วย `scaleMode = 'nearest'` ใน PixiJS และสามารถรีเจนชุดภาพมาตรฐานทั้งหมดได้ผ่าน `pnpm --filter @poh-company/web assets:pixel`

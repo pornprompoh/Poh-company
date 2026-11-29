@@ -38,7 +38,10 @@ apps/web/public/assets/audio/
 │           ├── footstep-wood.wav
 │           ├── footstep-tile.wav
 │           ├── interact-buff.wav
-│           └── interact-greet.wav
+│           ├── interact-greet.wav
+│           ├── warp-in.wav
+│           ├── warp-out.wav
+│           └── mailbox-send.wav
 └── ui/
     ├── button-click.wav
     └── toggle-sound.wav
@@ -79,6 +82,9 @@ apps/web/public/assets/audio/
 | `footstep:tile` | `environment/footstep-tile.wav` | เสียงฝีเท้าพื้นกระเบื้อง/พื้นเรียบโถงออฟฟิศ |
 | `interact:buff` | `environment/interact-buff.wav` | กด `[E]` ดื่มกาแฟ/น้ำ รับบัฟเดินไวชั่วคราว |
 | `interact:greet` | `environment/interact-greet.wav` | กด `[E]` หรือเดินชนทักทายเพื่อนร่วมงาน |
+| `warp:in` | `environment/warp-in.wav` | ผู้เข้าชม (`Visitor`) วาปเข้ามาในฐานออฟฟิศ |
+| `warp:out` | `environment/warp-out.wav` | ผู้เข้าชม (`Visitor`) วาปออกจากฐานออฟฟิศ |
+| `mailbox:send` | `environment/mailbox-send.wav` | ผู้เข้าชมส่งข้อเสนอแนะลงกล่องจดหมาย (`Mailbox`) สำเร็จ |
 | `ui:click` | `ui/button-click.wav` | เสียงคลิก UI สั้นๆ |
 | `ui:toggle` | `ui/toggle-sound.wav` | เสียงสลับปุ่มเปิด/ปิดเสียง |
 

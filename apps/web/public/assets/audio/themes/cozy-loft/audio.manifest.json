@@ -19,6 +19,9 @@
     "footstep:wood": "environment/footstep-wood.wav",
     "footstep:tile": "environment/footstep-tile.wav",
     "interact:buff": "environment/interact-buff.wav",
-    "interact:greet": "environment/interact-greet.wav"
+    "interact:greet": "environment/interact-greet.wav",
+    "warp:in": "environment/warp-in.wav",
+    "warp:out": "environment/warp-out.wav",
+    "mailbox:send": "environment/mailbox-send.wav"
   }
 }

@@ -76,7 +76,8 @@
       "whiteboardWireframe": "props/whiteboard-wireframe.png",
       "blueprintBoard": "props/blueprint-board.png",
       "waterCooler": "props/water-cooler.png",
-      "trophyShelf": "props/trophy-shelf.png"
+      "trophyShelf": "props/trophy-shelf.png",
+      "mailbox": "props/mailbox.png"
     }
   },
   "decorPlacements": [

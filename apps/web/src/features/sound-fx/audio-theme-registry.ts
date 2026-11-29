@@ -23,6 +23,9 @@ export type SoundCueKey =
   | 'footstep:tile'
   | 'interact:buff'
   | 'interact:greet'
+  | 'warp:in'
+  | 'warp:out'
+  | 'mailbox:send'
   | 'ui:click'
   | 'ui:toggle';
 
@@ -53,6 +56,9 @@ export const SOUND_CUE_CATALOG: readonly SoundCueCatalogItem[] = [
   { key: 'footstep:tile', label: 'Step (Tile)', category: 'Environment', cooldownMs: 180 },
   { key: 'interact:buff', label: 'Interact Buff', category: 'Environment', cooldownMs: 240 },
   { key: 'interact:greet', label: 'Coworker Greet', category: 'Environment', cooldownMs: 220 },
+  { key: 'warp:in', label: 'Visitor Warp In', category: 'Environment', cooldownMs: 350 },
+  { key: 'warp:out', label: 'Visitor Warp Out', category: 'Environment', cooldownMs: 350 },
+  { key: 'mailbox:send', label: 'Mailbox Send', category: 'Environment', cooldownMs: 240 },
   { key: 'ui:click', label: 'Button Click', category: 'UI', cooldownMs: 80, isGlobalUi: true },
   { key: 'ui:toggle', label: 'Toggle Sound', category: 'UI', cooldownMs: 100, isGlobalUi: true },
 ] as const;
@@ -76,6 +82,9 @@ const THEME_RELATIVE_CUE_PATHS: Readonly<
   'footstep:tile': 'environment/footstep-tile.wav',
   'interact:buff': 'environment/interact-buff.wav',
   'interact:greet': 'environment/interact-greet.wav',
+  'warp:in': 'environment/warp-in.wav',
+  'warp:out': 'environment/warp-out.wav',
+  'mailbox:send': 'environment/mailbox-send.wav',
 };
 
 const GLOBAL_UI_CUE_PATHS: Readonly<Record<'ui:click' | 'ui:toggle', string>> = {

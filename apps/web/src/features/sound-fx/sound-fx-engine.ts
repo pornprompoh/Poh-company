@@ -94,6 +94,20 @@ const FALLBACK_SYNTH_NOTES: Readonly<Record<SoundCueKey, readonly FallbackSynthN
     { freqHz: 587.33, delaySec: 0, durationSec: 0.05, type: 'sine', gain: 0.06 },
     { freqHz: 880, delaySec: 0.05, durationSec: 0.07, type: 'sine', gain: 0.06 },
   ],
+  'warp:in': [
+    { freqHz: 440, delaySec: 0, durationSec: 0.09, type: 'triangle', gain: 0.07 },
+    { freqHz: 659.25, delaySec: 0.08, durationSec: 0.1, type: 'triangle', gain: 0.07 },
+    { freqHz: 1046.5, delaySec: 0.18, durationSec: 0.16, type: 'sine', gain: 0.08 },
+  ],
+  'warp:out': [
+    { freqHz: 523.25, delaySec: 0, durationSec: 0.08, type: 'sine', gain: 0.07 },
+    { freqHz: 880, delaySec: 0.09, durationSec: 0.1, type: 'triangle', gain: 0.07 },
+    { freqHz: 1318.5, delaySec: 0.18, durationSec: 0.14, type: 'triangle', gain: 0.07 },
+  ],
+  'mailbox:send': [
+    { freqHz: 587.33, delaySec: 0, durationSec: 0.06, type: 'triangle', gain: 0.06 },
+    { freqHz: 880, delaySec: 0.06, durationSec: 0.09, type: 'sine', gain: 0.07 },
+  ],
   'ui:click': [{ freqHz: 880, delaySec: 0, durationSec: 0.035, type: 'sine', gain: 0.05 }],
   'ui:toggle': [
     { freqHz: 587.33, delaySec: 0, durationSec: 0.045, type: 'sine', gain: 0.06 },
