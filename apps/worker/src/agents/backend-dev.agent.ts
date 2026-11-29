@@ -25,9 +25,11 @@ import {
   SURGICAL_EDIT_PROMPT_GUIDANCE,
   assertAgentToolAllowed,
   assertDerivedToolAllowed,
+  buildZeroWriteRecoveryPrompt,
   formatLatestOwnerRequestBlock,
   isRecord,
   parseStructuredCodePatch,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 type ParsedCodePatch = NonNullable<ReturnType<typeof parseStructuredCodePatch>>;
@@ -319,14 +321,17 @@ export class BackendDevAgent implements AgentStepHandler {
 
       return {
         decision: 'next',
-        summary:
-          activePatch?.summary ??
+        summary: sanitizeAgentTextAgainstChinese(
+          activePatch?.summary,
           `Backend Dev confirmed "${context.project.title}" is static-only; skipped server creation.`,
+          context.project.prompt,
+        ),
         stepStatus: 'completed',
       };
     }
 
     const writtenFilesSet = new Set<string>();
+    const patchFailures: string[] = [];
     const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<string[]> => {
       if (patchToApply === null) {
         return [];
@@ -341,6 +346,7 @@ export class BackendDevAgent implements AgentStepHandler {
             writtenFilesSet.add(patchRes.path);
             touchedThisPass.push(patchRes.path);
           } else {
+            patchFailures.push(`${patchOp.path}: ${patchRes.message}`);
             await context.hybridContext.writeRawLog(context.sandbox, {
               projectId: context.project.id,
               nodeId: context.node.id,
@@ -365,6 +371,49 @@ export class BackendDevAgent implements AgentStepHandler {
     };
 
     await applyPatchFiles(activePatch);
+
+    if (
+      writtenFilesSet.size === 0 &&
+      patchFailures.length > 0 &&
+      !context.abortSignal.aborted
+    ) {
+      const recoveryPrompt = buildZeroWriteRecoveryPrompt({
+        prompt: context.project.prompt,
+        patchFailures,
+        existingBlock,
+      });
+      const recoveryCompletion = await context.modelRouter.complete({
+        primaryModel: agent.primary_model,
+        fallbackModel: agent.fallback_model,
+        roleKey: context.roleKey,
+        executionPurpose: 'coding',
+        messages: [
+          { role: 'system', content: specialistSystemPrompt },
+          { role: 'user', content: recoveryPrompt },
+        ],
+        jsonMode: true,
+        temperature: mastery.temperature,
+        maxTokens: mastery.maxTokens,
+      });
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'backend_dev_zero_write_recovery',
+        rawPrompt: recoveryPrompt,
+        rawOutput: recoveryCompletion.content,
+      });
+
+      const recoveryPatch = parseStructuredCodePatch(recoveryCompletion.content);
+      if (recoveryPatch !== null) {
+        activePatch = {
+          ...recoveryPatch,
+          buildCommand: recoveryPatch.buildCommand ?? activePatch?.buildCommand,
+        };
+        await applyPatchFiles(recoveryPatch);
+      }
+    }
 
     // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
     let selfCheckAttempts = 0;
@@ -647,7 +696,11 @@ export class BackendDevAgent implements AgentStepHandler {
 
     const defaultSummary =
       `Backend Dev updated ${writtenFiles.length} file(s); test: ${testStatusLine}.`;
-    const baseSummary = activePatch?.summary ?? defaultSummary;
+    const baseSummary = sanitizeAgentTextAgainstChinese(
+      activePatch?.summary,
+      defaultSummary,
+      context.project.prompt,
+    );
     const selfCheckSuffix =
       selfCheckAttempts > 0 && selfCheckPassed
         ? ` Self-check passed after ${selfCheckAttempts} auto-fix.`

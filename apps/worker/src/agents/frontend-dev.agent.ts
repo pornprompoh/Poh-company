@@ -25,12 +25,19 @@ import {
   SURGICAL_EDIT_PROMPT_GUIDANCE,
   assertAgentToolAllowed,
   assertDerivedToolAllowed,
+  buildZeroWriteRecoveryPrompt,
   formatLatestOwnerRequestBlock,
   isRecord,
   parseStructuredCodePatch,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 type ParsedCodePatch = NonNullable<ReturnType<typeof parseStructuredCodePatch>>;
+
+const DESIGN_OR_REWRITE_PROMPT_PATTERN =
+  /(?:ออกแบบ.*ใหม่|สร้าง.*ใหม่|เวอร์ชันเดิม|กลับไป|ยกเลิก|เอา.*ออก|เพิ่ม|เปลี่ยน|แก้ไขข้อความ|redesign|rebuild|restore|revert|card|กล่อง|ปุ่ม|ข้อความ|สีชมพู|พาสเทล)/i;
+const EXPLICIT_VERIFY_ONLY_PATTERN =
+  /(?:แค่ตรวจ|ไม่ต้องแก้โค้ด|verify\s+only|audit\s+only|check\s+only)/i;
 
 const FRONTEND_CONTEXT_MARKDOWN = [
   'BRIEF.md',
@@ -140,14 +147,27 @@ export class FrontendDevAgent implements AgentStepHandler {
     const agent = context.agent!;
 
     const retryDecision = context.retryDecision;
+    const isFreshRevisionNoRetry = context.project.retry_count === 0 && retryDecision === undefined;
+    const isRedesignOrFeatureRevision =
+      retryDecision === undefined &&
+      DESIGN_OR_REWRITE_PROMPT_PATTERN.test(context.project.prompt);
+    const explicitVerifyOnly = EXPLICIT_VERIFY_ONLY_PATTERN.test(context.project.prompt);
     const suppressGeneralSkills = retryDecision?.suppressGeneralSkills ?? false;
     const includeStyleSpecs = !suppressGeneralSkills || (retryDecision?.allowLayoutStyleSkills ?? false);
 
+    const contextFilesToRead = FRONTEND_CONTEXT_MARKDOWN.filter((fileName) => {
+      if (!includeStyleSpecs && fileName === 'DESIGN.md') {
+        return false;
+      }
+      if (isFreshRevisionNoRetry && (fileName === 'QA_REPORT.md' || fileName === 'VISUAL_REPORT.md')) {
+        return false;
+      }
+      return true;
+    });
+
     const mdContext = await context.hybridContext.readRelevantMarkdown(
       context.sandbox,
-      includeStyleSpecs
-        ? FRONTEND_CONTEXT_MARKDOWN
-        : FRONTEND_CONTEXT_MARKDOWN.filter((f) => f !== 'DESIGN.md'),
+      contextFilesToRead,
     );
     const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
     const repoMapMarkdown = context.repoMap ?? (await buildRepoMap(context.sandbox)).markdown;
@@ -161,7 +181,12 @@ export class FrontendDevAgent implements AgentStepHandler {
       retryDecision !== undefined ||
       mdContext['QA_REPORT.md'] !== undefined ||
       mdContext['VISUAL_REPORT.md'] !== undefined ||
-      (mdContext['BRIEF.md']?.includes('## Revision Request') ?? false);
+      (mdContext['BRIEF.md']?.includes('## Revision Request') ?? false) ||
+      (mdContext['BRIEF.md']?.includes('## Active Owner Order') ?? false) ||
+      Object.keys(existingFiles).length > 0;
+
+    const suppressSkillsAndLessonsForRedesign =
+      suppressGeneralSkills || (isFreshRevisionNoRetry && isFixOrRevision && isRedesignOrFeatureRevision);
 
     const mdBlock = Object.entries(mdContext)
       .map(([name, content]) => `### ${name}\n${content}`)
@@ -188,9 +213,11 @@ export class FrontendDevAgent implements AgentStepHandler {
         `Mode: ${
           retryDecision !== undefined
             ? `FOCUSED RETRY (Attempt ${retryDecision.sameErrorCount} — fix ONLY blocking errors)`
-            : isFixOrRevision
-              ? 'FIX / REVISION (patch existing files cleanly)'
-              : 'INITIAL IMPLEMENTATION'
+            : isRedesignOrFeatureRevision
+              ? 'REDESIGN / FEATURE REVISION (output COMPLETE updated files in "files")'
+              : isFixOrRevision
+                ? 'FIX / REVISION (patch existing files cleanly)'
+                : 'INITIAL IMPLEMENTATION'
         }`,
         '',
         'Workspace File Tree:',
@@ -205,8 +232,8 @@ export class FrontendDevAgent implements AgentStepHandler {
           ? `Machine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
           : '',
       repoMap: `Compact Repo Map (Files & Real Exports):\n${repoMapMarkdown}`,
-      lessons: suppressGeneralSkills ? '' : (context.lessonsLearned ?? ''),
-      skills: suppressGeneralSkills ? '' : (context.roleSkills ?? ''),
+      lessons: suppressSkillsAndLessonsForRedesign ? '' : (context.lessonsLearned ?? ''),
+      skills: suppressSkillsAndLessonsForRedesign ? '' : (context.roleSkills ?? ''),
       ...(targetProvider.kind === 'llm' ? { targetProvider: targetProvider.provider } : {}),
     });
     if (budgetedContext.trimmedSections.length > 0) {
@@ -215,12 +242,17 @@ export class FrontendDevAgent implements AgentStepHandler {
       );
     }
 
+    const editStrategyRule =
+      isFixOrRevision && isRedesignOrFeatureRevision
+        ? '4. Full-File Revision Rule: Output COMPLETE updated file contents in "files" (leave "patches": [] empty) so HTML/CSS syntax is 100% valid and directly fulfills the Latest Owner Request (never reply with only a small font-size/media-query tweak).'
+        : `4. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`;
+
     const userPrompt = [
       budgetedContext.assembledContext,
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "summary": "<concise 1-2 sentence summary of UI changes>",',
+      '  "summary": "<concise 1-2 sentence English or Thai summary of UI changes (NEVER Chinese)>",',
       '  "patches": [{ "path": "relative/existing-file.js", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
       '  "files": [{ "path": "relative/path.tsx", "content": "<full file contents>" }],',
       '  "buildCommand": { "command": "pnpm", "args": ["run", "build"] },',
@@ -230,7 +262,7 @@ export class FrontendDevAgent implements AgentStepHandler {
       '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px (zero horizontal overflow on 390px, include loading/empty/error states). Keep 1 file = 1 responsibility. No any.',
       '2. STRICT API CONTRACT RULE: Match the exact Route Path, HTTP Method, and JSON field names specified in ARCHITECTURE.md and BACKEND_HANDOFF.md. Always call relative API URLs ("/api/...") when served from the same server.',
       '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Place the entry HTML at `public/index.html` (with clean semantic HTML/CSS/vanilla JS in `public/`) and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
-      `4. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
+      editStrategyRule,
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.frontend_dev;
@@ -273,6 +305,7 @@ export class FrontendDevAgent implements AgentStepHandler {
 
     let activePatch = parseStructuredCodePatch(completion.content);
     const writtenFilesSet = new Set<string>();
+    const patchFailures: string[] = [];
 
     const applyPatchFiles = async (patchToApply: ParsedCodePatch | null): Promise<string[]> => {
       if (patchToApply === null) {
@@ -288,6 +321,7 @@ export class FrontendDevAgent implements AgentStepHandler {
             writtenFilesSet.add(patchRes.path);
             touchedThisPass.push(patchRes.path);
           } else {
+            patchFailures.push(`${patchOp.path}: ${patchRes.message}`);
             await context.hybridContext.writeRawLog(context.sandbox, {
               projectId: context.project.id,
               nodeId: context.node.id,
@@ -312,6 +346,59 @@ export class FrontendDevAgent implements AgentStepHandler {
     };
 
     await applyPatchFiles(activePatch);
+
+    if (
+      writtenFilesSet.size === 0 &&
+      !context.abortSignal.aborted &&
+      (patchFailures.length > 0 || (isFixOrRevision && retryDecision === undefined && !explicitVerifyOnly))
+    ) {
+      const recoveryPrompt = buildZeroWriteRecoveryPrompt({
+        prompt: context.project.prompt,
+        patchFailures,
+        existingBlock,
+      });
+      const recoveryCompletion = await context.modelRouter.complete({
+        primaryModel: agent.primary_model,
+        fallbackModel: agent.fallback_model,
+        roleKey: context.roleKey,
+        executionPurpose: 'coding',
+        messages: [
+          { role: 'system', content: specialistSystemPrompt },
+          { role: 'user', content: recoveryPrompt },
+        ],
+        jsonMode: true,
+        temperature: mastery.temperature,
+        maxTokens: mastery.maxTokens,
+      });
+
+      await context.hybridContext.writeRawLog(context.sandbox, {
+        projectId: context.project.id,
+        nodeId: context.node.id,
+        roleKey: context.roleKey,
+        event: 'frontend_dev_zero_write_recovery',
+        model: {
+          provider: recoveryCompletion.provider,
+          requestedModel: recoveryCompletion.requestedModel,
+          actualModel: recoveryCompletion.actualModel,
+          usedFallback: recoveryCompletion.usedFallback,
+          ...(recoveryCompletion.fallbackReason !== undefined
+            ? { fallbackReason: recoveryCompletion.fallbackReason }
+            : {}),
+          durationMs: recoveryCompletion.durationMs,
+        },
+        rawPrompt: recoveryPrompt,
+        rawOutput: recoveryCompletion.content,
+      });
+
+      const recoveryPatch = parseStructuredCodePatch(recoveryCompletion.content);
+      if (recoveryPatch !== null) {
+        activePatch = {
+          ...recoveryPatch,
+          buildCommand: recoveryPatch.buildCommand ?? activePatch?.buildCommand,
+        };
+        await applyPatchFiles(recoveryPatch);
+      }
+    }
 
     // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
     let selfCheckAttempts = 0;
@@ -576,8 +663,17 @@ export class FrontendDevAgent implements AgentStepHandler {
     );
 
     const defaultSummary =
-      `Frontend Dev updated ${writtenFiles.length} file(s); build: ${buildStatusLine}.`;
-    const baseSummary = activePatch?.summary ?? defaultSummary;
+      writtenFiles.length > 0
+        ? `Frontend Dev updated ${writtenFiles.length} file(s); build: ${buildStatusLine}.`
+        : `Frontend Dev made 0 file changes (${patchFailures.length > 0 ? 'patches did not match' : 'no edits generated'}); build: ${buildStatusLine}.`;
+    const baseSummary =
+      writtenFiles.length === 0
+        ? defaultSummary
+        : sanitizeAgentTextAgainstChinese(
+            activePatch?.summary,
+            defaultSummary,
+            context.project.prompt,
+          );
     const selfCheckSuffix =
       selfCheckAttempts > 0 && selfCheckPassed
         ? ` Self-check passed after ${selfCheckAttempts} auto-fix.`

@@ -12,6 +12,7 @@ import {
   assertAgentToolAllowed,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 const CEO_CONTEXT_FILES = [
@@ -156,8 +157,8 @@ export class CeoManagerAgent implements AgentStepHandler {
       '{',
       '  "action": "route_next" | "retry" | "pause" | "complete",',
       '  "nextNodeId": "<node id from Allowed nextNodeId targets>",',
-      '  "summary": "<concise 1-2 sentence Thai/English delegation summary — state what team will do next; NEVER claim code was already edited>",',
-      '  "handoffNotes": "<concise markdown directives referencing the EXACT Latest Owner Request>"',
+      '  "summary": "<concise 1-2 sentence English or Thai delegation summary (NEVER Chinese) — state what team will do next; NEVER claim code was already edited>",',
+      '  "handoffNotes": "<concise English or Thai markdown directives (NEVER Chinese) referencing the EXACT Latest Owner Request>"',
       '}',
       `Rules: Never exceed ${this.maxRetries} retries (return "pause" if stuck). Do not write application code. NEVER claim edits are completed unless engineers ran after this request. NEVER route directly to qa_engineer/visual_reviewer/devops_release on a code/UI revision unless explicitly told to skip dev.`,
     ].join('\n');
@@ -237,15 +238,22 @@ export class CeoManagerAgent implements AgentStepHandler {
       }
     }
 
+    const defaultRoutingSummary = `Routing "${context.project.prompt.trim().slice(0, 100)}" to ${validNextNodeId ?? 'next step'} for implementation.`;
     const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
-    const summary =
-      overrodePrematureRoute || rawSummary === undefined
-        ? `Routing "${context.project.prompt.trim().slice(0, 100)}" to ${validNextNodeId ?? 'next step'} for implementation.`
-        : rawSummary;
+    const summary = overrodePrematureRoute
+      ? defaultRoutingSummary
+      : sanitizeAgentTextAgainstChinese(
+          rawSummary,
+          defaultRoutingSummary,
+          context.project.prompt,
+        );
 
-    const handoffNotes =
-      (parsed !== null ? readNonEmptyString(parsed, 'handoffNotes') : undefined) ??
-      `Mode: ${isRevisionMode ? 'Revision' : 'New Project'}\nTarget: ${validNextNodeId ?? 'next'}\nDirectives: ${summary}`;
+    const defaultHandoffNotes = `Mode: ${isRevisionMode ? 'Revision' : 'New Project'}\nTarget: ${validNextNodeId ?? 'next'}\nDirectives: ${summary}`;
+    const handoffNotes = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'handoffNotes') : undefined,
+      defaultHandoffNotes,
+      context.project.prompt,
+    );
 
     // Secondary loop ceiling safeguard if LLM asks to retry at the limit
     if (action === 'retry' && context.project.retry_count + 1 >= this.maxRetries) {

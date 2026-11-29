@@ -12,6 +12,7 @@ import {
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  containsUnexpectedCjk,
   formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
@@ -204,9 +205,18 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
 
       const parsed = parseStructuredLlmJson(completion.content);
       if (parsed !== null) {
-        prTitle = readNonEmptyString(parsed, 'prTitle') ?? prTitle;
-        prBody = readNonEmptyString(parsed, 'prBody') ?? prBody;
-        llmSummary = readNonEmptyString(parsed, 'summary');
+        const candidateTitle = readNonEmptyString(parsed, 'prTitle');
+        const candidateBody = readNonEmptyString(parsed, 'prBody');
+        const candidateSummary = readNonEmptyString(parsed, 'summary');
+        if (candidateTitle !== undefined && !containsUnexpectedCjk(candidateTitle, context.project.prompt)) {
+          prTitle = candidateTitle;
+        }
+        if (candidateBody !== undefined && !containsUnexpectedCjk(candidateBody, context.project.prompt)) {
+          prBody = candidateBody;
+        }
+        if (candidateSummary !== undefined && !containsUnexpectedCjk(candidateSummary, context.project.prompt)) {
+          llmSummary = candidateSummary;
+        }
       }
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);

@@ -709,4 +709,110 @@ describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
     assert.ok(beOldRevIdx > beOrderIdx);
     assert.ok(beCaptured.includes('ACTIVE_BACKEND_ORDER_XYZ: Expose /api/poh endpoint.'));
   });
+
+  it('FrontendDevAgent triggers zero-write patch recovery retry, hides stale QA/Visual PASS & layout-skill noise on fresh redesigns, and strips Chinese summary', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fe-patch-recovery-redesign',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile('index.html', '<h1>Welcome to Love-Mook</h1>\n');
+    await sandbox.writeFile('style.css', 'body {\n  margin: 0;\n}\nh1 {\n  font-size: 32px;\n}\n');
+    await sandbox.writeMarkdown('QA_REPORT.md', '# QA Report\n- STALE_QA_PASS_OLD_RUN\n');
+    await sandbox.writeMarkdown('VISUAL_REPORT.md', '# Visual Report\n- STALE_VISUAL_PASS_OLD_RUN\n');
+
+    const capturedBodies: string[] = [];
+    const scriptedReplies = [
+      // Pass 1: broken single-line patch fails to match multi-line style.css + Chinese summary
+      JSON.stringify({
+        summary: '已完成样式更新',
+        patches: [
+          {
+            path: 'style.css',
+            search: 'h1 { font-size: 32px; }',
+            replace: 'h1 { font-size: 28px; }',
+          },
+        ],
+        files: [],
+      }),
+      // Pass 2 (auto zero-write recovery): returns complete files cleanly
+      JSON.stringify({
+        summary: 'Redesigned index.html and style.css with pastel pink Love-Mook card.',
+        patches: [],
+        files: [
+          { path: 'index.html', content: '<main class="card"><h1>รักมุกนะจุ๊บๆ</h1></main>\n' },
+          { path: 'style.css', content: 'body { background: #fff0f6; }\n' },
+        ],
+      }),
+    ];
+
+    let callIdx = 0;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      capturedBodies.push(typeof init?.body === 'string' ? init.body : '');
+      const reply = scriptedReplies[callIdx] ?? scriptedReplies[scriptedReplies.length - 1]!;
+      callIdx += 1;
+      return createOpenAiResponse(reply);
+    };
+
+    const recoveryRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen2.5-coder:7b'],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetch,
+    });
+
+    const result = await new FrontendDevAgent().execute({
+      project: {
+        id: 'proj-fe-recovery',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fe-patch-recovery-redesign',
+        title: 'Love Mook',
+        prompt: 'ออกแบบหน้าเว็บใหม่ ให้เป็นโทนสีชมพูพาสเทลน่ารักๆ พร้อมเขียนคำว่า รักมุกนะจุ๊บๆ',
+        status: 'running',
+        current_node_id: 'frontend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: recoveryRouter,
+      processManager,
+      roleSkills: '# Layout\nSTALE_LAYOUT_SKILL_NOISE',
+      lessonsLearned: '## Lessons\nSTALE_LAYOUT_LESSON_NOISE',
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(callIdx, 2);
+    assert.ok(capturedBodies[0]!.includes('Full-File Revision Rule:'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_QA_PASS_OLD_RUN'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_VISUAL_PASS_OLD_RUN'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_LAYOUT_SKILL_NOISE'));
+    assert.ok(capturedBodies[1]!.includes('Previous Patch Failures:'));
+
+    assert.ok((await sandbox.readFile('index.html')).includes('รักมุกนะจุ๊บๆ'));
+    assert.ok((await sandbox.readFile('style.css')).includes('#fff0f6'));
+    assert.equal(/[\u4e00-\u9fff]/.test(result.summary), false);
+    assert.ok(result.summary.includes('Love-Mook'));
+  });
 });

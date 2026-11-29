@@ -17,6 +17,7 @@ import {
   formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 function ensureResponsiveViewportSpecs(markdown: string): string {
@@ -144,9 +145,12 @@ export class UiDesignerAgent implements AgentStepHandler {
       await ensureDesignTokensFromDesignMd(context.sandbox, designMarkdown);
     }
 
-    const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
-      `UI/UX Designer generated DESIGN.md with tokens and 1440px/390px responsive rules for "${context.project.title}".`;
+    const defaultSummary = `UI/UX Designer generated DESIGN.md with tokens and 1440px/390px responsive rules for "${context.project.title}".`;
+    const summary = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined,
+      defaultSummary,
+      context.project.prompt,
+    );
 
     return {
       decision: 'next',

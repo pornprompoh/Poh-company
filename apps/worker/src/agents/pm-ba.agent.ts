@@ -12,6 +12,7 @@ import {
   formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 export class PmBaAgent implements AgentStepHandler {
@@ -115,9 +116,12 @@ export class PmBaAgent implements AgentStepHandler {
         '',
       ].join('\n');
 
-    const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
-      `PM / BA generated SPEC.md and TASKS.md for "${context.project.title}" and handed off to System Architect.`;
+    const defaultSummary = `PM / BA generated SPEC.md and TASKS.md for "${context.project.title}" and handed off to System Architect.`;
+    const summary = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined,
+      defaultSummary,
+      context.project.prompt,
+    );
 
     await context.sandbox.writeMarkdown('SPEC.md', specMarkdown);
     await context.sandbox.writeMarkdown('TASKS.md', tasksMarkdown);

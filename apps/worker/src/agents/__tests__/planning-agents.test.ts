@@ -806,4 +806,79 @@ describe('Phase 3 Step 3.1 — Planning & Design Agents', () => {
     assert.ok(capturedPayloads[3]!.includes('LATEST OWNER REQUEST'));
     assert.ok(capturedPayloads[3]!.includes('FRESH_UI_ORDER'));
   });
+
+  it('CeoManagerAgent sanitizes unexpected Chinese summary and handoffNotes from local models when Owner prompt is Thai/English', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: PLANNING_COMPANY.slug,
+      projectSlug: 'ceo-cjk-sanitize',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('BRIEF.md', '# Love Mook\n\nCute Pastel design.\n');
+
+    const fullCompany: Company = {
+      ...PLANNING_COMPANY,
+      workflow_graph: {
+        nodes: [
+          ...PLANNING_COMPANY.workflow_graph.nodes,
+          { id: 'frontend_dev', position: { x: 400, y: 0 }, data: { role_key: 'frontend_dev', label: 'Frontend' } },
+        ],
+        edges: PLANNING_COMPANY.workflow_graph.edges,
+      },
+    };
+
+    const ceoResult = await new CeoManagerAgent().execute({
+      project: {
+        id: 'proj-ceo-cjk',
+        company_id: fullCompany.id,
+        worker_id: 'worker-plan',
+        slug: 'ceo-cjk-sanitize',
+        title: 'Love Mook',
+        prompt: 'ออกแบบหน้าเว็บ Love Mook โทนชมพูพาสเทล',
+        status: 'running',
+        current_node_id: 'ceo_manager',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[0]!,
+      agent: SEEDED_PLANNING_AGENTS[0]!,
+      roleKey: 'ceo_manager',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter: createRouterWithScriptedReplies([
+        JSON.stringify({
+          action: 'route_next',
+          nextNodeId: 'frontend_dev',
+          summary: '前端开发人员将根据最新要求调整代码并重新进行QA和视觉审查。',
+          handoffNotes: '根据最新要求恢复原始设计。',
+        }),
+      ]),
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(ceoResult.decision, 'next');
+    assert.equal(ceoResult.nextNodeId, 'frontend_dev');
+    assert.equal(/[\u4e00-\u9fff]/.test(ceoResult.summary), false);
+    assert.ok(ceoResult.summary.includes('frontend_dev'));
+
+    const handoffMd = ceoResult.markdownOutputs?.['HANDOFF.md'] ?? '';
+    assert.ok(handoffMd.length > 0);
+    assert.equal(/[\u4e00-\u9fff]/.test(handoffMd), false);
+  });
 });

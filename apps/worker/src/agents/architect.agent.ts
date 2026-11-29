@@ -17,6 +17,7 @@ import {
   formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
 const DEFAULT_SQL_FILE_PATH = 'db/migrations/001_init.sql';
@@ -173,8 +174,11 @@ export class ArchitectAgent implements AgentStepHandler {
         ? `System Architect created ARCHITECTURE.md and ${writtenSqlPath} and handed off to UI/UX Designer.`
         : `System Architect created ARCHITECTURE.md (no DB migration required) and handed off to UI/UX Designer.`;
 
-    const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ?? defaultSummary;
+    const summary = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined,
+      defaultSummary,
+      context.project.prompt,
+    );
 
     const hasUiDesignerNode = context.company.workflow_graph.nodes.some(
       (node) => node.id === 'ui_designer',
