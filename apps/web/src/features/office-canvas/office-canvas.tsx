@@ -83,9 +83,13 @@ export interface OfficeCanvasProps {
   readonly recentMessages?: readonly ProjectMessage[];
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
+  readonly isReadOnlyVisitor?: boolean;
+  readonly syncedThemeId?: OfficeThemeId;
+  readonly syncedLightingMode?: LightingMode;
   readonly onEditAgent?: (agent: Agent) => void;
   readonly onSelectSound?: () => void;
   readonly onThemeChange?: (themeId: OfficeThemeId, userInitiated: boolean) => void;
+  readonly onLightingModeChange?: (mode: LightingMode, userInitiated: boolean) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
@@ -105,9 +109,13 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       recentMessages = [],
       overlayOpen = false,
       agentRefreshToken = 0,
+      isReadOnlyVisitor = false,
+      syncedThemeId,
+      syncedLightingMode,
       onEditAgent,
       onSelectSound,
       onThemeChange,
+      onLightingModeChange,
       onDoorSound,
       onHandoffReceiveSound,
       onFootstepSurface,
@@ -121,6 +129,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const sceneRef = useRef<OfficeScene | null>(null);
     const onSelectSoundRef = useRef(onSelectSound);
     const onThemeChangeRef = useRef(onThemeChange);
+    const onLightingModeChangeRef = useRef(onLightingModeChange);
     const onDoorSoundRef = useRef(onDoorSound);
     const onHandoffReceiveSoundRef = useRef(onHandoffReceiveSound);
     const onFootstepSurfaceRef = useRef(onFootstepSurface);
@@ -129,6 +138,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const prevSelectedIdRef = useRef<string | null>(null);
     onSelectSoundRef.current = onSelectSound;
     onThemeChangeRef.current = onThemeChange;
+    onLightingModeChangeRef.current = onLightingModeChange;
     onDoorSoundRef.current = onDoorSound;
     onHandoffReceiveSoundRef.current = onHandoffReceiveSound;
     onFootstepSurfaceRef.current = onFootstepSurface;
@@ -141,10 +151,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       slug: companySlug,
     });
 
-    const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(
-      () => getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId,
+    const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(() =>
+      isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId),
     );
-    const [lightingMode, setLightingMode] = useState<LightingMode>(() => getStoredLightingMode());
+    const [lightingMode, setLightingMode] = useState<LightingMode>(() =>
+      isReadOnlyVisitor ? (syncedLightingMode ?? 'auto') : getStoredLightingMode(),
+    );
     const [autoDirectorEnabled, setAutoDirectorEnabled] = useState(false);
     const [isThemeSwitching, setIsThemeSwitching] = useState(false);
     const [stageWidthPx, setStageWidthPx] = useState(1024);
@@ -271,16 +285,30 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       };
     }, []);
 
-    // Re-resolve stored per-company theme when switching between companies
+    // Re-resolve stored per-company theme for Owner, or follow Owner's synced showcase theme for Visitor
     useEffect(() => {
-      const nextThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
+      const nextThemeId = isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId);
       setActiveThemeId(nextThemeId);
       onThemeChangeRef.current?.(nextThemeId, false);
       void sceneRef.current?.setTheme(nextThemeId);
-    }, [companyKey, defaultCompanyThemeId]);
+    }, [companyKey, defaultCompanyThemeId, isReadOnlyVisitor, syncedThemeId]);
+
+    // Sync Owner's live lighting mode updates to Visitors
+    useEffect(() => {
+      if (!isReadOnlyVisitor || syncedLightingMode === undefined) {
+        return;
+      }
+      setLightingMode(syncedLightingMode);
+      sceneRef.current?.setLightingMode(syncedLightingMode);
+    }, [isReadOnlyVisitor, syncedLightingMode]);
 
     const handleSelectTheme = useCallback(
       (nextThemeId: OfficeThemeId): void => {
+        if (isReadOnlyVisitor) {
+          return;
+        }
         setActiveThemeId(nextThemeId);
         setStoredCompanyThemeId(companyKey, nextThemeId);
         onThemeChangeRef.current?.(nextThemeId, true);
@@ -295,15 +323,21 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           setIsThemeSwitching(false);
         });
       },
-      [companyKey],
+      [companyKey, isReadOnlyVisitor],
     );
 
-    const handleChangeLightingMode = useCallback((nextMode: LightingMode): void => {
-      setLightingMode(nextMode);
-      setStoredLightingMode(nextMode);
-      onSelectSoundRef.current?.();
-      sceneRef.current?.setLightingMode(nextMode);
-    }, []);
+    const handleChangeLightingMode = useCallback(
+      (nextMode: LightingMode): void => {
+        setLightingMode(nextMode);
+        if (!isReadOnlyVisitor) {
+          setStoredLightingMode(nextMode);
+        }
+        onSelectSoundRef.current?.();
+        onLightingModeChangeRef.current?.(nextMode, true);
+        sceneRef.current?.setLightingMode(nextMode);
+      },
+      [isReadOnlyVisitor],
+    );
 
     const handleToggleAutoDirector = useCallback((): void => {
       onSelectSoundRef.current?.();
@@ -319,10 +353,16 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       sceneRef.current?.selectAgent(agentId);
     }, []);
 
-    const handleStartControlAgentById = useCallback((agentId: string): void => {
-      onSelectSoundRef.current?.();
-      sceneRef.current?.startControlAgent(agentId);
-    }, []);
+    const handleStartControlAgentById = useCallback(
+      (agentId: string): void => {
+        if (isReadOnlyVisitor) {
+          return;
+        }
+        onSelectSoundRef.current?.();
+        sceneRef.current?.startControlAgent(agentId);
+      },
+      [isReadOnlyVisitor],
+    );
 
     useImperativeHandle(
       ref,
@@ -586,18 +626,22 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
               compact={isControlsCompact}
               onToggle={handleToggleAutoDirector}
             />
-            <LightingModeSwitcher
-              mode={lightingMode}
-              compact={isControlsCompact}
-              onChangeMode={handleChangeLightingMode}
-            />
-            <ThemeSwitcher
-              embedded
-              density={themeDensity}
-              activeThemeId={activeThemeId}
-              isSwitching={isThemeSwitching}
-              onSelectTheme={handleSelectTheme}
-            />
+            {!isReadOnlyVisitor && (
+              <LightingModeSwitcher
+                mode={lightingMode}
+                compact={isControlsCompact}
+                onChangeMode={handleChangeLightingMode}
+              />
+            )}
+            {!isReadOnlyVisitor && (
+              <ThemeSwitcher
+                embedded
+                density={themeDensity}
+                activeThemeId={activeThemeId}
+                isSwitching={isThemeSwitching}
+                onSelectTheme={handleSelectTheme}
+              />
+            )}
           </div>
         </div>
 
@@ -629,8 +673,9 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
             recentMessages={recentMessages}
             currentIndex={Math.max(0, selectedEntityIndex)}
             totalAgents={orderedEntities.length}
-            onControl={handleStartControlAgent}
-            onEdit={onEditAgent}
+            isReadOnlyVisitor={isReadOnlyVisitor}
+            onControl={isReadOnlyVisitor ? undefined : handleStartControlAgent}
+            onEdit={isReadOnlyVisitor ? undefined : onEditAgent}
             onClose={handleCloseInspector}
             onSelectPrev={() => handleStepAgent(-1)}
             onSelectNext={() => handleStepAgent(1)}

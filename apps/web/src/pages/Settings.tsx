@@ -13,6 +13,7 @@ import {
   getStoredCompanyThemeId,
   type OfficeThemeId,
 } from '@/features/office-canvas';
+import { useShowcaseSettings } from '@/features/showcase';
 import {
   BGM_TRACK_CATALOG,
   SOUND_CUE_CATALOG,
@@ -47,6 +48,7 @@ function extractSupabaseHost(url: string): string {
 
 export function Settings() {
   const { user } = useAuth();
+  const { updateShowcaseSettings } = useShowcaseSettings();
   const { workers } = useWorkersRealtime();
   const soundPrefs = useSoundPreferences();
   const bgmPlayback = useBgmPlaybackState();
@@ -77,7 +79,8 @@ export function Settings() {
   };
 
   const handleToggleIntroSound = (): void => {
-    updateSoundPreferences({ introEnabled: !soundPrefs.introEnabled });
+    const next = updateSoundPreferences({ introEnabled: !soundPrefs.introEnabled });
+    void updateShowcaseSettings({ intro_enabled: next.introEnabled });
     if (soundPrefs.enabled) {
       void soundFxController.play('ui:click', { bypassCooldown: true });
     }
@@ -85,6 +88,7 @@ export function Settings() {
 
   const handleToggleBgm = (): void => {
     const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+    void updateShowcaseSettings({ bgm_enabled: next.bgmEnabled });
     if (next.enabled && next.bgmEnabled) {
       void bgmPlayer.unlock();
     }
@@ -96,6 +100,7 @@ export function Settings() {
   const handleSelectBgmTrack = (trackId: BgmTrackId): void => {
     void bgmPlayer.unlock();
     updateSoundPreferences({ bgmTrackId: trackId });
+    void updateShowcaseSettings({ bgm_track_id: trackId });
     if (soundPrefs.enabled) {
       void soundFxController.play('ui:click', { bypassCooldown: true });
     }

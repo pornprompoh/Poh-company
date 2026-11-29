@@ -1,3 +1,4 @@
+import type { UserAccessRole } from '@poh-company/shared';
 import type { Session, User } from '@supabase/supabase-js';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { getSupabaseClient, supabaseEnvStatus } from '@/core/supabase-client';
@@ -7,6 +8,9 @@ export type AuthStatus = 'loading' | 'unauthenticated' | 'unauthorized' | 'authe
 export interface AuthContextValue {
   readonly status: AuthStatus;
   readonly user: User | null;
+  readonly role: UserAccessRole | null;
+  readonly isOwner: boolean;
+  readonly isVisitor: boolean;
   readonly error: string | null;
   readonly signInWithGoogle: () => Promise<void>;
   readonly signOut: () => Promise<void>;
@@ -14,11 +18,29 @@ export interface AuthContextValue {
 
 export const AuthContext = createContext<AuthContextValue | null>(null);
 
+function resolveOwnerEmailFallback(): string | null {
+  const raw = import.meta.env.VITE_OWNER_EMAIL;
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isMatchingOwnerEmail(email: string | undefined): boolean {
+  const configuredOwner = resolveOwnerEmailFallback();
+  if (configuredOwner === null || typeof email !== 'string') {
+    return false;
+  }
+  return email.trim().toLowerCase() === configuredOwner;
+}
+
 export function useAuthProviderState(): AuthContextValue {
   const [status, setStatus] = useState<AuthStatus>(
     supabaseEnvStatus.isConfigured ? 'loading' : 'unauthenticated',
   );
   const [user, setUser] = useState<User | null>(null);
+  const [role, setRole] = useState<UserAccessRole | null>(null);
   const [error, setError] = useState<string | null>(null);
   const checkSequenceRef = useRef(0);
 
@@ -27,6 +49,7 @@ export function useAuthProviderState(): AuthContextValue {
 
     if (!session) {
       setUser(null);
+      setRole(null);
       setError(null);
       setStatus('unauthenticated');
       return;
@@ -35,24 +58,46 @@ export function useAuthProviderState(): AuthContextValue {
     setUser(session.user);
     setError(null);
 
+    if (session.user.is_anonymous === true) {
+      setRole(null);
+      setStatus('unauthorized');
+      return;
+    }
+
     const supabase = getSupabaseClient();
-    const { data, error: rpcError } = await supabase.rpc('is_owner');
+    const { data: rpcRole, error: roleRpcError } = await supabase.rpc('get_my_role');
 
     if (seq !== checkSequenceRef.current) {
       return;
     }
 
-    if (rpcError) {
-      setError(rpcError.message);
-      setStatus('unauthorized');
-      return;
-    }
-
-    if (data === true) {
+    if (!roleRpcError && (rpcRole === 'owner' || rpcRole === 'visitor')) {
+      setRole(rpcRole);
       setStatus('authenticated');
       return;
     }
 
+    // Fallback when get_my_role() has not been migrated yet: check is_owner() + VITE_OWNER_EMAIL
+    const { data: ownerFlag, error: ownerRpcError } = await supabase.rpc('is_owner');
+
+    if (seq !== checkSequenceRef.current) {
+      return;
+    }
+
+    if (ownerFlag === true || isMatchingOwnerEmail(session.user.email)) {
+      setRole('owner');
+      setStatus('authenticated');
+      return;
+    }
+
+    if (!ownerRpcError && ownerFlag === false) {
+      setRole('visitor');
+      setStatus('authenticated');
+      return;
+    }
+
+    setError(roleRpcError?.message ?? ownerRpcError?.message ?? 'Unable to verify account role');
+    setRole(null);
     setStatus('unauthorized');
   }, []);
 
@@ -115,12 +160,16 @@ export function useAuthProviderState(): AuthContextValue {
     }
 
     setUser(null);
+    setRole(null);
     setStatus('unauthenticated');
   }, []);
 
   return {
     status,
     user,
+    role,
+    isOwner: role === 'owner',
+    isVisitor: role === 'visitor',
     error,
     signInWithGoogle,
     signOut,

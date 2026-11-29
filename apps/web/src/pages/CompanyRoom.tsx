@@ -45,6 +45,7 @@ import {
   type OfficeThemeId,
 } from '@/features/office-canvas';
 import { PreviewPanel } from '@/features/preview-panel';
+import { useShowcaseSettings } from '@/features/showcase';
 import {
   BGM_TRACK_CATALOG,
   attachSoundFxListener,
@@ -130,12 +131,24 @@ function parseWorkflowGraph(raw: unknown): WorkflowGraph {
   return { nodes, edges };
 }
 
+function parseShowcaseLightingMode(raw: string): LightingMode {
+  if (raw === 'day' || raw === 'night' || raw === 'auto') {
+    return raw;
+  }
+  return 'auto';
+}
+
 export function CompanyRoom() {
   const { slug = '' } = useParams();
   const [searchParams] = useSearchParams();
   const requestedProjectId = searchParams.get('project');
   const consumedQueryProjectIdRef = useRef<string | null>(null);
-  const { user } = useAuth();
+  const { user, isOwner, isVisitor } = useAuth();
+  const {
+    settings: showcaseSettings,
+    loaded: showcaseLoaded,
+    updateShowcaseSettings,
+  } = useShowcaseSettings();
 
   const [company, setCompany] = useState<Company | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -157,7 +170,7 @@ export function CompanyRoom() {
   const soundPrefs = useSoundPreferences();
 
   const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
-  const { workers, availability } = useWorkersRealtime();
+  const { workers, availability } = useWorkersRealtime({ enabled: isOwner });
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
   const projectMessagesResult = useProjectMessages(selectedProjectId);
   const {
@@ -355,9 +368,21 @@ export function CompanyRoom() {
       soundFxController.setActiveTheme(themeId);
       if (userInitiated) {
         void soundFxController.play('theme:switch', { themeOverride: themeId });
+        if (isOwner) {
+          void updateShowcaseSettings({ base_theme_id: themeId });
+        }
       }
     },
-    [],
+    [isOwner, updateShowcaseSettings],
+  );
+
+  const handleOfficeLightingChange = useCallback(
+    (mode: LightingMode, userInitiated: boolean): void => {
+      if (userInitiated && isOwner) {
+        void updateShowcaseSettings({ lighting_mode: mode });
+      }
+    },
+    [isOwner, updateShowcaseSettings],
   );
 
   const handleOfficeDoorSound = useCallback((action: 'open' | 'close'): void => {
@@ -463,17 +488,23 @@ export function CompanyRoom() {
         active: officeSnapshot.autoDirectorEnabled,
         onSelect: () => officeCanvasRef.current?.toggleAutoDirector(),
       },
-      {
-        id: 'action:toggle-workflow',
-        group: 'Quick Actions',
-        label: workflowOverlayOpen ? 'Close Workflow Node Editor' : 'Open Workflow Node Editor',
-        keywords: 'graph nodes edges workflow pipeline',
-        active: workflowOverlayOpen,
-        onSelect: () => {
-          void soundFxController.play('ui:click');
-          setWorkflowOverlayOpen((open) => !open);
-        },
-      },
+      ...(isOwner
+        ? [
+            {
+              id: 'action:toggle-workflow',
+              group: 'Quick Actions',
+              label: workflowOverlayOpen
+                ? 'Close Workflow Node Editor'
+                : 'Open Workflow Node Editor',
+              keywords: 'graph nodes edges workflow pipeline',
+              active: workflowOverlayOpen,
+              onSelect: () => {
+                void soundFxController.play('ui:click');
+                setWorkflowOverlayOpen((open) => !open);
+              },
+            },
+          ]
+        : []),
       {
         id: 'action:reset-camera',
         group: 'Quick Actions',
@@ -483,68 +514,74 @@ export function CompanyRoom() {
       },
     ];
 
-    // 2. Base Themes
-    for (const theme of OFFICE_THEMES) {
-      items.push({
-        id: `theme:${theme.id}`,
-        group: 'Base Themes',
-        label: `Theme: ${theme.name}`,
-        keywords: `base theme skin ${theme.id} ${theme.tagline}`,
-        dotColor: theme.previewSwatches[2],
-        active: officeSnapshot.activeThemeId === theme.id,
-        onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
-      });
-    }
+    if (isOwner) {
+      // 2. Base Themes (Owner only)
+      for (const theme of OFFICE_THEMES) {
+        items.push({
+          id: `theme:${theme.id}`,
+          group: 'Base Themes',
+          label: `Theme: ${theme.name}`,
+          keywords: `base theme skin ${theme.id} ${theme.tagline}`,
+          dotColor: theme.previewSwatches[2],
+          active: officeSnapshot.activeThemeId === theme.id,
+          onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
+        });
+      }
 
-    // 3. Lighting
-    const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
-      { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
-      { mode: 'day', label: 'Lighting: Day' },
-      { mode: 'night', label: 'Lighting: Night' },
-    ];
-    for (const entry of lightingEntries) {
-      items.push({
-        id: `lighting:${entry.mode}`,
-        group: 'Lighting',
-        label: entry.label,
-        keywords: `light sun moon day night auto ${entry.mode}`,
-        active: officeSnapshot.lightingMode === entry.mode,
-        onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
-      });
-    }
+      // 3. Lighting (Owner only)
+      const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
+        { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
+        { mode: 'day', label: 'Lighting: Day' },
+        { mode: 'night', label: 'Lighting: Night' },
+      ];
+      for (const entry of lightingEntries) {
+        items.push({
+          id: `lighting:${entry.mode}`,
+          group: 'Lighting',
+          label: entry.label,
+          keywords: `light sun moon day night auto ${entry.mode}`,
+          active: officeSnapshot.lightingMode === entry.mode,
+          onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
+        });
+      }
 
-    // 4. Background Music (BGM)
-    items.push({
-      id: 'bgm:toggle',
-      group: 'Background Music',
-      label: soundPrefs.bgmEnabled ? 'Pause Background Music (BGM)' : 'Play Background Music (BGM)',
-      keywords: 'music bgm audio toggle play pause',
-      active: soundPrefs.bgmEnabled,
-      onSelect: () => {
-        const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
-        if (next.enabled && next.bgmEnabled) {
-          void bgmPlayer.unlock();
-        }
-        void soundFxController.play('ui:click');
-      },
-    });
-    for (const track of BGM_TRACK_CATALOG) {
+      // 4. Background Music (Owner only — synced to showcase_settings)
       items.push({
-        id: `bgm:${track.id}`,
+        id: 'bgm:toggle',
         group: 'Background Music',
-        label: `Music: ${track.title}`,
-        keywords: `bgm track music lofi synth ${track.mood}`,
-        dotColor: track.accentHex,
-        active: soundPrefs.bgmTrackId === track.id,
+        label: soundPrefs.bgmEnabled
+          ? 'Pause Background Music (BGM)'
+          : 'Play Background Music (BGM)',
+        keywords: 'music bgm audio toggle play pause',
+        active: soundPrefs.bgmEnabled,
         onSelect: () => {
-          void bgmPlayer.unlock();
-          updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+          const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+          void updateShowcaseSettings({ bgm_enabled: next.bgmEnabled });
+          if (next.enabled && next.bgmEnabled) {
+            void bgmPlayer.unlock();
+          }
           void soundFxController.play('ui:click');
         },
       });
+      for (const track of BGM_TRACK_CATALOG) {
+        items.push({
+          id: `bgm:${track.id}`,
+          group: 'Background Music',
+          label: `Music: ${track.title}`,
+          keywords: `bgm track music lofi synth ${track.mood}`,
+          dotColor: track.accentHex,
+          active: soundPrefs.bgmTrackId === track.id,
+          onSelect: () => {
+            void bgmPlayer.unlock();
+            updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+            void updateShowcaseSettings({ bgm_track_id: track.id, bgm_enabled: true });
+            void soundFxController.play('ui:click');
+          },
+        });
+      }
     }
 
-    // 5. Agents (Focus & Control)
+    // 5. Agents (Focus available to everyone; Control restricted to Owner)
     officeSnapshot.orderedAgents.forEach((agent, idx) => {
       const color = agent.sprite_config.color ?? '#38bdf8';
       items.push({
@@ -558,22 +595,25 @@ export function CompanyRoom() {
       });
     });
 
-    for (const agent of officeSnapshot.orderedAgents) {
-      const color = agent.sprite_config.color ?? '#34d399';
-      items.push({
-        id: `control:${agent.id}`,
-        group: 'Control Character',
-        label: `Control: ${agent.name}`,
-        keywords: `agent control walk wasd play ${agent.role_key}`,
-        dotColor: color,
-        onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
-      });
+    if (isOwner) {
+      for (const agent of officeSnapshot.orderedAgents) {
+        const color = agent.sprite_config.color ?? '#34d399';
+        items.push({
+          id: `control:${agent.id}`,
+          group: 'Control Character',
+          label: `Control: ${agent.name}`,
+          keywords: `agent control walk wasd play ${agent.role_key}`,
+          dotColor: color,
+          onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
+        });
+      }
     }
 
     return items;
   }, [
     handleToggleChatPanelShortcut,
     handleToggleMasterMuteShortcut,
+    isOwner,
     officeSnapshot.activeThemeId,
     officeSnapshot.autoDirectorEnabled,
     officeSnapshot.lightingMode,
@@ -581,8 +621,16 @@ export function CompanyRoom() {
     soundPrefs.bgmEnabled,
     soundPrefs.bgmTrackId,
     soundPrefs.enabled,
+    updateShowcaseSettings,
     workflowOverlayOpen,
   ]);
+
+  const syncedShowcaseThemeId: OfficeThemeId | undefined =
+    isVisitor && showcaseLoaded ? showcaseSettings.base_theme_id : undefined;
+  const syncedShowcaseLightingMode: LightingMode | undefined =
+    isVisitor && showcaseLoaded
+      ? parseShowcaseLightingMode(showcaseSettings.lighting_mode)
+      : undefined;
 
   const officeStageSlot = (
     <OfficeCanvas
@@ -595,11 +643,15 @@ export function CompanyRoom() {
       lastEvent={lastEvent}
       activeProject={selectedProject}
       recentMessages={projectMessagesResult.messages}
-      overlayOpen={workflowOverlayOpen}
+      overlayOpen={isOwner && workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
-      onEditAgent={handleEditAgentFromInspector}
+      isReadOnlyVisitor={isVisitor}
+      syncedThemeId={syncedShowcaseThemeId}
+      syncedLightingMode={syncedShowcaseLightingMode}
+      onEditAgent={isOwner ? handleEditAgentFromInspector : undefined}
       onSelectSound={handleSelectAgentSound}
       onThemeChange={handleOfficeThemeChange}
+      onLightingModeChange={handleOfficeLightingChange}
       onDoorSound={handleOfficeDoorSound}
       onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
       onFootstepSurface={handleOfficeFootstepSurface}
@@ -608,7 +660,7 @@ export function CompanyRoom() {
     />
   );
 
-  const workflowOverlaySlot = (
+  const workflowOverlaySlot = isOwner ? (
     <NodeEditorOverlay
       companyId={company?.id}
       workflowGraph={company?.workflow_graph ?? null}
@@ -617,7 +669,7 @@ export function CompanyRoom() {
       onClose={() => setWorkflowOverlayOpen(false)}
       onGraphSaved={handleGraphSaved}
     />
-  );
+  ) : null;
 
   const sidePanelSlot = (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
@@ -658,6 +710,7 @@ export function CompanyRoom() {
             companyReady={company !== null}
             companySlug={company?.slug ?? slug}
             hasOnlineWorker={availability.hasOnlineWorker}
+            isReadOnlyVisitor={isVisitor}
             projects={projects}
             queuePositionMap={queuePositionMap}
             queuedCount={queuedCount}
@@ -673,7 +726,7 @@ export function CompanyRoom() {
             prefetchedMessages={projectMessagesResult}
           />
         ) : (
-          <PreviewPanel project={selectedProject} />
+          <PreviewPanel project={selectedProject} isReadOnlyVisitor={isVisitor} />
         )}
       </div>
     </div>
@@ -685,15 +738,17 @@ export function CompanyRoom() {
         companyName={company?.name ?? slug}
         companySlug={slug}
         actions={
-          <Button
-            variant={workflowOverlayOpen ? 'secondary' : 'outline'}
-            size="sm"
-            className="h-8 px-2.5 text-xs"
-            onClick={() => setWorkflowOverlayOpen((open) => !open)}
-          >
-            <Workflow className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Workflow</span>
-          </Button>
+          isOwner ? (
+            <Button
+              variant={workflowOverlayOpen ? 'secondary' : 'outline'}
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={() => setWorkflowOverlayOpen((open) => !open)}
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Workflow</span>
+            </Button>
+          ) : undefined
         }
       />
 
@@ -701,7 +756,7 @@ export function CompanyRoom() {
         stageSlot={officeStageSlot}
         panelSlot={sidePanelSlot}
         overlaySlot={workflowOverlaySlot}
-        overlayOpen={workflowOverlayOpen}
+        overlayOpen={isOwner && workflowOverlayOpen}
         stageLabel="Office"
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
         storageKey="poh-company:room-split-pane"
@@ -715,14 +770,16 @@ export function CompanyRoom() {
         onClose={() => setCommandPaletteOpen(false)}
       />
 
-      <AgentFormDrawer
-        open={editingAgent !== null}
-        agent={editingAgent}
-        localOllamaModels={localOllamaModels}
-        onClose={() => setEditingAgent(null)}
-        onCreate={handleCreateAgentFromRoom}
-        onUpdate={handleUpdateAgentFromRoom}
-      />
+      {isOwner && (
+        <AgentFormDrawer
+          open={editingAgent !== null}
+          agent={editingAgent}
+          localOllamaModels={localOllamaModels}
+          onClose={() => setEditingAgent(null)}
+          onCreate={handleCreateAgentFromRoom}
+          onUpdate={handleUpdateAgentFromRoom}
+        />
+      )}
     </div>
   );
 }
