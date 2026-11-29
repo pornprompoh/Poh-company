@@ -2,12 +2,26 @@ import {
   DEFAULT_LLM_MODELS,
   type LlmModelOverrides,
 } from '../config/env-loader.js';
+import { assembleBudgetedContext } from '../context/context-budget-guard.js';
+import {
+  type ExecutionPurpose,
+  type ModelTieringMode,
+  type CandidateModelSpec,
+  inferExecutionPurpose,
+  isModelVisionCapable,
+  resolveModelCandidates,
+} from './model-tier-router.js';
 import {
   type LlmMessage,
   type LlmMessageContentPart,
   type LlmTokenUsage,
   type OllamaClient,
 } from './ollama-client.js';
+import {
+  PROVIDER_SAFE_INPUT_CHARS,
+  ProviderHealthRegistry,
+  estimateMessagesTokens,
+} from './provider-health.js';
 import {
   LlmProviderError,
   type LlmProvider,
@@ -39,6 +53,8 @@ export interface ModelRouterOptions {
   readonly modelOverrides?: Partial<LlmModelOverrides>;
   readonly defaultTimeoutMs?: number;
   readonly fetchFn?: typeof fetch;
+  readonly healthRegistry?: ProviderHealthRegistry;
+  readonly tieringMode?: ModelTieringMode;
 }
 
 export interface LlmCompletionRequest {
@@ -52,6 +68,8 @@ export interface LlmCompletionRequest {
   readonly timeoutMs?: number;
   readonly allowOllamaEmergencyFallback?: boolean;
   readonly abortSignal?: AbortSignal;
+  readonly roleKey?: string;
+  readonly executionPurpose?: ExecutionPurpose;
 }
 
 export interface LlmCompletionResult {
@@ -179,6 +197,8 @@ function isFallbackEligibleError(error: LlmProviderError): boolean {
 
 export class ModelRouter {
   private readonly rateLimiter: RateLimiter;
+  private readonly healthRegistry: ProviderHealthRegistry;
+  private readonly tieringMode: ModelTieringMode;
   private readonly ollamaClient: OllamaClient;
   private readonly geminiApiKey: string | undefined;
   private readonly groqApiKey: string | undefined;
@@ -188,12 +208,23 @@ export class ModelRouter {
 
   public constructor(options: ModelRouterOptions) {
     this.rateLimiter = options.rateLimiter;
+    this.healthRegistry =
+      options.healthRegistry ?? new ProviderHealthRegistry({ rateLimiter: options.rateLimiter });
+    this.tieringMode = options.tieringMode ?? 'auto';
     this.ollamaClient = options.ollamaClient;
     this.geminiApiKey = options.geminiApiKey;
     this.groqApiKey = options.groqApiKey;
     this.models = { ...DEFAULT_LLM_MODELS, ...options.modelOverrides };
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  public getHealthRegistry(): ProviderHealthRegistry {
+    return this.healthRegistry;
+  }
+
+  public getTieringMode(): ModelTieringMode {
+    return this.tieringMode;
   }
 
   public resolveModelAlias(alias: string): ModelAliasTarget {
@@ -267,71 +298,183 @@ export class ModelRouter {
       };
     }
 
-    let fallbackReason: string | undefined;
+    const fallbackTarget =
+      request.fallbackModel !== undefined ? this.resolveModelAlias(request.fallbackModel) : null;
+    const hasImages =
+      request.imagesBase64Webp !== undefined && request.imagesBase64Webp.length > 0;
+    const executionPurpose =
+      request.executionPurpose ?? inferExecutionPurpose(request.roleKey ?? 'coding', hasImages);
+    const estimatedTokens = estimateMessagesTokens(messages);
 
-    const preflightSkipReason = this.getPreflightSkipReason(primaryTarget.provider);
-    if (preflightSkipReason !== undefined) {
-      fallbackReason = preflightSkipReason;
-    } else {
-      try {
-        if (request.abortSignal?.aborted) {
-          throw createCallerAbortError();
+    const configuredProviders = new Set<LlmProvider>();
+    if (this.geminiApiKey !== undefined && this.geminiApiKey.length > 0) {
+      configuredProviders.add('gemini');
+    }
+    if (this.groqApiKey !== undefined && this.groqApiKey.length > 0) {
+      configuredProviders.add('groq');
+    }
+    const allowOllama =
+      (request.allowOllamaEmergencyFallback ?? true) ||
+      primaryTarget.provider === 'ollama' ||
+      (fallbackTarget !== null && fallbackTarget.kind === 'llm' && fallbackTarget.provider === 'ollama');
+    if (allowOllama) {
+      configuredProviders.add('ollama');
+    }
+
+    const primarySpec: CandidateModelSpec = {
+      alias: request.primaryModel,
+      provider: primaryTarget.provider,
+      modelId: primaryTarget.modelId,
+      isVisionCapable: isModelVisionCapable(
+        primaryTarget.provider,
+        request.primaryModel,
+        primaryTarget.modelId,
+      ),
+      isAgentPrimary: true,
+    };
+
+    const fallbackSpec: CandidateModelSpec | null =
+      fallbackTarget !== null && fallbackTarget.kind === 'llm'
+        ? {
+            alias: request.fallbackModel as string,
+            provider: fallbackTarget.provider,
+            modelId: fallbackTarget.modelId,
+            isVisionCapable: isModelVisionCapable(
+              fallbackTarget.provider,
+              request.fallbackModel as string,
+              fallbackTarget.modelId,
+            ),
+            isAgentFallback: true,
+          }
+        : null;
+
+    const providerDefaults: Partial<Record<LlmProvider, CandidateModelSpec>> = {
+      gemini: {
+        alias: executionPurpose === 'vision' ? 'gemini-vision' : 'gemini-flash',
+        provider: 'gemini',
+        modelId:
+          executionPurpose === 'vision' ? this.models.geminiVision : this.models.geminiFlash,
+        isVisionCapable: true,
+      },
+      groq: {
+        alias: 'groq',
+        provider: 'groq',
+        modelId: this.models.groqDefault,
+        isVisionCapable: false,
+      },
+      ollama: {
+        alias: executionPurpose === 'inner_fix' || executionPurpose === 'coding' ? 'ollama/coder' : 'ollama/qwen',
+        provider: 'ollama',
+        modelId:
+          executionPurpose === 'inner_fix' || executionPurpose === 'coding'
+            ? this.models.ollamaCoder
+            : this.models.ollamaQwen,
+        isVisionCapable: false,
+      },
+    };
+
+    const tierResolution = resolveModelCandidates({
+      roleKey: request.roleKey ?? 'agent',
+      executionPurpose,
+      primaryCandidate: primarySpec,
+      fallbackCandidate: fallbackSpec,
+      providerDefaults,
+      configuredProviders,
+      health: this.healthRegistry,
+      estimatedTokens,
+      tieringMode: this.tieringMode,
+    });
+
+    if (request.roleKey !== undefined || request.executionPurpose !== undefined) {
+      console.info(tierResolution.summaryLog);
+    }
+
+    const failureReasons: string[] = [];
+    const primaryPreflightReason = this.getPreflightSkipReason(primaryTarget.provider);
+    if (primaryPreflightReason !== undefined) {
+      failureReasons.push(primaryPreflightReason);
+    }
+
+    let lastError: LlmProviderError | null = null;
+
+    for (const candidate of tierResolution.candidates) {
+      if (request.abortSignal?.aborted) {
+        throw createCallerAbortError();
+      }
+
+      const skipReason = this.getPreflightSkipReason(candidate.provider);
+      if (skipReason !== undefined) {
+        if (!failureReasons.includes(skipReason)) {
+          failureReasons.push(skipReason);
         }
-        const primaryResult = await this.invokeLlmTarget(primaryTarget, messages, request);
+        continue;
+      }
+
+      const isPrimaryCandidate =
+        candidate.provider === primaryTarget.provider && candidate.modelId === primaryTarget.modelId;
+
+      // TPM pre-flight safety trim if this provider is about to exceed its safe input char window
+      const safeMessages = candidate.exceedsSafeTpm
+        ? this.compressMessagesForProvider(messages, candidate.provider)
+        : messages;
+
+      try {
+        const invokeResult = await this.invokeLlmTarget(
+          { kind: 'llm', provider: candidate.provider, modelId: candidate.modelId },
+          safeMessages,
+          request,
+        );
+        this.healthRegistry.recordSuccess(candidate.provider);
+        const usedFallback = !isPrimaryCandidate;
+        const fallbackReason =
+          usedFallback && failureReasons.length > 0
+            ? failureReasons.join('; ')
+            : usedFallback
+              ? candidate.reason
+              : undefined;
+
         return {
           mode: 'llm',
-          content: primaryResult.content,
-          provider: primaryTarget.provider,
+          content: invokeResult.content,
+          provider: candidate.provider,
           requestedModel: request.primaryModel,
-          actualModel: primaryResult.actualModel,
-          usedFallback: false,
-          ...(primaryResult.usage !== undefined ? { usage: primaryResult.usage } : {}),
+          actualModel: invokeResult.actualModel,
+          usedFallback,
+          ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+          ...(invokeResult.usage !== undefined ? { usage: invokeResult.usage } : {}),
           durationMs: Date.now() - startTime,
         };
       } catch (error: unknown) {
         if (request.abortSignal?.aborted) {
           throw createCallerAbortError();
         }
-        const providerError = this.normalizeProviderError(primaryTarget.provider, error);
+        const providerError = this.normalizeProviderError(candidate.provider, error);
+        lastError = providerError;
+
         if (providerError.isRateLimit) {
-          this.rateLimiter.markRateLimited(primaryTarget.provider, providerError.retryAfterMs);
+          this.healthRegistry.recordRateLimit(candidate.provider, {
+            ...(providerError.retryAfterMs !== undefined
+              ? { retryAfterMs: providerError.retryAfterMs }
+              : {}),
+            errorMessage: providerError.message,
+          });
+        } else {
+          this.healthRegistry.recordError(candidate.provider, providerError.message);
         }
 
-        if (!isFallbackEligibleError(providerError) || request.fallbackModel === undefined) {
+        failureReasons.push(`${candidate.provider}/${candidate.modelId}: ${providerError.message}`);
+
+        if (
+          isPrimaryCandidate &&
+          !isFallbackEligibleError(providerError) &&
+          request.fallbackModel === undefined
+        ) {
           throw providerError;
         }
-
-        fallbackReason = providerError.message;
       }
     }
 
-    if (request.fallbackModel === undefined) {
-      throw new LlmProviderError({
-        provider: primaryTarget.provider,
-        message: fallbackReason ?? `Primary model "${request.primaryModel}" unavailable and no fallback configured.`,
-      });
-    }
-
-    return this.executeFallback(
-      request,
-      messages,
-      primaryTarget.provider,
-      fallbackReason,
-      startTime,
-    );
-  }
-
-  private async executeFallback(
-    request: LlmCompletionRequest,
-    messages: readonly LlmMessage[],
-    primaryTargetProvider: LlmProvider,
-    primaryFailureReason: string,
-    startTime: number,
-  ): Promise<LlmCompletionResult> {
-    const fallbackAlias = request.fallbackModel as string;
-    const fallbackTarget = this.resolveModelAlias(fallbackAlias);
-
-    if (fallbackTarget.kind === 'dom_check_queue') {
+    if (fallbackTarget !== null && fallbackTarget.kind === 'dom_check_queue') {
       return {
         mode: 'dom_check_queue',
         content: '',
@@ -339,177 +482,50 @@ export class ModelRouter {
         requestedModel: request.primaryModel,
         actualModel: 'dom_check_queue',
         usedFallback: true,
-        fallbackReason: primaryFailureReason,
+        fallbackReason:
+          failureReasons.join('; ') || `Primary "${request.primaryModel}" unavailable.`,
         durationMs: Date.now() - startTime,
       };
-    }
-
-    const allowEmergency = request.allowOllamaEmergencyFallback ?? true;
-    const fallbackSkipReason = this.getPreflightSkipReason(fallbackTarget.provider);
-
-    if (fallbackSkipReason === undefined) {
-      try {
-        if (request.abortSignal?.aborted) {
-          throw createCallerAbortError();
-        }
-        const fallbackResult = await this.invokeLlmTarget(fallbackTarget, messages, request);
-        return {
-          mode: 'llm',
-          content: fallbackResult.content,
-          provider: fallbackTarget.provider,
-          requestedModel: request.primaryModel,
-          actualModel: fallbackResult.actualModel,
-          usedFallback: true,
-          fallbackReason: primaryFailureReason,
-          ...(fallbackResult.usage !== undefined ? { usage: fallbackResult.usage } : {}),
-          durationMs: Date.now() - startTime,
-        };
-      } catch (error: unknown) {
-        if (request.abortSignal?.aborted) {
-          throw createCallerAbortError();
-        }
-        const providerError = this.normalizeProviderError(fallbackTarget.provider, error);
-        if (providerError.isRateLimit) {
-          this.rateLimiter.markRateLimited(fallbackTarget.provider, providerError.retryAfterMs);
-        }
-
-        if (!allowEmergency || fallbackTarget.provider === 'ollama') {
-          const crossCloud = await this.tryCrossCloudFallback(
-            request,
-            messages,
-            primaryTargetProvider,
-            `${primaryFailureReason}; fallback ${fallbackAlias} failed: ${providerError.message}`,
-            startTime,
-          );
-          if (crossCloud !== null) {
-            return crossCloud;
-          }
-
-          throw new LlmProviderError({
-            provider: providerError.provider,
-            ...(providerError.statusCode !== undefined
-              ? { statusCode: providerError.statusCode }
-              : {}),
-            isRateLimit: providerError.isRateLimit,
-            ...(providerError.retryAfterMs !== undefined
-              ? { retryAfterMs: providerError.retryAfterMs }
-              : {}),
-            isAuthError: providerError.isAuthError,
-            isTimeout: providerError.isTimeout,
-            isNetworkError: providerError.isNetworkError,
-            message:
-              `Primary "${request.primaryModel}" unavailable (${primaryFailureReason}); ` +
-              `fallback "${fallbackAlias}" failed: ${providerError.message} ` +
-              `(Set GEMINI_API_KEY / GROQ_API_KEY in apps/worker/.env or start local Ollama.)`,
-          });
-        }
-
-        return this.executeOllamaEmergencyFallback(
-          request,
-          messages,
-          `${primaryFailureReason}; fallback ${fallbackAlias} failed: ${providerError.message}`,
-          startTime,
-        );
-      }
-    }
-
-    if (allowEmergency && fallbackTarget.provider !== 'ollama') {
-      return this.executeOllamaEmergencyFallback(
-        request,
-        messages,
-        `${primaryFailureReason}; fallback ${fallbackAlias} skipped: ${fallbackSkipReason}`,
-        startTime,
-      );
     }
 
     throw new LlmProviderError({
-      provider: fallbackTarget.provider,
-      message: `${primaryFailureReason}; fallback ${fallbackAlias} unavailable: ${fallbackSkipReason}`,
+      provider: lastError?.provider ?? primaryTarget.provider,
+      ...(lastError?.statusCode !== undefined ? { statusCode: lastError.statusCode } : {}),
+      isRateLimit: lastError?.isRateLimit ?? false,
+      ...(lastError?.retryAfterMs !== undefined ? { retryAfterMs: lastError.retryAfterMs } : {}),
+      isAuthError: lastError?.isAuthError ?? false,
+      isTimeout: lastError?.isTimeout ?? false,
+      isNetworkError: lastError?.isNetworkError ?? false,
+      message:
+        `Primary "${request.primaryModel}" unavailable (${failureReasons.join('; ') || 'no eligible provider'}). ` +
+        `(Set GEMINI_API_KEY / GROQ_API_KEY in apps/worker/.env or start local Ollama.)`,
     });
   }
 
-  private async tryCrossCloudFallback(
-    request: LlmCompletionRequest,
+  private compressMessagesForProvider(
     messages: readonly LlmMessage[],
-    failedPrimaryProvider: LlmProvider,
-    combinedReason: string,
-    startTime: number,
-  ): Promise<LlmCompletionResult | null> {
-    const hasImages =
-      request.imagesBase64Webp !== undefined && request.imagesBase64Webp.length > 0;
-
-    // Cross-cloud free fallback when local Ollama is offline:
-    // Gemini (non-vision) -> Groq, or Groq -> Gemini Flash
-    const candidateTarget: Extract<ModelAliasTarget, { kind: 'llm' }> | null =
-      failedPrimaryProvider === 'gemini' && !hasImages
-        ? { kind: 'llm', provider: 'groq', modelId: this.models.groqDefault }
-        : failedPrimaryProvider === 'groq'
-          ? { kind: 'llm', provider: 'gemini', modelId: this.models.geminiFlash }
-          : null;
-
-    if (candidateTarget === null) {
-      return null;
+    provider: LlmProvider,
+  ): readonly LlmMessage[] {
+    const safeChars = PROVIDER_SAFE_INPUT_CHARS[provider];
+    const cloned = [...messages];
+    for (let i = cloned.length - 1; i >= 0; i -= 1) {
+      const msg = cloned[i];
+      if (msg !== undefined && msg.role === 'user' && typeof msg.content === 'string') {
+        const budgeted = assembleBudgetedContext({
+          taskAndErrors: msg.content,
+          targetProvider: provider,
+          maxTotalChars: Math.max(2_000, safeChars - 4_000),
+        });
+        if (budgeted.trimmedSections.length > 0) {
+          console.info(
+            `[context-guard] trimmed [${budgeted.trimmedSections.join(', ')}] to fit ${provider} budget (${budgeted.estimatedTokens} estTokens)`,
+          );
+          cloned[i] = { role: 'user', content: budgeted.assembledContext };
+        }
+        break;
+      }
     }
-
-    if (this.getPreflightSkipReason(candidateTarget.provider) !== undefined) {
-      return null;
-    }
-
-    try {
-      const result = await this.invokeLlmTarget(candidateTarget, messages, request);
-      return {
-        mode: 'llm',
-        content: result.content,
-        provider: candidateTarget.provider,
-        requestedModel: request.primaryModel,
-        actualModel: result.actualModel,
-        usedFallback: true,
-        fallbackReason: combinedReason,
-        ...(result.usage !== undefined ? { usage: result.usage } : {}),
-        durationMs: Date.now() - startTime,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  private async executeOllamaEmergencyFallback(
-    request: LlmCompletionRequest,
-    messages: readonly LlmMessage[],
-    combinedReason: string,
-    startTime: number,
-  ): Promise<LlmCompletionResult> {
-    const emergencyTarget: Extract<ModelAliasTarget, { kind: 'llm' }> = {
-      kind: 'llm',
-      provider: 'ollama',
-      modelId: this.models.ollamaQwen,
-    };
-
-    try {
-      const result = await this.invokeLlmTarget(emergencyTarget, messages, request);
-      return {
-        mode: 'llm',
-        content: result.content,
-        provider: 'ollama',
-        requestedModel: request.primaryModel,
-        actualModel: result.actualModel,
-        usedFallback: true,
-        fallbackReason: combinedReason,
-        ...(result.usage !== undefined ? { usage: result.usage } : {}),
-        durationMs: Date.now() - startTime,
-      };
-    } catch (error: unknown) {
-      const ollamaError = this.normalizeProviderError('ollama', error);
-      throw new LlmProviderError({
-        provider: 'ollama',
-        isNetworkError: ollamaError.isNetworkError,
-        isTimeout: ollamaError.isTimeout,
-        message:
-          `Primary "${request.primaryModel}" unavailable (${combinedReason}); ` +
-          `emergency Ollama fallback failed: ${ollamaError.message} ` +
-          `(Set GEMINI_API_KEY / GROQ_API_KEY in apps/worker/.env or start local Ollama.)`,
-      });
-    }
+    return cloned;
   }
 
   private getPreflightSkipReason(provider: LlmProvider): string | undefined {
@@ -520,7 +536,7 @@ export class ModelRouter {
       return 'Missing GROQ_API_KEY';
     }
 
-    const remainingCooldownMs = this.rateLimiter.getRemainingCooldownMs(provider);
+    const remainingCooldownMs = this.healthRegistry.getRemainingCooldownMs(provider);
     if (remainingCooldownMs > 0) {
       return `Provider "${provider}" is in cooldown (${remainingCooldownMs}ms remaining)`;
     }

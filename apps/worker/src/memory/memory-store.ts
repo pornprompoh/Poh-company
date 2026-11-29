@@ -8,7 +8,13 @@ import type {
   LessonEntry,
   LessonStoreFile,
   RecordLessonsResult,
+  SkillPromotionResult,
 } from './memory-types.js';
+import {
+  MAX_PROMOTED_RULES_PER_ROLE,
+  PROMOTION_THRESHOLD,
+  syncPromotedSkillsForRole,
+} from './skill-promoter.js';
 
 export const MEMORY_FOLDER_NAME = '.poh-memory';
 export const MAX_LESSONS_PER_ROLE = 30;
@@ -144,6 +150,10 @@ function normalizeStoredEntry(raw: unknown): LessonEntry | null {
   const nowIso = new Date().toISOString();
   const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : nowIso;
   const lastSeenAt = typeof raw.lastSeenAt === 'string' ? raw.lastSeenAt : createdAt;
+  const promotedAt =
+    typeof raw.promotedAt === 'string' && raw.promotedAt.trim().length > 0
+      ? raw.promotedAt.trim()
+      : undefined;
 
   return {
     id,
@@ -156,6 +166,7 @@ function normalizeStoredEntry(raw: unknown): LessonEntry | null {
     hitCount,
     createdAt,
     lastSeenAt,
+    ...(promotedAt !== undefined ? { promotedAt } : {}),
   };
 }
 
@@ -350,11 +361,48 @@ export async function recordLessons(options: {
     }
   }
 
-  const boundedLessons = evictExcessLessonsPerRole(
+  let boundedLessons: readonly LessonEntry[] = evictExcessLessonsPerRole(
     entries,
     nowMs,
     options.maxPerRole ?? MAX_LESSONS_PER_ROLE,
   );
+
+  // Automatic 0-LLM Skill Promotion for any touched role with lessons reaching hitCount >= 3
+  const touchedRoles = new Set<string>(options.drafts.map((d) => d.roleKey));
+  const promotions: SkillPromotionResult[] = [];
+
+  for (const roleKey of touchedRoles) {
+    const hasPromotionCandidate = boundedLessons.some(
+      (entry) =>
+        entry.roleKey === roleKey &&
+        (entry.hitCount >= PROMOTION_THRESHOLD || entry.promotedAt !== undefined),
+    );
+    if (!hasPromotionCandidate) {
+      continue;
+    }
+
+    try {
+      const synced = await syncPromotedSkillsForRole({
+        memoryRootDir: options.memoryRootDir,
+        companySlug: store.companySlug,
+        roleKey,
+        lessons: boundedLessons,
+        nowIso,
+      });
+      boundedLessons = synced.updatedLessons;
+      if (synced.result.totalRulesInFile > 0) {
+        promotions.push(synced.result);
+        if (synced.result.newlyPromotedCount > 0) {
+          console.info(
+            `[skill-promoter] promoted ${synced.result.newlyPromotedCount} rule(s) for ${roleKey} (total: ${synced.result.totalRulesInFile}/${MAX_PROMOTED_RULES_PER_ROLE})`,
+          );
+        }
+      }
+    } catch (promoErr: unknown) {
+      const reason = promoErr instanceof Error ? promoErr.message : String(promoErr);
+      console.warn(`[skill-promoter] Non-fatal promotion warning for ${roleKey}: ${reason}`);
+    }
+  }
 
   const nextStore: LessonStoreFile = {
     version: 1,
@@ -370,5 +418,6 @@ export async function recordLessons(options: {
     updatedCount,
     totalLessons: boundedLessons.length,
     filePath,
+    ...(promotions.length > 0 ? { promotions } : {}),
   };
 }

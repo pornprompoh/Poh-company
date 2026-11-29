@@ -12,6 +12,8 @@ export interface RetrieveLessonsOptions {
   readonly stackTags?: readonly string[];
   readonly promptText?: string;
   readonly retryFeedback?: string;
+  readonly excludeFingerprints?: ReadonlySet<string>;
+  readonly excludePromoted?: boolean;
   readonly maxLessons?: number;
   readonly maxChars?: number;
   readonly nowMs?: number;
@@ -65,9 +67,18 @@ export async function retrieveLessonsForRole(
   });
 
   const roleLower = options.roleKey.trim().toLowerCase();
-  const roleLessons = store.lessons.filter(
-    (entry) => entry.roleKey.trim().toLowerCase() === roleLower,
-  );
+  const roleLessons = store.lessons.filter((entry) => {
+    if (entry.roleKey.trim().toLowerCase() !== roleLower) {
+      return false;
+    }
+    if (options.excludeFingerprints?.has(entry.fingerprint) === true) {
+      return false;
+    }
+    if (options.excludePromoted === true && entry.promotedAt !== undefined) {
+      return false;
+    }
+    return true;
+  });
   if (roleLessons.length === 0) {
     return { lessons: [], markdown: '' };
   }

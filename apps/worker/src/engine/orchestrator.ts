@@ -14,12 +14,14 @@ import { buildCompactContractContext } from '../contracts/contract-loader.js';
 import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
 import { retrieveLessonsForRole } from '../memory/memory-retriever.js';
 import { recordLessons, resolveMemoryRootDir } from '../memory/memory-store.js';
+import { getPromotedSkillsDir } from '../memory/skill-promoter.js';
 import { selectSkillsForRole } from '../skills/skill-loader.js';
 import {
   detectWorkspaceStack,
   extractTriggerKeywords,
   type StackTag,
 } from '../skills/stack-detector.js';
+import type { ParsedDiagnostic } from '../verification/smart-error-parser.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -89,6 +91,7 @@ function buildStepCommitMessage(roleKey: string, summary: string): string {
 function createAbortScopedModelRouter(
   modelRouter: ModelRouter,
   abortSignal: AbortSignal,
+  roleKey: string,
 ): ModelRouter {
   return new Proxy(modelRouter, {
     get(target, prop, receiver) {
@@ -96,6 +99,7 @@ function createAbortScopedModelRouter(
         return (request: LlmCompletionRequest) =>
           target.complete({
             ...request,
+            roleKey: request.roleKey ?? roleKey,
             abortSignal: request.abortSignal ?? abortSignal,
           });
       }
@@ -145,6 +149,7 @@ export interface AgentStepResult {
   readonly retryTargetNodeId?: string;
   readonly retryIncrement?: number;
   readonly errorFingerprint?: string;
+  readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
   readonly markdownOutputs?: Readonly<Record<string, string>>;
@@ -1084,6 +1089,7 @@ export class Orchestrator {
         readonly sourceRole: string;
         readonly feedback: string;
         readonly stackTags: readonly StackTag[];
+        readonly smartDiagnostics?: readonly ParsedDiagnostic[];
       }
     >();
     let activeRetryOwnerNodeId: string | null = null;
@@ -1124,7 +1130,7 @@ export class Orchestrator {
       });
 
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
-      const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal);
+      const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal, roleKey);
       const repoMapMarkdown = REPO_MAP_ROLES.has(roleKey)
         ? (await buildRepoMap(sandbox)).markdown
         : undefined;
@@ -1139,11 +1145,13 @@ export class Orchestrator {
         project.prompt,
         pendingRetryForRole?.feedback,
       ]);
+      const promotedSkillsDir = getPromotedSkillsDir(this.memoryRootDir, company.slug);
       const skillSelection = await selectSkillsForRole({
         roleKey,
         detectedStacks: stackDetection.stacks,
         triggerKeywords,
         ...(this.skillsDir !== undefined ? { skillsDir: this.skillsDir } : {}),
+        extraSkillDirs: [promotedSkillsDir],
       });
       if (skillSelection.selected.length > 0) {
         console.info(
@@ -1153,6 +1161,7 @@ export class Orchestrator {
 
       let lessonsLearnedMarkdown = '';
       try {
+        const excludeFingerprints = new Set<string>(skillSelection.loadedPromotedFingerprints);
         const retrieved = await retrieveLessonsForRole({
           memoryRootDir: this.memoryRootDir,
           companySlug: company.slug,
@@ -1161,6 +1170,9 @@ export class Orchestrator {
           promptText: project.prompt,
           ...(pendingRetryForRole !== undefined
             ? { retryFeedback: pendingRetryForRole.feedback }
+            : {}),
+          ...(excludeFingerprints.size > 0
+            ? { excludeFingerprints, excludePromoted: true }
             : {}),
         });
         lessonsLearnedMarkdown = retrieved.markdown;
@@ -1337,6 +1349,9 @@ export class Orchestrator {
             const drafts = extractLessonsDeterministically({
               roleKey: recoveredRole,
               stackTags: pending.stackTags,
+              ...(pending.smartDiagnostics !== undefined
+                ? { smartDiagnostics: pending.smartDiagnostics }
+                : {}),
               retrySourceRole: pending.sourceRole,
               retryFeedback: pending.feedback,
             });
@@ -1465,6 +1480,9 @@ export class Orchestrator {
           sourceRole: roleKey,
           feedback: outcome.summary,
           stackTags: stackDetection.stacks,
+          ...(outcome.smartDiagnostics !== undefined
+            ? { smartDiagnostics: outcome.smartDiagnostics }
+            : {}),
         });
       }
       const nextAgent =

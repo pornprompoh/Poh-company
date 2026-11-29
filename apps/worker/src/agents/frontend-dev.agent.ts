@@ -1,3 +1,4 @@
+import { assembleBudgetedContext } from '../context/context-budget-guard.js';
 import { buildRepoMap } from '../context/repo-map-builder.js';
 import { buildCompactContractContext } from '../contracts/contract-loader.js';
 import type {
@@ -159,28 +160,36 @@ export class FrontendDevAgent implements AgentStepHandler {
       .map(([name, content]) => `### EXISTING FILE: ${name}\n\`\`\`\n${content}\n\`\`\``)
       .join('\n\n');
 
+    const targetProvider = context.modelRouter.resolveModelAlias(agent.primary_model);
+    const budgetedContext = assembleBudgetedContext({
+      taskAndErrors: [
+        `Project: ${context.project.title}`,
+        `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
+        '',
+        'Workspace File Tree:',
+        workspaceTree.treeText,
+        '',
+        'Context Documents:',
+        mdBlock || '(no markdown docs yet)',
+        existingBlock.length > 0 ? `\nExisting Workspace Files:\n${existingBlock}` : '',
+      ].join('\n'),
+      contracts:
+        contractContext.length > 0
+          ? `Machine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
+          : '',
+      repoMap: `Compact Repo Map (Files & Real Exports):\n${repoMapMarkdown}`,
+      lessons: context.lessonsLearned ?? '',
+      skills: context.roleSkills ?? '',
+      ...(targetProvider.kind === 'llm' ? { targetProvider: targetProvider.provider } : {}),
+    });
+    if (budgetedContext.trimmedSections.length > 0) {
+      console.info(
+        `[context-guard] frontend_dev trimmed [${budgetedContext.trimmedSections.join(', ')}] (${budgetedContext.estimatedTokens} estTokens)`,
+      );
+    }
+
     const userPrompt = [
-      `Project: ${context.project.title}`,
-      `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
-      '',
-      'Compact Repo Map (Files & Real Exports):',
-      repoMapMarkdown,
-      contractContext.length > 0
-        ? `\nMachine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
-        : '',
-      context.roleSkills !== undefined && context.roleSkills.length > 0
-        ? `\n${context.roleSkills}`
-        : '',
-      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
-        ? `\n${context.lessonsLearned}`
-        : '',
-      '',
-      'Workspace File Tree:',
-      workspaceTree.treeText,
-      '',
-      'Context Documents:',
-      mdBlock || '(no markdown docs yet)',
-      existingBlock.length > 0 ? `\nExisting Workspace Files:\n${existingBlock}` : '',
+      budgetedContext.assembledContext,
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
@@ -318,6 +327,8 @@ export class FrontendDevAgent implements AgentStepHandler {
           const fixCompletion = await context.modelRouter.complete({
             primaryModel: agent.primary_model,
             fallbackModel: agent.fallback_model,
+            roleKey: context.roleKey,
+            executionPurpose: 'inner_fix',
             messages: [
               { role: 'system', content: specialistSystemPrompt },
               { role: 'user', content: fixCtx.focusedFixPrompt },

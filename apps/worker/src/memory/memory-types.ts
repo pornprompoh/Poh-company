@@ -1,5 +1,6 @@
 import type { SelfCheckIssue } from '../verification/dev-self-check.js';
 import type { LayoutAuditViolation } from '../verification/layout-audit-evaluator.js';
+import type { ParsedDiagnostic } from '../verification/smart-error-parser.js';
 
 export type LessonCategory =
   | 'syntax'
@@ -23,6 +24,7 @@ export interface LessonEntry {
   readonly hitCount: number;
   readonly createdAt: string;
   readonly lastSeenAt: string;
+  readonly promotedAt?: string;
 }
 
 export interface LessonStoreFile {
@@ -46,6 +48,7 @@ export interface LessonExtractionInput {
   readonly stackTags?: readonly string[];
   readonly selfCheckIssues?: readonly SelfCheckIssue[];
   readonly layoutViolations?: readonly LayoutAuditViolation[];
+  readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly retrySourceRole?: string;
   readonly retryFeedback?: string;
 }
@@ -55,9 +58,19 @@ export interface RetrievedLesson {
   readonly score: number;
 }
 
+export interface SkillPromotionResult {
+  readonly roleKey: string;
+  readonly promotedCount: number;
+  readonly newlyPromotedCount: number;
+  readonly totalRulesInFile: number;
+  readonly filePath: string | null;
+  readonly promotedFingerprints: readonly string[];
+}
+
 export interface RecordLessonsResult {
   readonly addedCount: number;
   readonly updatedCount: number;
   readonly totalLessons: number;
   readonly filePath: string;
+  readonly promotions?: readonly SkillPromotionResult[];
 }

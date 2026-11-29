@@ -1,6 +1,7 @@
 import { extractTriggerKeywords } from '../skills/stack-detector.js';
 import type { SelfCheckIssue } from '../verification/dev-self-check.js';
 import type { LayoutAuditViolation } from '../verification/layout-audit-evaluator.js';
+import type { ParsedDiagnostic } from '../verification/smart-error-parser.js';
 import type {
   LessonCategory,
   LessonDraft,
@@ -299,9 +300,67 @@ function extractFromRetryFeedback(
   return drafts;
 }
 
+function extractFromSmartDiagnostic(
+  roleKey: string,
+  diag: ParsedDiagnostic,
+  stackTags: readonly string[],
+): LessonDraft {
+  const safeFile = diag.file ?? 'workspace';
+  if (diag.category === 'missing_export') {
+    const sym = diag.symbol ?? 'required symbol';
+    return createDraft({
+      roleKey,
+      category: 'export',
+      rule: `Always export '${sym}' from '${safeFile}' to satisfy imports and API_CONTRACT.json.`,
+      stackTags,
+      extraKeywords: [sym, safeFile, 'export', 'contract'],
+    });
+  }
+  if (diag.category === 'missing_module') {
+    return createDraft({
+      roleKey,
+      category: 'import',
+      rule: `Verify module '${diag.symbol ?? safeFile}' exists (use only Node built-ins or existing workspace files) in '${safeFile}'.`,
+      stackTags,
+      extraKeywords: [diag.symbol ?? '', safeFile, 'import'],
+    });
+  }
+  if (diag.category === 'http_endpoint') {
+    return createDraft({
+      roleKey,
+      category: 'api',
+      rule: `Ensure endpoint '${diag.symbol ?? '/api/*'}' returns the exact HTTP status and JSON keys declared in API_CONTRACT.json.`,
+      stackTags,
+      extraKeywords: ['api', 'endpoint', 'contract'],
+    });
+  }
+  if (diag.category === 'css_or_dom') {
+    return createDraft({
+      roleKey,
+      category: 'layout',
+      rule: `Verify responsive CSS layout, heading font sizes, and overflow rules at 1440px and 390px per DESIGN_TOKENS.json.`,
+      stackTags,
+      extraKeywords: ['css', 'layout', '390px', '1440px'],
+    });
+  }
+  const mappedCategory: LessonCategory =
+    diag.category === 'syntax'
+      ? 'syntax'
+      : diag.category === 'type_error' || diag.category === 'build_script'
+        ? 'build'
+        : 'qa';
+  return createDraft({
+    roleKey,
+    category: mappedCategory,
+    rule: `Prevent ${diag.category} in '${safeFile}': ${diag.message.slice(0, 110)}`,
+    stackTags,
+    extraKeywords: [safeFile, diag.category],
+  });
+}
+
 /**
  * Deterministic 0-LLM lesson extractor that converts resolved Self-Check issues,
- * Layout Audit violations, and QA/Visual retry feedback into crisp actionable rules (<= 180 chars).
+ * Layout Audit violations, Smart Diagnostics, and QA/Visual retry feedback into crisp actionable rules (<= 180 chars).
  */
 export function extractLessonsDeterministically(input: LessonExtractionInput): LessonDraft[] {
   const stackTags = input.stackTags ?? [];
@@ -310,6 +369,12 @@ export function extractLessonsDeterministically(input: LessonExtractionInput): L
   if (input.selfCheckIssues !== undefined) {
     for (const issue of input.selfCheckIssues) {
       rawDrafts.push(extractFromSelfCheckIssue(input.roleKey, issue, stackTags));
+    }
+  }
+
+  if (input.smartDiagnostics !== undefined) {
+    for (const diag of input.smartDiagnostics) {
+      rawDrafts.push(extractFromSmartDiagnostic(input.roleKey, diag, stackTags));
     }
   }
 
