@@ -131,9 +131,6 @@ export class AgentPlayerController {
   private analogScreenX = 0;
   private analogScreenY = 0;
   private lastEmoteSentAtMs = 0;
-  private analogScreenX = 0;
-  private analogScreenY = 0;
-  private lastEmoteSentAtMs = 0;
   private activePath: DeskPosition[] = [];
   private activePathIndex = 0;
   private strideAccumulator = 0;
@@ -203,67 +200,6 @@ export class AgentPlayerController {
         }
       }
     }
-  }
-
-  /**
-   * Feeds a normalized 360-degree screen-space analog vector `[-1, 1]` from the mobile
-   * Floating Virtual Joystick. Immediately cancels any active Click/Tap-to-Move path.
-   */
-  public setAnalogInput(screenDx: number, screenDy: number): void {
-    if (this.mode !== 'manual' || this.inputLocked) {
-      this.analogScreenX = 0;
-      this.analogScreenY = 0;
-      return;
-    }
-
-    const len = Math.hypot(screenDx, screenDy);
-    if (!Number.isFinite(len) || len <= 0.05) {
-      this.analogScreenX = 0;
-      this.analogScreenY = 0;
-      return;
-    }
-
-    const clampedLen = Math.min(1, len);
-    const scale = clampedLen / len;
-    this.analogScreenX = screenDx * scale;
-    this.analogScreenY = screenDy * scale;
-    this.activePath = [];
-    this.activePathIndex = 0;
-  }
-
-  public clearAnalogInput(): void {
-    this.analogScreenX = 0;
-    this.analogScreenY = 0;
-  }
-
-  public hasActiveAnalogInput(): boolean {
-    return Math.hypot(this.analogScreenX, this.analogScreenY) > 0.05;
-  }
-
-  /**
-   * Invokes the exact same proximity interaction handler as pressing keyboard `[E]`.
-   */
-  public triggerActiveInteraction(): void {
-    if (this.mode !== 'manual' || this.inputLocked) {
-      return;
-    }
-    this.onInteractPressed?.();
-  }
-
-  /**
-   * Triggers a Quick Emote with a 900ms anti-spam cooldown when actively in Control Mode.
-   */
-  public triggerQuickEmote(emote: OfficeEmoteKey): boolean {
-    if (this.mode !== 'manual' || this.inputLocked || this.controlledAgentId === null) {
-      return false;
-    }
-    const nowMs = performance.now();
-    if (nowMs - this.lastEmoteSentAtMs < EMOTE_COOLDOWN_MS) {
-      return false;
-    }
-    this.lastEmoteSentAtMs = nowMs;
-    this.onQuickEmote?.(emote);
-    return true;
   }
 
   /**
