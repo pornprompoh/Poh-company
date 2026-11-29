@@ -1,6 +1,14 @@
-import type { VisitorMailboxCategory, VisitorMailboxMessage } from '@poh-company/shared';
+import type {
+  VisitorMailboxCategory,
+  VisitorMailboxMessage,
+  VisitorMailboxQuota,
+} from '@poh-company/shared';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
+
+const DEFAULT_DAILY_LIMIT = 5;
+const COOLDOWN_MS = 15_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
 
 export interface SendMailboxMessageInput {
   readonly senderName: string;
@@ -22,6 +30,7 @@ export interface UseVisitorMailboxOptions {
 export interface UseVisitorMailboxResult {
   readonly messages: readonly VisitorMailboxMessage[];
   readonly unreadCount: number;
+  readonly quota: VisitorMailboxQuota | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly sendMessage: (input: SendMailboxMessageInput) => Promise<SendMailboxMessageResult>;
@@ -84,6 +93,71 @@ export function deriveDefaultSenderName(email: string | null | undefined): strin
   return prefix.slice(0, 60);
 }
 
+function parseMailboxQuotaRow(raw: unknown): VisitorMailboxQuota | null {
+  const row = Array.isArray(raw) ? raw[0] : raw;
+  if (!isRecord(row)) {
+    return null;
+  }
+  const dailyLimit =
+    typeof row.daily_limit === 'number' && Number.isFinite(row.daily_limit)
+      ? row.daily_limit
+      : DEFAULT_DAILY_LIMIT;
+  const usedLast24h =
+    typeof row.used_last_24h === 'number' && Number.isFinite(row.used_last_24h)
+      ? row.used_last_24h
+      : 0;
+  const remaining =
+    typeof row.remaining === 'number' && Number.isFinite(row.remaining)
+      ? Math.max(0, row.remaining)
+      : Math.max(0, dailyLimit - usedLast24h);
+
+  return {
+    daily_limit: dailyLimit,
+    used_last_24h: usedLast24h,
+    remaining,
+    next_available_at: typeof row.next_available_at === 'string' ? row.next_available_at : null,
+  };
+}
+
+function deriveLocalQuotaFallback(messages: readonly VisitorMailboxMessage[]): VisitorMailboxQuota {
+  const nowMs = Date.now();
+  const recentTimestamps = messages
+    .map((item) => Date.parse(item.created_at))
+    .filter((ts) => Number.isFinite(ts) && nowMs - ts < DAY_MS);
+
+  const used = recentTimestamps.length;
+  const remaining = Math.max(0, DEFAULT_DAILY_LIMIT - used);
+  let nextAvailableAt: string | null = null;
+
+  if (remaining === 0 && recentTimestamps.length > 0) {
+    const oldest = Math.min(...recentTimestamps);
+    nextAvailableAt = new Date(oldest + DAY_MS).toISOString();
+  } else if (recentTimestamps.length > 0) {
+    const latest = Math.max(...recentTimestamps);
+    if (latest + COOLDOWN_MS > nowMs) {
+      nextAvailableAt = new Date(latest + COOLDOWN_MS).toISOString();
+    }
+  }
+
+  return {
+    daily_limit: DEFAULT_DAILY_LIMIT,
+    used_last_24h: used,
+    remaining,
+    next_available_at: nextAvailableAt,
+  };
+}
+
+export function formatMailboxInsertError(rawMessage: string): string {
+  const upper = rawMessage.toUpperCase();
+  if (upper.includes('MAILBOX_DAILY_LIMIT_EXCEEDED')) {
+    return 'Daily limit reached (5/5 notes in 24 hours). Please try again tomorrow.';
+  }
+  if (upper.includes('MAILBOX_COOLDOWN_ACTIVE')) {
+    return 'Please wait 15 seconds before sending another note.';
+  }
+  return rawMessage;
+}
+
 /**
  * Realtime hook for `public.visitor_mailbox`.
  * - Owner receives all company visitor messages, live unread count, mark read, and delete.
@@ -95,12 +169,38 @@ export function useVisitorMailbox({
   isOwner,
 }: UseVisitorMailboxOptions): UseVisitorMailboxResult {
   const [messages, setMessages] = useState<VisitorMailboxMessage[]>([]);
+  const [quota, setQuota] = useState<VisitorMailboxQuota | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshQuota = useCallback(
+    async (fallbackMessages?: readonly VisitorMailboxMessage[]): Promise<void> => {
+      if (isOwner) {
+        setQuota(null);
+        return;
+      }
+
+      const supabase = getSupabaseClient();
+      const { data, error: rpcError } = await supabase.rpc('get_my_mailbox_quota');
+      if (rpcError === null) {
+        const parsed = parseMailboxQuotaRow(data);
+        if (parsed !== null) {
+          setQuota(parsed);
+          return;
+        }
+      }
+
+      if (fallbackMessages !== undefined) {
+        setQuota(deriveLocalQuotaFallback(fallbackMessages));
+      }
+    },
+    [isOwner],
+  );
 
   useEffect(() => {
     if (companyId === undefined || companyId.length === 0) {
       setMessages([]);
+      setQuota(null);
       setLoading(false);
       setError(null);
       return;
@@ -137,8 +237,12 @@ export function useVisitorMailbox({
             .filter((row): row is VisitorMailboxMessage => row !== null)
         : [];
 
-      setMessages(sortDescByCreatedAt(parsed));
+      const sorted = sortDescByCreatedAt(parsed);
+      setMessages(sorted);
       setLoading(false);
+      if (!isOwner) {
+        void refreshQuota(sorted);
+      }
     };
 
     void fetchMessages();
@@ -190,7 +294,7 @@ export function useVisitorMailbox({
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [companyId]);
+  }, [companyId, isOwner, refreshQuota]);
 
   const unreadCount = useMemo<number>(() => {
     if (!isOwner) {
@@ -237,7 +341,10 @@ export function useVisitorMailbox({
         .single();
 
       if (insertError !== null) {
-        return { ok: false, error: insertError.message };
+        if (!isOwner) {
+          void refreshQuota();
+        }
+        return { ok: false, error: formatMailboxInsertError(insertError.message) };
       }
 
       const created = parseMailboxRow(data);
@@ -246,13 +353,19 @@ export function useVisitorMailbox({
           if (prev.some((item) => item.id === created.id)) {
             return prev;
           }
-          return sortDescByCreatedAt([created, ...prev]);
+          const next = sortDescByCreatedAt([created, ...prev]);
+          if (!isOwner) {
+            void refreshQuota(next);
+          }
+          return next;
         });
+      } else if (!isOwner) {
+        void refreshQuota();
       }
 
       return { ok: true, error: null };
     },
-    [companyId, userEmail],
+    [companyId, isOwner, refreshQuota, userEmail],
   );
 
   const markAsRead = useCallback(
@@ -318,6 +431,7 @@ export function useVisitorMailbox({
   return {
     messages,
     unreadCount,
+    quota,
     loading,
     error,
     sendMessage,

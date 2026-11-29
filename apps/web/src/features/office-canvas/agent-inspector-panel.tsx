@@ -254,47 +254,69 @@ export function AgentInspectorPanel({
           </div>
         )}
 
-        {/* Model Routing */}
-        <div className="space-y-1.5">
-          <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-            Model Routing
-          </p>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge variant="secondary" className="font-mono text-[10px]">
-              {agent.primary_model}
-            </Badge>
-            <ArrowRight className="h-3 w-3 shrink-0 text-zinc-500" />
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {agent.fallback_model}
-            </Badge>
-          </div>
-        </div>
-
-        {/* Allowed Tools */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-              Allowed Tools
+        {/* Public Visitor Notice (strictly zero internal models/tools/prompts exposed) */}
+        {isReadOnlyVisitor && (
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2">
+            <p className="font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+              Live Presence
             </p>
-            <span className="font-mono text-[10px] text-zinc-500">
-              {agent.allowed_tools.length}
-            </span>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              {visualState === 'working'
+                ? 'Currently working on an active task in real time.'
+                : visualState === 'walk_handoff'
+                  ? 'Handing off work to a teammate across the office.'
+                  : visualState === 'alert'
+                    ? 'Waiting for owner review.'
+                    : 'Standing by at their workstation.'}
+            </p>
           </div>
-          {agent.allowed_tools.length === 0 ? (
-            <p className="font-mono text-[10px] text-zinc-600">None</p>
-          ) : (
-            <div className="flex flex-wrap gap-1">
-              {agent.allowed_tools.map((tool) => (
-                <span
-                  key={tool}
-                  className="rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-                >
-                  {tool}
-                </span>
-              ))}
+        )}
+
+        {/* Model Routing (Owner-only — never fetched or exposed to Visitors) */}
+        {!isReadOnlyVisitor && (
+          <div className="space-y-1.5">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+              Model Routing
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="secondary" className="font-mono text-[10px]">
+                {agent.primary_model}
+              </Badge>
+              <ArrowRight className="h-3 w-3 shrink-0 text-zinc-500" />
+              <Badge variant="outline" className="font-mono text-[10px]">
+                {agent.fallback_model}
+              </Badge>
             </div>
-          )}
-        </div>
+          </div>
+        )}
+
+        {/* Allowed Tools (Owner-only — never fetched or exposed to Visitors) */}
+        {!isReadOnlyVisitor && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                Allowed Tools
+              </p>
+              <span className="font-mono text-[10px] text-zinc-500">
+                {agent.allowed_tools.length}
+              </span>
+            </div>
+            {agent.allowed_tools.length === 0 ? (
+              <p className="font-mono text-[10px] text-zinc-600">None</p>
+            ) : (
+              <div className="flex flex-wrap gap-1">
+                {agent.allowed_tools.map((tool) => (
+                  <span
+                    key={tool}
+                    className="rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                  >
+                    {tool}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* System Prompt Preview (Owner-only — never exposed to Visitors) */}
         {!isReadOnlyVisitor && (

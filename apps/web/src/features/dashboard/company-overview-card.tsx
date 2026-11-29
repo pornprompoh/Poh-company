@@ -6,6 +6,7 @@ import type { CompanyOverviewSummary } from '@/features/dashboard/use-dashboard-
 
 export interface CompanyOverviewCardProps {
   readonly summary: CompanyOverviewSummary;
+  readonly isVisitor?: boolean;
 }
 
 function formatShortRelativeTime(isoTimestamp: string | null): string | null {
@@ -33,7 +34,7 @@ function formatShortRelativeTime(isoTimestamp: string | null): string | null {
   return `${diffDays}d ago`;
 }
 
-export function CompanyOverviewCard({ summary }: CompanyOverviewCardProps) {
+export function CompanyOverviewCard({ summary, isVisitor = false }: CompanyOverviewCardProps) {
   const {
     company,
     agentCount,
@@ -97,10 +98,15 @@ export function CompanyOverviewCard({ summary }: CompanyOverviewCardProps) {
             </span>
           </div>
 
-          {/* Live Project Status Counters + Open Office Cue */}
+          {/* Live Project Status Counters (Owner) or Public Showcase Cue (Visitor) */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-3">
             <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-400">
-              {totalProjects === 0 ? (
+              {isVisitor ? (
+                <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  <span>Open for visits</span>
+                </span>
+              ) : totalProjects === 0 ? (
                 <span className="text-zinc-500">No projects yet</span>
               ) : (
                 <>
@@ -124,7 +130,7 @@ export function CompanyOverviewCard({ summary }: CompanyOverviewCardProps) {
             </div>
 
             <span className="text-xs font-medium text-zinc-400 transition-colors group-hover:text-emerald-300">
-              Open Office →
+              {isVisitor ? 'Visit Office →' : 'Open Office →'}
             </span>
           </div>
         </CardContent>

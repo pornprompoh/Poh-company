@@ -240,7 +240,7 @@ export function CompanyRoom() {
     isOwner,
   });
 
-  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
+  const { agents: poolAgents, createAgent, updateAgent } = useAgentPool({ enabled: isOwner });
   const { workers, availability } = useWorkersRealtime({ enabled: isOwner });
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
   const projectMessagesResult = useProjectMessages(isOwner ? selectedProjectId : null);
@@ -254,7 +254,7 @@ export function CompanyRoom() {
     pauseProject,
     resumeProject,
     deleteProject,
-  } = useCompanyProjects(company?.id, user?.email);
+  } = useCompanyProjects(company?.id, user?.email, { enabled: isOwner });
 
   // Attach future-proof Sound FX subscriber to Client Event Bus
   useEffect(() => {
@@ -272,9 +272,12 @@ export function CompanyRoom() {
     let active = true;
 
     const loadCompany = async (): Promise<void> => {
+      const selectCols = isOwner
+        ? 'id, slug, name, domain_type, workflow_graph'
+        : 'id, slug, name, domain_type';
       const { data } = await supabase
         .from('companies')
-        .select('id, slug, name, domain_type, workflow_graph')
+        .select(selectCols)
         .eq('slug', slug)
         .maybeSingle();
 
@@ -293,12 +296,20 @@ export function CompanyRoom() {
           slug: data.slug,
           name: data.name,
           domain_type: data.domain_type,
-          workflow_graph: parseWorkflowGraph(data.workflow_graph),
+          workflow_graph: isOwner
+            ? parseWorkflowGraph(data.workflow_graph)
+            : { nodes: [], edges: [] },
         });
       }
     };
 
     void loadCompany();
+
+    if (!isOwner) {
+      return () => {
+        active = false;
+      };
+    }
 
     const channel = supabase
       .channel(`company-detail-${slug}`)
@@ -332,7 +343,7 @@ export function CompanyRoom() {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [slug]);
+  }, [isOwner, slug]);
 
   // Keep selectedProjectId valid, honoring optional ?project=<id> deep-link first
   useEffect(() => {
@@ -385,18 +396,20 @@ export function CompanyRoom() {
 
   const hydratedActiveAgent = useMemo(
     () =>
-      deriveActiveWorkingAgent({
-        projects,
-        activeProjectId: selectedProjectId,
-        messages: isVisitor ? [] : projectMessagesResult.messages,
-        agents:
-          officeSnapshot.orderedAgents.length > 0 ? officeSnapshot.orderedAgents : poolAgents,
-        workflowGraph: company?.workflow_graph ?? null,
-      }),
+      isVisitor
+        ? null
+        : deriveActiveWorkingAgent({
+            projects,
+            activeProjectId: selectedProjectId,
+            messages: projectMessagesResult.messages,
+            agents:
+              officeSnapshot.orderedAgents.length > 0 ? officeSnapshot.orderedAgents : poolAgents,
+            workflowGraph: company?.workflow_graph ?? null,
+          }),
     [
+      isVisitor,
       projects,
       selectedProjectId,
-      isVisitor,
       projectMessagesResult.messages,
       officeSnapshot.orderedAgents,
       poolAgents,
@@ -971,6 +984,7 @@ export function CompanyRoom() {
         userEmail={user?.email}
         messages={mailbox.messages}
         unreadCount={mailbox.unreadCount}
+        quota={mailbox.quota}
         loading={mailbox.loading}
         error={mailbox.error}
         onClose={() => setMailboxOpen(false)}

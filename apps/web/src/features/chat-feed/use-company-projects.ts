@@ -193,18 +193,25 @@ export function buildCleanProjectSlug(
   return `${base}-${suffix}`;
 }
 
+export interface UseCompanyProjectsOptions {
+  readonly enabled?: boolean;
+}
+
 export function useCompanyProjects(
   companyId: string | undefined,
   requestedByEmail?: string,
+  options?: UseCompanyProjectsOptions,
 ): UseCompanyProjectsResult {
+  const enabled = options?.enabled !== false;
   const [entries, setEntries] = useState<StoredProjectEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (companyId === undefined || companyId.length === 0) {
+    if (!enabled || companyId === undefined || companyId.length === 0) {
       setEntries([]);
       setLoading(false);
+      setError(null);
       return;
     }
 
@@ -294,7 +301,7 @@ export function useCompanyProjects(
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [companyId]);
+  }, [companyId, enabled]);
 
   const sendWorkerControlBroadcast = useCallback(
     (project: Project, command: WorkerControlCommand): void => {

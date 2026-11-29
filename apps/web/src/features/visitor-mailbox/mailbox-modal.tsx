@@ -1,4 +1,8 @@
-import type { VisitorMailboxCategory, VisitorMailboxMessage } from '@poh-company/shared';
+import type {
+  VisitorMailboxCategory,
+  VisitorMailboxMessage,
+  VisitorMailboxQuota,
+} from '@poh-company/shared';
 import {
   Check,
   CheckCheck,
@@ -25,6 +29,7 @@ export interface MailboxModalProps {
   readonly userEmail?: string | null;
   readonly messages: readonly VisitorMailboxMessage[];
   readonly unreadCount: number;
+  readonly quota?: VisitorMailboxQuota | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onClose: () => void;
@@ -94,6 +99,7 @@ export function MailboxModal({
   userEmail,
   messages,
   unreadCount,
+  quota = null,
   loading,
   error,
   onClose,
@@ -141,9 +147,11 @@ export function MailboxModal({
     return null;
   }
 
+  const isDailyLimitReached = !isOwner && quota !== null && quota.remaining <= 0;
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (submitting) {
+    if (submitting || isDailyLimitReached) {
       return;
     }
     setSubmitError(null);
@@ -346,21 +354,38 @@ export function MailboxModal({
             <div className="space-y-5">
               <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5">
                 <div>
-                  <label
-                    htmlFor="mailbox-sender-name"
-                    className="mb-1 block text-[11px] font-medium text-zinc-400"
-                  >
-                    Your name
-                  </label>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="mailbox-sender-name"
+                      className="text-[11px] font-medium text-zinc-400"
+                    >
+                      Your name
+                    </label>
+                    {quota !== null && (
+                      <span
+                        className={cn(
+                          'inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px]',
+                          quota.remaining === 0
+                            ? 'border-red-500/40 bg-red-500/10 text-red-300'
+                            : quota.remaining === 1
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                              : 'border-zinc-800 bg-zinc-900/90 text-zinc-400',
+                        )}
+                      >
+                        {quota.remaining}/{quota.daily_limit} left today
+                      </span>
+                    )}
+                  </div>
                   <input
                     id="mailbox-sender-name"
                     type="text"
                     maxLength={MAX_NAME_CHARS}
                     required
+                    disabled={isDailyLimitReached}
                     value={senderName}
                     onChange={(event) => setSenderName(event.target.value)}
                     placeholder="Visitor name"
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500/60 focus:outline-none"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
                   />
                 </div>
 
@@ -421,6 +446,7 @@ export function MailboxModal({
                     rows={4}
                     maxLength={MAX_MESSAGE_CHARS}
                     required
+                    disabled={isDailyLimitReached}
                     value={messageText}
                     onChange={(event) => {
                       setMessageText(event.target.value);
@@ -429,9 +455,16 @@ export function MailboxModal({
                       }
                     }}
                     placeholder="Drop a suggestion, feature idea, or say hello to the team..."
-                    className="w-full resize-none rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500/60 focus:outline-none"
+                    className="w-full resize-none rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
                   />
                 </div>
+
+                {isDailyLimitReached && (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    Daily limit reached ({quota?.daily_limit ?? 5}/{quota?.daily_limit ?? 5}). Try
+                    again tomorrow.
+                  </div>
+                )}
 
                 {submitError !== null && (
                   <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
@@ -453,6 +486,7 @@ export function MailboxModal({
                     size="sm"
                     disabled={
                       submitting ||
+                      isDailyLimitReached ||
                       senderName.trim().length === 0 ||
                       messageText.trim().length === 0
                     }

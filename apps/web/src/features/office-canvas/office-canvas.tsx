@@ -237,7 +237,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const seenMessageIdsRef = useRef<Set<string>>(new Set());
     const lastMessagesProjectIdRef = useRef<string | null>(null);
 
-    const { entities, loading, error, refetch } = useCompanyAgents(companyId);
+    const { entities, loading, error, refetch } = useCompanyAgents(companyId, isReadOnlyVisitor);
     const orderedEntities = useMemo(() => sortEntitiesByPipelineOrder(entities), [entities]);
     const orderedAgents = useMemo(
       () => orderedEntities.map((item) => item.agent),
@@ -908,6 +908,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       [orderedEntities, selectedEntityIndex],
     );
 
+    const hasActiveWorkingAgent = useMemo(
+      () =>
+        Object.values(agentVisualStates).some(
+          (state) => state === 'working' || state === 'walk_handoff',
+        ),
+      [agentVisualStates],
+    );
+
     const showPipelineBar =
       stageWidthPx >= PIPELINE_BAR_MIN_STAGE_WIDTH_PX &&
       activeProject !== null &&
@@ -1089,6 +1097,7 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
             recentMessages={isReadOnlyVisitor ? [] : recentMessages}
             agentNameById={agentNameById}
             isReadOnlyVisitor={isReadOnlyVisitor}
+            hasActiveWorkingAgent={hasActiveWorkingAgent}
             onClose={() => setOpenBoard(null)}
           />
         )}

@@ -10,6 +10,7 @@ export interface BoardSummaryModalProps {
   readonly recentMessages: readonly ProjectMessage[];
   readonly agentNameById: ReadonlyMap<string, string>;
   readonly isReadOnlyVisitor?: boolean;
+  readonly hasActiveWorkingAgent?: boolean;
   readonly onClose: () => void;
 }
 
@@ -43,6 +44,7 @@ export function BoardSummaryModal({
   recentMessages,
   agentNameById,
   isReadOnlyVisitor = false,
+  hasActiveWorkingAgent = false,
   onClose,
 }: BoardSummaryModalProps) {
   useEffect(() => {
@@ -100,16 +102,16 @@ export function BoardSummaryModal({
                   <span
                     className={cn(
                       'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium',
-                      project !== null
-                        ? STATUS_PILL_STYLES[project.status]
-                        : 'border-zinc-700 bg-zinc-800/80 text-zinc-300',
+                      hasActiveWorkingAgent
+                        ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
+                        : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
                     )}
                   >
-                    {project !== null ? project.status : 'idle'}
+                    {hasActiveWorkingAgent ? 'working' : 'open'}
                   </span>
                 </div>
                 <p className="mt-2 text-[11px] leading-relaxed text-zinc-400">
-                  Our 9-agent AI software house team collaborates across the floor in real time.
+                  Our AI software house team collaborates across the office floor in real time.
                   Walk around to greet coworkers or leave a note in the entrance mailbox!
                 </p>
               </div>
