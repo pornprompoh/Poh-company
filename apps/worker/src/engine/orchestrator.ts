@@ -1036,8 +1036,11 @@ export class Orchestrator {
         .filter((edge) => isRetryEdge(edge))
         .map((edge) => edge.source),
     );
-    let lastRetrySignature: string | null = null;
-    let consecutiveSameErrorCount = 0;
+    const retryCountByGateNode = new Map<string, number>();
+    const lastRetrySignatureByGateNode = new Map<string, string>();
+    const consecutiveSameErrorByGateNode = new Map<string, number>();
+    let activeRetryOwnerNodeId: string | null = null;
+    let totalRetriesInRun = 0;
 
     while (currentNode !== null && stepIndex <= maxStepsGuard) {
       if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
@@ -1211,47 +1214,63 @@ export class Orchestrator {
         break;
       }
 
-      if (
-        outcome.decision === 'next' &&
-        retryGateNodeIds.has(currentNode.id) &&
-        project.retry_count > 0
-      ) {
-        // Gate passed cleanly after previous retries — reset retry counter for downstream stages
-        project = { ...project, retry_count: 0 };
-        lastRetrySignature = null;
-        consecutiveSameErrorCount = 0;
-        await this.updateProjectStatus(project.id, { retry_count: 0 });
+      if (outcome.decision === 'next' && retryGateNodeIds.has(currentNode.id)) {
+        // Clear ONLY this gate's own retry state.
+        // CRITICAL: Never let an upstream gate (e.g. qa_engineer) wipe out a downstream gate's
+        // retry count (e.g. visual_reviewer), which otherwise causes an infinite retry loop.
+        retryCountByGateNode.delete(currentNode.id);
+        lastRetrySignatureByGateNode.delete(currentNode.id);
+        consecutiveSameErrorByGateNode.delete(currentNode.id);
+
+        if (activeRetryOwnerNodeId === currentNode.id && project.retry_count > 0) {
+          activeRetryOwnerNodeId = null;
+          project = { ...project, retry_count: 0 };
+          await this.updateProjectStatus(project.id, { retry_count: 0 });
+        }
       }
 
       if (outcome.decision === 'retry') {
         const increment = outcome.retryIncrement ?? 1;
-        const nextRetryCount = project.retry_count + increment;
-        project = { ...project, retry_count: nextRetryCount };
-        await this.updateProjectStatus(project.id, { retry_count: nextRetryCount });
+        const prevGateRetries =
+          retryCountByGateNode.get(currentNode.id) ??
+          (activeRetryOwnerNodeId === null ? project.retry_count : 0);
+        const nextGateRetryCount = prevGateRetries + increment;
+        retryCountByGateNode.set(currentNode.id, nextGateRetryCount);
+        activeRetryOwnerNodeId = currentNode.id;
+        totalRetriesInRun += increment;
+
+        project = { ...project, retry_count: nextGateRetryCount };
+        await this.updateProjectStatus(project.id, { retry_count: nextGateRetryCount });
 
         const currentFingerprint =
           outcome.errorFingerprint ?? normalizeErrorFingerprint(outcome.summary);
         const signature = `${currentNode.id}::${currentFingerprint}`;
-        if (lastRetrySignature === signature) {
-          consecutiveSameErrorCount += 1;
+        const prevGateSig = lastRetrySignatureByGateNode.get(currentNode.id);
+        let consecutiveSameErrorCount = 1;
+        if (prevGateSig === signature) {
+          consecutiveSameErrorCount = (consecutiveSameErrorByGateNode.get(currentNode.id) ?? 1) + 1;
         } else {
-          lastRetrySignature = signature;
-          consecutiveSameErrorCount = 1;
+          lastRetrySignatureByGateNode.set(currentNode.id, signature);
         }
+        consecutiveSameErrorByGateNode.set(currentNode.id, consecutiveSameErrorCount);
 
-        // Strict Loop Protection with Progress Awareness:
-        // - If the SAME error repeats, enforce the tight ceiling (this.maxRetries, default 3).
-        // - If each retry surfaces a genuinely DIFFERENT error (agent fixed the previous bug!),
-        //   allow up to LOOP_GUARDRAILS.maxRetriesCeiling (5) before pausing so multi-issue
-        //   projects finish end-to-end without looping forever.
+        // Strict Per-Gate Loop Protection with Progress Awareness:
+        // - Same error repeating at the same gate -> stop tightly at this.maxRetries (default 3).
+        // - Visual Reviewer retries (often slightly reworded Vision descriptions) -> cap at this.maxRetries (default 3).
+        // - Genuinely different progressive errors at QA -> allow up to LOOP_GUARDRAILS.maxRetriesCeiling (5).
+        // - Hard per-run total retry cap across all gates prevents ping-pong loops forever.
         const isStuckSameError = consecutiveSameErrorCount >= this.maxRetries;
+        const isVisualGate = currentNode.id === 'visual_reviewer' || roleKey === 'visual_reviewer';
         const effectiveCeiling =
-          consecutiveSameErrorCount >= 2 ? this.maxRetries : LOOP_GUARDRAILS.maxRetriesCeiling;
+          consecutiveSameErrorCount >= 2 || isVisualGate
+            ? this.maxRetries
+            : LOOP_GUARDRAILS.maxRetriesCeiling;
+        const hitHardRunCap = totalRetriesInRun >= LOOP_GUARDRAILS.maxRetriesCeiling + 2;
 
-        if (isStuckSameError || nextRetryCount >= effectiveCeiling) {
+        if (isStuckSameError || nextGateRetryCount >= effectiveCeiling || hitHardRunCap) {
           const ceilingLabel = isStuckSameError ? this.maxRetries : effectiveCeiling;
           const alertMessage =
-            `Loop ceiling reached (${nextRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
+            `Loop ceiling reached (${nextGateRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
             `Auto-paused for Owner review. Last note: ${outcome.summary}`;
 
           await this.hybridContext.writeRawLog(sandbox, {

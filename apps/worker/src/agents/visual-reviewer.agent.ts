@@ -364,7 +364,8 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '  "issues": [{ "viewport": "1440" | "390" | "both", "severity": "high" | "medium" | "low", "description": "...", "suggestedFix": "..." }],',
       '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
       '}',
-      'Rule: Fail ("passed": false) ONLY for real visual/usability defects (overlapping layout, horizontal overflow on 390px, unreadable contrast, broken components, or runtime errors); avoid nitpicking minor subjective spacing.',
+      'Rule 1: Fail ("passed": false with at least one "severity": "high" issue) ONLY for real blocking visual/functional defects (blank page, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, missing core feature from SPEC.md, broken images, or runtime errors).',
+      'Rule 2: NEVER fail by guessing exact CSS pixel numbers (e.g. estimating whether a heading is 72px vs 64px, exact margin px, or exact hex shade) from a compressed screenshot when layout and DOM diagnostics are healthy. Record minor styling polish as "severity": "low" or "medium" with "passed": true.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.visual_reviewer;
@@ -430,7 +431,15 @@ export class VisualReviewerAgent implements AgentStepHandler {
       const hasCriticalRuntimeError = captures.some(
         (c) => c.pageErrors.length > 0 || c.consoleErrors.length > 0,
       );
-      passed = visionPassed && !hasCriticalRuntimeError;
+      const hasHighSeverityVisionIssue = visionIssues.some((issue) => issue.severity === 'high');
+      const onlyNonBlockingPolish =
+        !visionPassed &&
+        domEval.passed &&
+        !hasCriticalRuntimeError &&
+        visionIssues.length > 0 &&
+        !hasHighSeverityVisionIssue;
+
+      passed = (visionPassed || onlyNonBlockingPolish) && !hasCriticalRuntimeError;
 
       reportIssuesLines = [
         ...visionIssues.map(
@@ -442,11 +451,13 @@ export class VisualReviewerAgent implements AgentStepHandler {
         ),
       ];
 
-      summary =
-        (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
-        (passed
-          ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel}.`
-          : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s).`);
+      const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
+      summary = onlyNonBlockingPolish
+        ? `Visual Reviewer passed with minor advisory notes (no high-severity or DOM/runtime defects): ${rawSummary ?? `${visionIssues.length} minor polish note(s).`}`
+        : (rawSummary ??
+          (passed
+            ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel}.`
+            : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s).`));
     }
 
     const visualReportMarkdown = [

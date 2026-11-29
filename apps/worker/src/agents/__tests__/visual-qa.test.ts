@@ -551,4 +551,119 @@ describe('Phase 3 Step 3.3 — Visual QA, WebP Storage Cleaner & Visual Reviewer
     assert.ok(report.includes('**FAIL**'));
     assert.ok(report.includes('Horizontal overflow'));
   });
+
+  it('VisualReviewerAgent auto-passes with advisory notes when DOM/runtime are clean and Vision only reports medium/low nitpicks', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'visual-nitpick-app',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'visual-nitpick', type: 'module', scripts: { start: 'node server.mjs' } }),
+    );
+    await sandbox.writeFile(
+      'server.mjs',
+      [
+        "import http from 'node:http';",
+        'const server = http.createServer((_req, res) => {',
+        "  res.writeHead(200, { 'Content-Type': 'text/html' });",
+        "  res.end('<h1>Hi</h1>');",
+        '});',
+        "server.listen(Number(process.env.PORT), '127.0.0.1');",
+        '',
+      ].join('\n'),
+    );
+
+    const pngBuffer = await createTinyPngBuffer();
+    const playwrightQaTool = createMockPlaywrightQaTool({ pngBuffer });
+    const { cleaner } = createMockStorageCleaner();
+
+    const mockFetchNitpick: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  passed: false,
+                  score: 86,
+                  issues: [
+                    {
+                      viewport: 'both',
+                      severity: 'medium',
+                      description: 'Heading font size looks slightly smaller than 72px token.',
+                      suggestedFix: 'Verify heading font size token.',
+                    },
+                  ],
+                  summary: 'Layout is centered cleanly, minor typography size nitpick.',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: { gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 } },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetchNitpick,
+    });
+
+    const project: Project = {
+      id: 'proj-vis-nitpick',
+      company_id: VISUAL_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'visual-nitpick-app',
+      title: 'Visual Nitpick App',
+      prompt: 'Render Hi cleanly',
+      status: 'running',
+      current_node_id: 'visual_reviewer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const result = await new VisualReviewerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project,
+      company: VISUAL_COMPANY,
+      node: VISUAL_COMPANY.workflow_graph.nodes[1]!,
+      agent: VISUAL_AGENT,
+      roleKey: 'visual_reviewer',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter,
+      processManager,
+      playwrightQaTool,
+      storageCleanerTool: cleaner,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'devops_release');
+    assert.ok(result.summary.includes('advisory notes'));
+  });
 });

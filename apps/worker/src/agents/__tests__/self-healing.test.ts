@@ -683,4 +683,107 @@ describe('Self-Healing Dev/QA Execution & Progress-Aware Loop Protection', () =>
     assert.ok(report.includes('**FAIL**'));
     assert.ok(report.includes('Workspace Integrity'));
   });
+
+  it('Orchestrator does NOT let upstream QA pass wipe out Visual Reviewer retry count (prevents infinite 10+ round loops)', async () => {
+    const projectState: Project = {
+      id: 'proj-visual-loop-cap',
+      company_id: TEST_COMPANY.id,
+      worker_id: null,
+      slug: 'visual-loop-cap-app',
+      title: 'Visual Loop Cap App',
+      prompt: 'Verify Visual Reviewer stops at 3 retries even when QA passes every round',
+      status: 'queued',
+      current_node_id: 'frontend_dev',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const pauseController = new PauseController({
+      workerId: 'worker-test',
+      processManager,
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+          projectState.local_port = null;
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext: createHybridContext(),
+      pauseController,
+      modelRouter: createSequenceRouter([], []),
+      processManager,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return TEST_COMPANY;
+        },
+        async loadCompanyAgents() {
+          return [FRONTEND_AGENT, BACKEND_AGENT, QA_AGENT];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    let visualRuns = 0;
+    const rewordedVisualComplaints = [
+      'Typography fails to meet required design token sizes.',
+      'Typography fails to meet font-size specifications for desktop and mobile.',
+      'Heading size appears smaller than specified typography scale.',
+      'Should never reach 4th retry!',
+    ];
+
+    orchestrator.registerAgentHandler('frontend_dev', {
+      async execute() {
+        return { decision: 'next', summary: 'Updated CSS typography' };
+      },
+    });
+    orchestrator.registerAgentHandler('backend_dev', {
+      async execute() {
+        return { decision: 'next', summary: 'No backend changes needed' };
+      },
+    });
+    orchestrator.registerAgentHandler('qa_engineer', {
+      async execute() {
+        return { decision: 'next', nextNodeId: 'visual_reviewer', summary: 'QA passed all gates' };
+      },
+    });
+    orchestrator.registerAgentHandler('visual_reviewer', {
+      async execute() {
+        const msg = rewordedVisualComplaints[visualRuns] ?? 'Visual issue';
+        visualRuns += 1;
+        return {
+          decision: 'retry',
+          retryTargetNodeId: 'frontend_dev',
+          summary: msg,
+        };
+      },
+    });
+
+    await orchestrator.processNextQueuedProject();
+
+    assert.equal(visualRuns, 3);
+    assert.equal(projectState.status, 'paused');
+    assert.equal(projectState.retry_count, 3);
+  });
 });
