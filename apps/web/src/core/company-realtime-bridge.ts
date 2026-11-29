@@ -1,7 +1,19 @@
-import type { AgentRealtimeBroadcastPayload, ClientEventType } from '@poh-company/shared';
+import {
+  STATE_REQUEST_EVENT,
+  type AgentRealtimeBroadcastPayload,
+  type ClientEventType,
+  type StateRequestPayload,
+} from '@poh-company/shared';
 import { useEffect, useState } from 'react';
 import { CLIENT_EVENTS, clientEventBus } from '@/core/event-bus';
 import { getSupabaseClient } from '@/core/supabase-client';
+
+function createRequesterId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `client-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 export type RealtimeBridgeStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -74,6 +86,8 @@ export function useCompanyRealtimeBridge(
 
     const supabase = getSupabaseClient();
     const channelName = `company:${companyId}`;
+    const requesterId = createRequesterId();
+    let disposed = false;
     setStatus('connecting');
 
     // Matches apps/worker/src/engine/hybrid-context.ts (`company:${payload.company_id}` + event: payload.event)
@@ -91,8 +105,21 @@ export function useCompanyRealtimeBridge(
     }
 
     channel.subscribe((subscribeStatus) => {
+      if (disposed) {
+        return;
+      }
       if (subscribeStatus === 'SUBSCRIBED') {
         setStatus('connected');
+        const requestPayload: StateRequestPayload = {
+          company_id: companyId,
+          requester_id: requesterId,
+          timestamp: new Date().toISOString(),
+        };
+        void channel.send({
+          type: 'broadcast',
+          event: STATE_REQUEST_EVENT,
+          payload: requestPayload,
+        });
       } else if (
         subscribeStatus === 'CLOSED' ||
         subscribeStatus === 'CHANNEL_ERROR' ||
@@ -103,6 +130,7 @@ export function useCompanyRealtimeBridge(
     });
 
     return () => {
+      disposed = true;
       setStatus('disconnected');
       void supabase.removeChannel(channel);
     };

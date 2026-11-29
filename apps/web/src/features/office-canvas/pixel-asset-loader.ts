@@ -40,6 +40,22 @@ export function pickRandomVisitorSkin(): VisitorSkinKey {
   return VISITOR_SKIN_KEYS[idx] ?? 'guest-cyan';
 }
 
+export function pickDeterministicVisitorSkin(seed: string): VisitorSkinKey {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  const idx = Math.abs(hash) % VISITOR_SKIN_KEYS.length;
+  return VISITOR_SKIN_KEYS[idx] ?? 'guest-cyan';
+}
+
+export function isVisitorSkinKey(value: string | null | undefined): value is VisitorSkinKey {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return (VISITOR_SKIN_KEYS as readonly string[]).includes(value);
+}
+
 export function getVisitorAssetPaths(skinKey: VisitorSkinKey): {
   readonly idle: string;
   readonly walk: string;
@@ -51,19 +67,62 @@ export function getVisitorAssetPaths(skinKey: VisitorSkinKey): {
   };
 }
 
-export async function loadVisitorTextures(
+const visitorTextureCache = new Map<VisitorSkinKey, LoadedVisitorTextures>();
+
+export function getCachedVisitorTextures(
+  skinKey: VisitorSkinKey,
+): LoadedVisitorTextures | null {
+  const cached = visitorTextureCache.get(skinKey);
+  if (cached !== undefined && cached.idle !== null) {
+    enforceNearestScaleMode(cached.idle);
+    if (cached.walk !== null) {
+      enforceNearestScaleMode(cached.walk);
+    }
+    return cached;
+  }
+  return null;
+}
+
+export async function loadVisitorSkinTextures(
   skinKey: VisitorSkinKey,
 ): Promise<LoadedVisitorTextures> {
+  const cached = getCachedVisitorTextures(skinKey);
+  if (cached !== null) {
+    return cached;
+  }
+
   const paths = getVisitorAssetPaths(skinKey);
   const [idle, walk] = await Promise.all([
     loadPixelTexture(paths.idle),
     loadPixelTexture(paths.walk),
   ]);
-  return {
+  const bundle: LoadedVisitorTextures = {
     skinKey,
     idle,
     walk: walk ?? idle,
   };
+  if (bundle.idle !== null) {
+    visitorTextureCache.set(skinKey, bundle);
+  }
+  return bundle;
+}
+
+export const loadVisitorTextures = loadVisitorSkinTextures;
+
+export async function preloadAllVisitorSkins(): Promise<
+  ReadonlyMap<VisitorSkinKey, LoadedVisitorTextures>
+> {
+  const results = await Promise.all(
+    VISITOR_SKIN_KEYS.map(async (skinKey) => ({
+      skinKey,
+      textures: await loadVisitorSkinTextures(skinKey),
+    })),
+  );
+  const map = new Map<VisitorSkinKey, LoadedVisitorTextures>();
+  for (const entry of results) {
+    map.set(entry.skinKey, entry.textures);
+  }
+  return map;
 }
 
 export interface LoadedThemeAssets {
@@ -132,7 +191,7 @@ export interface LoadedOfficeAssetBundle {
   readonly charactersByAgentId: ReadonlyMap<string, LoadedCharacterTextures>;
 }
 
-const textureCache = new Map<string, Texture | null>();
+const textureCache = new Map<string, Texture>();
 const inflightLoads = new Map<string, Promise<Texture | null>>();
 const manifestCache = new Map<OfficeThemeId, OfficeThemeManifest>();
 const themeBundleCache = new Map<OfficeThemeId, LoadedThemeAssets>();
@@ -142,12 +201,37 @@ function enforceNearestScaleMode(texture: Texture): Texture {
   return texture;
 }
 
+function loadImageElementTexture(url: string): Promise<Texture | null> {
+  if (typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise<Texture | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const tex = Texture.from(img);
+        if (tex.width > 0 && tex.height > 0) {
+          enforceNearestScaleMode(tex);
+          resolve(tex);
+          return;
+        }
+      } catch {
+        // Ignore image decode errors
+      }
+      resolve(null);
+    };
+    img.onerror = () => {
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 export async function loadPixelTexture(url: string): Promise<Texture | null> {
-  if (textureCache.has(url)) {
-    const cached = textureCache.get(url) ?? null;
-    if (cached !== null) {
-      enforceNearestScaleMode(cached);
-    }
+  const cached = textureCache.get(url);
+  if (cached !== undefined) {
+    enforceNearestScaleMode(cached);
     return cached;
   }
 
@@ -167,15 +251,21 @@ export async function loadPixelTexture(url: string): Promise<Texture | null> {
         textureCache.set(url, loaded);
         return loaded;
       }
-      textureCache.set(url, null);
-      return null;
     } catch {
-      textureCache.set(url, null);
-      return null;
-    } finally {
-      inflightLoads.delete(url);
+      // Fall through to resilient HTMLImageElement loader below
     }
-  })();
+
+    const fallbackTex = await loadImageElementTexture(url);
+    if (fallbackTex !== null) {
+      textureCache.set(url, fallbackTex);
+      return fallbackTex;
+    }
+
+    // Never poison textureCache with null so transient load glitches recover automatically
+    return null;
+  })().finally(() => {
+    inflightLoads.delete(url);
+  });
 
   inflightLoads.set(url, task);
   return task;

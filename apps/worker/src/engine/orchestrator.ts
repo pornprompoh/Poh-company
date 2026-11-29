@@ -23,7 +23,7 @@ import {
   NoopPreviewTunnelProvider,
   type PreviewTunnelProvider,
 } from '../extensions/preview-tunnel.interface.js';
-import type { ModelRouter } from '../llm/model-router.js';
+import type { LlmCompletionRequest, ModelRouter } from '../llm/model-router.js';
 import { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import type { GitManagerTool } from '../tools/git-manager.tool.js';
 import type { GithubPrTool } from '../tools/github-pr.tool.js';
@@ -57,6 +57,25 @@ function buildStepCommitMessage(roleKey: string, summary: string): string {
   const prefix = roleKey === 'frontend_dev' || roleKey === 'backend_dev' ? 'feat' : 'chore';
   const cleanSummary = summary.replace(/\s+/g, ' ').trim().slice(0, 72) || 'complete step';
   return `${prefix}(${scope}): ${cleanSummary}`;
+}
+
+function createAbortScopedModelRouter(
+  modelRouter: ModelRouter,
+  abortSignal: AbortSignal,
+): ModelRouter {
+  return new Proxy(modelRouter, {
+    get(target, prop, receiver) {
+      if (prop === 'complete') {
+        return (request: LlmCompletionRequest) =>
+          target.complete({
+            ...request,
+            abortSignal: request.abortSignal ?? abortSignal,
+          });
+      }
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 export type StepOutcomeDecision = 'next' | 'retry' | 'done' | 'pause';
@@ -677,6 +696,7 @@ export class Orchestrator {
   private isStarted = false;
   private isStopping = false;
   private isClaiming = false;
+  private pendingPollRequested = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeFn: (() => Promise<void>) | null = null;
   private readonly activeProjectIds = new Set<string>();
@@ -792,15 +812,20 @@ export class Orchestrator {
   }
 
   public triggerPoll(): void {
+    if (this.isStopping) {
+      return;
+    }
+
     if (
-      this.isStopping ||
       this.isClaiming ||
       this.activeProjectIds.size >= this.maxConcurrency ||
       this.activeRunPromises.size >= this.maxConcurrency
     ) {
+      this.pendingPollRequested = true;
       return;
     }
 
+    this.pendingPollRequested = false;
     let processedAny = false;
     const runPromise = this.processNextQueuedProject()
       .then((processed) => {
@@ -812,7 +837,9 @@ export class Orchestrator {
       })
       .finally(() => {
         this.activeRunPromises.delete(runPromise);
-        if (processedAny && this.isStarted && !this.isStopping) {
+        const shouldRepoll = processedAny || this.pendingPollRequested;
+        this.pendingPollRequested = false;
+        if (shouldRepoll && this.isStarted && !this.isStopping) {
           this.triggerPoll();
         }
       });
@@ -855,6 +882,26 @@ export class Orchestrator {
       const reason = error instanceof Error ? error.message : String(error);
       console.error(`[orchestrator] Project "${project.slug}" failed: ${reason}`);
 
+      const failedSnapshot = this.hybridContext.getActiveSnapshot(project.company_id);
+      const failedAgentId =
+        failedSnapshot?.payload.project_id === project.id
+          ? failedSnapshot.payload.agent_id
+          : undefined;
+      this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
+      if (failedAgentId !== undefined) {
+        try {
+          await this.hybridContext.broadcastAgentEvent({
+            company_id: project.company_id,
+            project_id: project.id,
+            agent_id: failedAgentId,
+            event: 'agent:idle',
+            timestamp: new Date().toISOString(),
+          });
+        } catch {
+          // Best-effort visual reset on failure
+        }
+      }
+
       await this.processManager.stop(project.id);
       await this.updateProjectStatus(project.id, {
         status: 'failed',
@@ -882,6 +929,7 @@ export class Orchestrator {
       });
       return true;
     } finally {
+      this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
       this.pauseController.unregisterActiveProject(project.id);
       this.activeProjectIds.delete(project.id);
     }
@@ -1026,43 +1074,53 @@ export class Orchestrator {
       });
 
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
-      const outcome = await handler.execute({
-        project,
-        company,
-        node: currentNode,
-        agent,
-        roleKey,
-        stepIndex,
-        sandbox,
-        terminalWhitelist,
-        hybridContext: this.hybridContext,
-        modelRouter: this.modelRouter,
-        processManager: this.processManager,
-        ...(this.playwrightQaTool !== undefined ? { playwrightQaTool: this.playwrightQaTool } : {}),
-        ...(this.storageCleanerTool !== undefined
-          ? { storageCleanerTool: this.storageCleanerTool }
-          : {}),
-        ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
-        ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
-        previewTunnel: this.previewTunnel,
-        updateProjectPort: async (port: number | null) => {
-          project = { ...project, local_port: port };
-          await this.updateProjectStatus(project.id, { local_port: port });
-        },
-        updateProjectRelease: async (patch) => {
-          const nextPatch: ProjectStatusPatch = {
-            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
-            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
-          };
-          project = {
-            ...project,
-            ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
-            ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
-          };
-          await this.updateProjectStatus(project.id, nextPatch);
-        },
-        abortSignal,
-      });
+      const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal);
+      let outcome: AgentStepResult;
+      try {
+        outcome = await handler.execute({
+          project,
+          company,
+          node: currentNode,
+          agent,
+          roleKey,
+          stepIndex,
+          sandbox,
+          terminalWhitelist,
+          hybridContext: this.hybridContext,
+          modelRouter: scopedModelRouter,
+          processManager: this.processManager,
+          ...(this.playwrightQaTool !== undefined ? { playwrightQaTool: this.playwrightQaTool } : {}),
+          ...(this.storageCleanerTool !== undefined
+            ? { storageCleanerTool: this.storageCleanerTool }
+            : {}),
+          ...(this.gitManagerTool !== undefined ? { gitManagerTool: this.gitManagerTool } : {}),
+          ...(this.githubPrTool !== undefined ? { githubPrTool: this.githubPrTool } : {}),
+          previewTunnel: this.previewTunnel,
+          updateProjectPort: async (port: number | null) => {
+            project = { ...project, local_port: port };
+            await this.updateProjectStatus(project.id, { local_port: port });
+          },
+          updateProjectRelease: async (patch) => {
+            const nextPatch: ProjectStatusPatch = {
+              ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+              ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+            };
+            project = {
+              ...project,
+              ...(patch.branchName !== undefined ? { branch_name: patch.branchName } : {}),
+              ...(patch.prUrl !== undefined ? { pr_url: patch.prUrl } : {}),
+            };
+            await this.updateProjectStatus(project.id, nextPatch);
+          },
+          abortSignal,
+        });
+      } catch (stepError: unknown) {
+        if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
+          await this.handlePausedExit(project, currentNode.id);
+          return;
+        }
+        throw stepError;
+      }
 
       if (outcome.markdownOutputs !== undefined) {
         for (const [fileName, content] of Object.entries(outcome.markdownOutputs)) {
@@ -1118,6 +1176,7 @@ export class Orchestrator {
           message: outcome.summary,
           timestamp: new Date().toISOString(),
         });
+        this.hybridContext.clearActiveSnapshot(company.id, project.id);
         this.emitNotificationNonBlocking({
           type: 'agent:alert',
           companyName: company.name,
@@ -1218,6 +1277,7 @@ export class Orchestrator {
             message: alertMessage,
             timestamp: new Date().toISOString(),
           });
+          this.hybridContext.clearActiveSnapshot(company.id, project.id);
           this.emitNotificationNonBlocking({
             type: 'agent:alert',
             companyName: company.name,
@@ -1317,11 +1377,42 @@ export class Orchestrator {
   }
 
   private async handlePausedExit(project: Project, currentNodeId: string): Promise<void> {
+    const activeSnapshot = this.hybridContext.getActiveSnapshot(project.company_id);
+    const pausedAgentId =
+      activeSnapshot?.payload.project_id === project.id
+        ? activeSnapshot.payload.agent_id
+        : undefined;
+    this.hybridContext.clearActiveSnapshot(project.company_id, project.id);
+
     await this.processManager.stop(project.id);
-    await this.updateProjectStatus(project.id, {
-      status: 'paused',
-      current_node_id: currentNodeId,
-      local_port: null,
-    });
+
+    // CRITICAL: Only persist 'paused' if the project is still paused.
+    // If the user already submitted a new Revision or clicked Resume while this old run was stopping,
+    // NEVER overwrite the newly queued status or reset current_node_id back to the old step.
+    const stillPaused = this.pauseController.isPaused(project.id) || this.isStopping;
+    if (stillPaused) {
+      await this.updateProjectStatus(project.id, {
+        status: 'paused',
+        current_node_id: currentNodeId,
+        local_port: null,
+      });
+    } else {
+      console.info(
+        `[orchestrator] Previous run for "${project.slug}" yielded cleanly to newly queued revision/resume.`,
+      );
+      if (project.local_port !== null) {
+        await this.updateProjectStatus(project.id, { local_port: null });
+      }
+    }
+
+    if (pausedAgentId !== undefined) {
+      await this.hybridContext.broadcastAgentEvent({
+        company_id: project.company_id,
+        project_id: project.id,
+        agent_id: pausedAgentId,
+        event: 'agent:idle',
+        timestamp: new Date().toISOString(),
+      });
+    }
   }
 }

@@ -1,4 +1,4 @@
-import type { Agent, DeskPosition } from '@poh-company/shared';
+import type { Agent, AgentVisualState, DeskPosition } from '@poh-company/shared';
 import { TILE_WIDTH } from '@/features/office-canvas/isometric-math';
 import {
   ZONED_OFFICE_FLOORPLAN,
@@ -21,6 +21,7 @@ export type IdleBreakPhase =
  */
 export interface IdleBreakAgentTarget {
   readonly agent: Agent;
+  getState(): AgentVisualState;
   isIdleBreakEligible(): boolean;
   getCurrentGridPosition(): DeskPosition;
   getDeskGridPosition(): DeskPosition;
@@ -217,6 +218,22 @@ export class IdleBreakScheduler {
     this.lastBreakEndedAtSec.set(agentId, this.elapsedSec);
   }
 
+  /**
+   * Immediately cancels any active break and returns the agent to desk-ready state without
+   * triggering stale pending state transitions (used during instant working state hydration).
+   */
+  public forceCancelBreakToDesk(agentId: string): void {
+    const record = this.activeBreaks.get(agentId);
+    if (record === undefined) {
+      return;
+    }
+    this.activeBreaks.delete(agentId);
+    this.onClearBubble?.(agentId);
+    const target = this.resolveTarget(agentId);
+    target?.setBreakWalkActive(false);
+    this.lastBreakEndedAtSec.set(agentId, this.elapsedSec);
+  }
+
   public clearAll(): void {
     for (const agentId of this.activeBreaks.keys()) {
       const target = this.resolveTarget(agentId);
@@ -234,6 +251,14 @@ export class IdleBreakScheduler {
       if (target === undefined) {
         this.activeBreaks.delete(agentId);
         continue;
+      }
+
+      // Safety guard: never allow an actively working or alerted agent to remain out on break
+      if (
+        target.getState() !== 'idle' &&
+        (record.phase === 'walking_to_spot' || record.phase === 'chilling')
+      ) {
+        this.recallAgentForWork(agentId);
       }
 
       if (record.phase === 'walking_to_spot') {

@@ -218,17 +218,28 @@ export class PauseController {
 
   public handleResume(projectId: string): void {
     this.pausedProjects.delete(projectId);
+    const activeController = this.activeAbortControllers.get(projectId);
+    if (activeController !== undefined && !activeController.signal.aborted) {
+      activeController.abort('SUPERSEDED_BY_NEW_RUN');
+    }
     console.info(`[pause-controller] Resume requested for project "${projectId}".`);
     this.onResumeRequested?.(projectId);
   }
 
   public handleProjectStatusChange(projectId: string, status: ProjectStatus): void {
-    if (status === 'paused' && this.activeAbortControllers.has(projectId)) {
+    if (
+      status === 'paused' &&
+      this.activeAbortControllers.has(projectId) &&
+      !this.pausedProjects.has(projectId)
+    ) {
       void this.requestPause(projectId, 'PAUSED_VIA_DB_UPDATE');
       return;
     }
 
-    if (status === 'queued' && this.pausedProjects.has(projectId)) {
+    if (
+      status === 'queued' &&
+      (this.pausedProjects.has(projectId) || this.activeAbortControllers.has(projectId))
+    ) {
       this.handleResume(projectId);
     }
   }
@@ -239,9 +250,10 @@ export class PauseController {
     }
 
     if (event.command === 'pause') {
-      if (this.activeAbortControllers.has(event.project_id) || !this.pausedProjects.has(event.project_id)) {
-        void this.requestPause(event.project_id, 'PAUSED_VIA_REALTIME_BROADCAST');
+      if (this.pausedProjects.has(event.project_id)) {
+        return;
       }
+      void this.requestPause(event.project_id, 'PAUSED_VIA_REALTIME_BROADCAST');
       return;
     }
 

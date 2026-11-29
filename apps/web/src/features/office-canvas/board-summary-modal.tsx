@@ -9,6 +9,7 @@ export interface BoardSummaryModalProps {
   readonly project: Project | null;
   readonly recentMessages: readonly ProjectMessage[];
   readonly agentNameById: ReadonlyMap<string, string>;
+  readonly isReadOnlyVisitor?: boolean;
   readonly onClose: () => void;
 }
 
@@ -41,6 +42,7 @@ export function BoardSummaryModal({
   project,
   recentMessages,
   agentNameById,
+  isReadOnlyVisitor = false,
   onClose,
 }: BoardSummaryModalProps) {
   useEffect(() => {
@@ -90,7 +92,29 @@ export function BoardSummaryModal({
 
         {/* Body */}
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5 scrollbar-none">
-          {project === null ? (
+          {isReadOnlyVisitor ? (
+            <div className="space-y-2.5">
+              <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/65 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-medium text-zinc-100">Studio Status</p>
+                  <span
+                    className={cn(
+                      'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium',
+                      project !== null
+                        ? STATUS_PILL_STYLES[project.status]
+                        : 'border-zinc-700 bg-zinc-800/80 text-zinc-300',
+                    )}
+                  >
+                    {project !== null ? project.status : 'idle'}
+                  </span>
+                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-zinc-400">
+                  Our 9-agent AI software house team collaborates across the floor in real time.
+                  Walk around to greet coworkers or leave a note in the entrance mailbox!
+                </p>
+              </div>
+            </div>
+          ) : project === null ? (
             <p className="py-4 text-center text-xs text-zinc-500">No active project selected</p>
           ) : (
             <>

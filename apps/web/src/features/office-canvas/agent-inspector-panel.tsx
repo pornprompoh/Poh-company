@@ -201,8 +201,8 @@ export function AgentInspectorPanel({
 
       {/* Scrollable Inspector Body (scrollbar hidden) */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3 scrollbar-none">
-        {/* Live Broadcast Status */}
-        {statusText !== null && statusText.trim().length > 0 && (
+        {/* Live Broadcast Status (Owner-only — hides internal chat summaries from Visitors) */}
+        {!isReadOnlyVisitor && statusText !== null && statusText.trim().length > 0 && (
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/75 px-2.5 py-2">
             <p className="font-mono text-[9px] uppercase tracking-wider text-zinc-500">
               Live Status
@@ -213,44 +213,46 @@ export function AgentInspectorPanel({
           </div>
         )}
 
-        {/* Recent Activity in Current Project (up to 3) */}
-        <div className="space-y-1.5">
-          <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-            Recent Activity
-          </p>
-          {agentActivity.length === 0 ? (
-            <p className="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2 text-[11px] text-zinc-500">
-              No activity in this project yet
+        {/* Recent Activity in Current Project (Owner-only — hidden from Visitors) */}
+        {!isReadOnlyVisitor && (
+          <div className="space-y-1.5">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+              Recent Activity
             </p>
-          ) : (
-            <div className="space-y-1.5">
-              {agentActivity.map((msg) => {
-                const isSender = msg.sender_agent_id === agent.id;
-                return (
-                  <div
-                    key={msg.id}
-                    className="rounded-lg border border-zinc-800/70 bg-zinc-900/55 px-2.5 py-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
-                      <span className={isSender ? 'text-sky-300' : 'text-emerald-300'}>
-                        {isSender ? 'Sent' : 'Received'}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <span className="rounded bg-zinc-800 px-1 py-0.25 text-zinc-400">
-                          {msg.step_status}
+            {agentActivity.length === 0 ? (
+              <p className="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2 text-[11px] text-zinc-500">
+                No activity in this project yet
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {agentActivity.map((msg) => {
+                  const isSender = msg.sender_agent_id === agent.id;
+                  return (
+                    <div
+                      key={msg.id}
+                      className="rounded-lg border border-zinc-800/70 bg-zinc-900/55 px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
+                        <span className={isSender ? 'text-sky-300' : 'text-emerald-300'}>
+                          {isSender ? 'Sent' : 'Received'}
                         </span>
-                        <span className="text-zinc-500">{formatMessageTime(msg.created_at)}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-zinc-800 px-1 py-0.25 text-zinc-400">
+                            {msg.step_status}
+                          </span>
+                          <span className="text-zinc-500">{formatMessageTime(msg.created_at)}</span>
+                        </div>
                       </div>
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-300">
+                        {msg.summary_text}
+                      </p>
                     </div>
-                    <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-300">
-                      {msg.summary_text}
-                    </p>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Model Routing */}
         <div className="space-y-1.5">

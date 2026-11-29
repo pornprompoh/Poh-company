@@ -18,6 +18,15 @@ const MAX_REMOTE_PEERS = 20;
 const MAX_DISPLAY_NAME_CHARS = 14;
 
 const VALID_EMOTES: ReadonlySet<string> = new Set<string>(OFFICE_EMOTE_KEYS);
+const FALLBACK_VISITOR_SKINS = ['guest-cyan', 'guest-amber', 'guest-rose', 'guest-mint'] as const;
+
+function resolveFallbackSkinForSession(sessionId: string): string {
+  let hash = 0;
+  for (let i = 0; i < sessionId.length; i += 1) {
+    hash = (hash * 31 + sessionId.charCodeAt(i)) | 0;
+  }
+  return FALLBACK_VISITOR_SKINS[Math.abs(hash) % FALLBACK_VISITOR_SKINS.length] ?? 'guest-cyan';
+}
 
 export interface PublishLocalMoveInput {
   readonly controlledAgentId: string | null;
@@ -241,12 +250,16 @@ export function useOfficePresence({
 
   const buildLocalTrackMeta = useCallback((): PresencePeerMeta => {
     const state = localStateRef.current;
+    const resolvedSkinKey =
+      role === 'visitor'
+        ? (state.skinKey ?? resolveFallbackSkinForSession(sessionId))
+        : null;
     return {
       sessionId,
       userId: userId ?? 'anonymous',
       role,
       displayName: sanitizeDisplayName(displayName),
-      skinKey: state.skinKey,
+      skinKey: resolvedSkinKey,
       controlledAgentId: state.controlledAgentId,
       gridX: Number(state.gridX.toFixed(2)),
       gridY: Number(state.gridY.toFixed(2)),

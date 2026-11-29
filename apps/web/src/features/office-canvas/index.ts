@@ -44,6 +44,11 @@ export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features
 export { EmoteBubbleLayer } from '@/features/office-canvas/emote-bubble-layer';
 export { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
 export {
+  deriveActiveWorkingAgent,
+  type DeriveActiveWorkingAgentInput,
+  type HydratedAgentState,
+} from '@/features/office-canvas/hydrate-working-state';
+export {
   IdleBreakScheduler,
   type IdleBreakAgentTarget,
   type IdleBreakPhase,
@@ -78,6 +83,18 @@ export {
   type OfficeCanvasStateSnapshot,
 } from '@/features/office-canvas/office-canvas';
 export { type LocalPlayerMoveEvent } from '@/features/office-canvas/office-scene';
+export {
+  VISITOR_SKIN_ACCENTS,
+  VISITOR_SKIN_KEYS,
+  getCachedVisitorTextures,
+  isVisitorSkinKey,
+  loadVisitorSkinTextures,
+  pickDeterministicVisitorSkin,
+  pickRandomVisitorSkin,
+  preloadAllVisitorSkins,
+  type LoadedVisitorTextures,
+  type VisitorSkinKey,
+} from '@/features/office-canvas/pixel-asset-loader';
 export {
   RemotePeerManager,
   toRemoteVisitorEntityId,

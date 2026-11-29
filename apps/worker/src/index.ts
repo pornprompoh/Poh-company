@@ -113,6 +113,9 @@ async function main(): Promise<void> {
     workerId: env.workerId,
     processManager,
     supabase,
+    onPauseRequested: (projectId) => {
+      hybridContext.clearActiveSnapshotByProject(projectId);
+    },
     onResumeRequested: () => {
       orchestratorRef?.triggerPoll();
     },

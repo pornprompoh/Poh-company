@@ -7,6 +7,18 @@ export type ClientEventType =
   | 'agent:handoff'
   | 'task:done';
 
+export const STATE_REQUEST_EVENT = 'state:request' as const;
+
+export type StateRequestEventType = typeof STATE_REQUEST_EVENT;
+
+export type CompanyRealtimeEventType = ClientEventType | StateRequestEventType;
+
+export interface StateRequestPayload {
+  company_id: string;
+  requester_id: string;
+  timestamp: string;
+}
+
 export interface AgentRealtimeBroadcastPayload {
   company_id: string;
   project_id: string;

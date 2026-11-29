@@ -51,6 +51,7 @@ export interface LlmCompletionRequest {
   readonly jsonMode?: boolean;
   readonly timeoutMs?: number;
   readonly allowOllamaEmergencyFallback?: boolean;
+  readonly abortSignal?: AbortSignal;
 }
 
 export interface LlmCompletionResult {
@@ -63,6 +64,12 @@ export interface LlmCompletionResult {
   readonly fallbackReason?: string;
   readonly usage?: LlmTokenUsage;
   readonly durationMs: number;
+}
+
+function createCallerAbortError(): Error {
+  const err = new Error('LLM request aborted by caller.');
+  err.name = 'AbortError';
+  return err;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -267,6 +274,9 @@ export class ModelRouter {
       fallbackReason = preflightSkipReason;
     } else {
       try {
+        if (request.abortSignal?.aborted) {
+          throw createCallerAbortError();
+        }
         const primaryResult = await this.invokeLlmTarget(primaryTarget, messages, request);
         return {
           mode: 'llm',
@@ -279,6 +289,9 @@ export class ModelRouter {
           durationMs: Date.now() - startTime,
         };
       } catch (error: unknown) {
+        if (request.abortSignal?.aborted) {
+          throw createCallerAbortError();
+        }
         const providerError = this.normalizeProviderError(primaryTarget.provider, error);
         if (providerError.isRateLimit) {
           this.rateLimiter.markRateLimited(primaryTarget.provider, providerError.retryAfterMs);
@@ -336,6 +349,9 @@ export class ModelRouter {
 
     if (fallbackSkipReason === undefined) {
       try {
+        if (request.abortSignal?.aborted) {
+          throw createCallerAbortError();
+        }
         const fallbackResult = await this.invokeLlmTarget(fallbackTarget, messages, request);
         return {
           mode: 'llm',
@@ -349,6 +365,9 @@ export class ModelRouter {
           durationMs: Date.now() - startTime,
         };
       } catch (error: unknown) {
+        if (request.abortSignal?.aborted) {
+          throw createCallerAbortError();
+        }
         const providerError = this.normalizeProviderError(fallbackTarget.provider, error);
         if (providerError.isRateLimit) {
           this.rateLimiter.markRateLimited(fallbackTarget.provider, providerError.retryAfterMs);
@@ -525,6 +544,7 @@ export class ModelRouter {
           maxTokens: request.maxTokens,
           jsonMode: request.jsonMode,
           timeoutMs,
+          ...(request.abortSignal !== undefined ? { abortSignal: request.abortSignal } : {}),
         }),
       );
       return {
@@ -559,6 +579,15 @@ export class ModelRouter {
         body.response_format = { type: 'json_object' };
       }
 
+      if (request.abortSignal?.aborted) {
+        throw createCallerAbortError();
+      }
+
+      const requestSignal =
+        request.abortSignal !== undefined
+          ? AbortSignal.any([AbortSignal.timeout(timeoutMs), request.abortSignal])
+          : AbortSignal.timeout(timeoutMs);
+
       let response: Response;
       try {
         response = await this.fetchFn(endpoint, {
@@ -569,9 +598,12 @@ export class ModelRouter {
             Authorization: `Bearer ${apiKey}`,
           },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: requestSignal,
         });
       } catch (error: unknown) {
+        if (request.abortSignal?.aborted) {
+          throw createCallerAbortError();
+        }
         const isTimeout =
           error instanceof Error &&
           (error.name === 'TimeoutError' || error.name === 'AbortError');
