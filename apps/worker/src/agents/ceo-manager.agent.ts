@@ -80,12 +80,21 @@ export class CeoManagerAgent implements AgentStepHandler {
       };
     }
 
+    const hasSpecOrPackage =
+      (await context.sandbox.exists('SPEC.md')) || (await context.sandbox.exists('package.json'));
+    const isFastTrackSimple =
+      !hasSpecOrPackage &&
+      !context.project.prompt.includes('## Revision Request') &&
+      context.project.retry_count === 0 &&
+      context.project.prompt.trim().length < 400;
+
     const mdContext = await context.hybridContext.readRelevantMarkdown(
       context.sandbox,
-      CEO_CONTEXT_FILES,
+      isFastTrackSimple ? ['BRIEF.md', 'HANDOFF.md'] : CEO_CONTEXT_FILES,
     );
 
     const isRevisionMode =
+      hasSpecOrPackage ||
       (mdContext['BRIEF.md']?.includes('## Revision Request') ?? false) ||
       mdContext['QA_REPORT.md'] !== undefined ||
       mdContext['VISUAL_REPORT.md'] !== undefined ||
@@ -102,7 +111,13 @@ export class CeoManagerAgent implements AgentStepHandler {
 
     const userPrompt = [
       `Project: ${context.project.title} (slug: ${context.project.slug})`,
-      `Mode: ${isRevisionMode ? 'REVISION / FEEDBACK LOOP' : 'NEW PROJECT'}`,
+      `Mode: ${
+        isRevisionMode
+          ? 'REVISION / FEEDBACK LOOP'
+          : isFastTrackSimple
+            ? 'NEW PROJECT (FAST-TRACK BRIEF — concise deliverables, zero code)'
+            : 'NEW PROJECT'
+      }`,
       `Status: ${context.project.status} | Retry Count: ${context.project.retry_count}/${this.maxRetries}`,
       `Available workflow nodes: ${availableNodeIds.join(', ')}`,
       '',
@@ -120,9 +135,12 @@ export class CeoManagerAgent implements AgentStepHandler {
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.ceo_manager;
+    const effectiveMaxTokens = isFastTrackSimple ? Math.min(mastery.maxTokens, 900) : mastery.maxTokens;
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
+      roleKey: context.roleKey,
+      executionPurpose: 'planning',
       messages: [
         {
           role: 'system',
@@ -132,7 +150,7 @@ export class CeoManagerAgent implements AgentStepHandler {
       ],
       jsonMode: true,
       temperature: mastery.temperature,
-      maxTokens: mastery.maxTokens,
+      maxTokens: effectiveMaxTokens,
     });
 
     await context.hybridContext.writeRawLog(context.sandbox, {

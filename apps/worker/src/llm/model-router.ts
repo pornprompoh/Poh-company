@@ -363,10 +363,17 @@ export class ModelRouter {
         isVisionCapable: false,
       },
       ollama: {
-        alias: executionPurpose === 'inner_fix' || executionPurpose === 'coding' ? 'ollama/coder' : 'ollama/qwen',
+        alias:
+          executionPurpose === 'inner_fix' ||
+          executionPurpose === 'coding' ||
+          executionPurpose === 'escalate_retry'
+            ? 'ollama/coder'
+            : 'ollama/qwen',
         provider: 'ollama',
         modelId:
-          executionPurpose === 'inner_fix' || executionPurpose === 'coding'
+          executionPurpose === 'inner_fix' ||
+          executionPurpose === 'coding' ||
+          executionPurpose === 'escalate_retry'
             ? this.models.ollamaCoder
             : this.models.ollamaQwen,
         isVisionCapable: false,

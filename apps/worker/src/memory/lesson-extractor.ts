@@ -17,6 +17,8 @@ const MAX_LESSONS_PER_EXTRACTION = 4;
  */
 export function sanitizeLessonRule(rawRule: string): string {
   const cleaned = rawRule
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):\d+/gi, '')
     .replace(/[A-Za-z]:\\[^\s"'`)]+/g, '<path>')
     .replace(/\/(?:Users|home|var|tmp|mnt)\/[^\s"'`)]+/g, '<path>')
     .replace(/\s+/g, ' ')
@@ -26,6 +28,25 @@ export function sanitizeLessonRule(rawRule: string): string {
     return cleaned;
   }
   return `${cleaned.slice(0, MAX_RULE_CHARS - 3).trimEnd()}...`;
+}
+
+function createMissingAssetDraft(
+  roleKey: string,
+  stackTags: readonly string[],
+  extraKeywords: readonly string[] = [],
+): LessonDraft {
+  const isBackendOwner = roleKey.trim().toLowerCase() === 'backend_dev';
+  const rule = isBackendOwner
+    ? 'Ensure static file routes in the server serve all referenced local assets without returning HTTP 404.'
+    : 'Verify every local <script src> and <link href> in HTML matches an existing file; never reference missing assets that cause HTTP 404.';
+
+  return createDraft({
+    roleKey,
+    category: 'missing_asset',
+    rule,
+    stackTags,
+    extraKeywords: ['404', 'asset', 'html', 'script', 'link', ...extraKeywords],
+  });
 }
 
 function buildFingerprint(category: LessonCategory, rule: string): string {
@@ -81,6 +102,10 @@ function extractFromSelfCheckIssue(
       stackTags,
       extraKeywords: [safeFile, symbol ?? 'export', 'contract'],
     });
+  }
+
+  if (issue.category === 'missing_asset') {
+    return createMissingAssetDraft(roleKey, stackTags, [safeFile]);
   }
 
   if (issue.category === 'import') {
@@ -189,6 +214,15 @@ function extractFromLayoutViolation(
     });
   }
 
+  if (
+    violation.category === 'runtime' &&
+    /(?:HTTP\s*404|failed to load resource.*404|broken local asset|127\.0\.0\.1:\d+\/)/i.test(
+      violation.message,
+    )
+  ) {
+    return createMissingAssetDraft(roleKey, stackTags);
+  }
+
   const rule = `Ensure the initial page renders visible content with zero browser console/page errors or broken local assets.`;
   return createDraft({
     roleKey,
@@ -199,11 +233,33 @@ function extractFromLayoutViolation(
   });
 }
 
+function isMissingLocalAssetText(rawText: string): boolean {
+  const unwrapped = rawText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  if (/Broken local asset reference/i.test(unwrapped)) {
+    return true;
+  }
+  const has404 =
+    /(?:HTTP\s*404|status(?:\s+of)?\s+404|Failed to load resource.*404|\b404\b)/i.test(unwrapped);
+  if (!has404) {
+    return false;
+  }
+  // Ignore /api/* contract failures (owned by API pattern), focus on local asset 404s
+  const hasLocalNonApiUrl =
+    /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?\/(?!api(?:\/|\b|\?))[^\s"'`<>)\]]+/i.test(
+      unwrapped,
+    );
+  const hasStaticExtRef = /\.(?:js|mjs|css|png|jpg|jpeg|webp|svg|ico|woff2?)(?:[?#\s"'`<>)\]]|$)/i.test(
+    unwrapped,
+  );
+  return hasLocalNonApiUrl || hasStaticExtRef;
+}
+
 function extractFromRetryFeedback(
   roleKey: string,
   feedback: string,
   retrySourceRole: string | undefined,
   stackTags: readonly string[],
+  allowGenericFallback = true,
 ): LessonDraft[] {
   const text = feedback.trim();
   if (text.length === 0) {
@@ -212,6 +268,12 @@ function extractFromRetryFeedback(
 
   const lower = text.toLowerCase();
   const drafts: LessonDraft[] = [];
+
+  // 0. Missing local static asset / HTTP 404 pattern (must run BEFORE API HTTP 4xx rule)
+  const matchedMissingAsset = isMissingLocalAssetText(text);
+  if (matchedMissingAsset) {
+    drafts.push(createMissingAssetDraft(roleKey, stackTags));
+  }
 
   // 1. Export mismatch pattern
   const exportMatch =
@@ -256,8 +318,11 @@ function extractFromRetryFeedback(
     );
   }
 
-  // 4. API Contract / HTTP endpoint status or keys failure
-  if (/(?:api\s+contract|\/api\/|http\s+[45]\d\d|missing\s+key|expected\s+status)/i.test(text)) {
+  // 4. API Contract / HTTP endpoint status or keys failure (skip if error was exclusively local static asset 404)
+  if (
+    (!matchedMissingAsset || /\/api\//i.test(text)) &&
+    /(?:api\s+contract|\/api\/|http\s+[45]\d\d|missing\s+key|expected\s+status)/i.test(text)
+  ) {
     drafts.push(
       createDraft({
         roleKey,
@@ -283,7 +348,7 @@ function extractFromRetryFeedback(
   }
 
   // 6. Generic concise fallback if none of the specific patterns matched
-  if (drafts.length === 0) {
+  if (drafts.length === 0 && allowGenericFallback) {
     const sourceLabel = retrySourceRole ?? 'verification';
     const compactSnippet = sanitizeLessonRule(text.split(/\r?\n/)[0] ?? text).slice(0, 110);
     drafts.push(
@@ -306,6 +371,13 @@ function extractFromSmartDiagnostic(
   stackTags: readonly string[],
 ): LessonDraft {
   const safeFile = diag.file ?? 'workspace';
+  if (diag.category === 'missing_asset') {
+    return createMissingAssetDraft(
+      roleKey,
+      stackTags,
+      diag.assetPath !== undefined ? [diag.assetPath, safeFile] : [safeFile],
+    );
+  }
   if (diag.category === 'missing_export') {
     const sym = diag.symbol ?? 'required symbol';
     return createDraft({
@@ -393,6 +465,7 @@ export function extractLessonsDeterministically(input: LessonExtractionInput): L
         input.retryFeedback,
         input.retrySourceRole,
         stackTags,
+        rawDrafts.length === 0,
       ),
     );
   }

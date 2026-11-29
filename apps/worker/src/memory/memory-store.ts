@@ -25,6 +25,7 @@ const VALID_CATEGORIES = new Set<LessonCategory>([
   'syntax',
   'export',
   'import',
+  'missing_asset',
   'typography',
   'layout',
   'api',

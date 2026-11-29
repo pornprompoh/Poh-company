@@ -5,7 +5,13 @@ import {
 import type { LlmProvider } from './rate-limiter.js';
 
 export type ModelTieringMode = 'auto' | 'strict_agent_config';
-export type ExecutionPurpose = 'planning' | 'coding' | 'inner_fix' | 'review' | 'vision';
+export type ExecutionPurpose =
+  | 'planning'
+  | 'coding'
+  | 'inner_fix'
+  | 'review'
+  | 'vision'
+  | 'escalate_retry';
 
 export interface CandidateModelSpec {
   readonly alias: string;
@@ -183,13 +189,35 @@ export function resolveModelCandidates(
         ? 'agent_fallback'
         : 'configured_fallback';
 
-    if (executionPurpose === 'inner_fix' && spec.provider === 'ollama') {
+    if (executionPurpose === 'escalate_retry') {
+      // Escalate repeat failures to the strongest healthy Cloud model before local 7B Ollama
+      if (spec.provider === 'ollama') {
+        tierRank = 8;
+        reason = 'escalate_retry_local_fallback';
+      } else if (spec.isAgentPrimary) {
+        tierRank = 1;
+        reason = 'escalate_retry_strong_cloud';
+      } else if (spec.provider === 'gemini') {
+        tierRank = 2;
+        reason = 'escalate_retry_cloud_gemini';
+      } else if (spec.provider === 'groq') {
+        tierRank = 3;
+        reason = 'escalate_retry_cloud_groq';
+      }
+    } else if (executionPurpose === 'inner_fix' && spec.provider === 'ollama') {
       tierRank = 1;
       reason = 'inner_fix_local_ollama_quota_save';
     } else if (spec.isAgentPrimary) {
       tierRank = 2;
     } else if (spec.isAgentFallback) {
       tierRank = 4;
+    }
+
+    if (roleKey === 'ceo_manager' && !spec.isAgentPrimary && !inCooldown) {
+      const primaryCooldownMs = health.getRemainingCooldownMs(primaryCandidate.provider);
+      if (primaryCooldownMs > 0) {
+        reason = `ceo_fast_track_healthy_provider(skip_${primaryCandidate.provider})`;
+      }
     }
 
     if (exceedsSafeTpm) {

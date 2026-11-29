@@ -46,6 +46,7 @@ import type { StorageCleanerTool } from '../tools/storage-cleaner.tool.js';
 import { TerminalWhitelistTool } from '../tools/terminal-whitelist.tool.js';
 import type { HybridContextService } from './hybrid-context.js';
 import type { PauseController } from './pause-controller.js';
+import { RetryLoopGuard, type RetryLoopDecision } from '../orchestrator/retry-loop-guard.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const CORE_CONTEXT_MARKDOWN_FILES = [
@@ -92,6 +93,7 @@ function createAbortScopedModelRouter(
   modelRouter: ModelRouter,
   abortSignal: AbortSignal,
   roleKey: string,
+  escalateRetry = false,
 ): ModelRouter {
   return new Proxy(modelRouter, {
     get(target, prop, receiver) {
@@ -100,6 +102,9 @@ function createAbortScopedModelRouter(
           target.complete({
             ...request,
             roleKey: request.roleKey ?? roleKey,
+            ...(escalateRetry && request.executionPurpose !== 'vision'
+              ? { executionPurpose: 'escalate_retry' as const }
+              : {}),
             abortSignal: request.abortSignal ?? abortSignal,
           });
       }
@@ -123,6 +128,7 @@ export interface AgentStepContext {
   readonly contractContext?: string;
   readonly roleSkills?: string;
   readonly lessonsLearned?: string;
+  readonly retryDecision?: RetryLoopDecision;
   readonly detectedStacks?: readonly StackTag[];
   readonly memoryRootDir?: string;
   readonly terminalWhitelist: TerminalWhitelistTool;
@@ -1108,6 +1114,9 @@ export class Orchestrator {
     const retryCountByGateNode = new Map<string, number>();
     const lastRetrySignatureByGateNode = new Map<string, string>();
     const consecutiveSameErrorByGateNode = new Map<string, number>();
+    const retryLoopGuard = new RetryLoopGuard();
+    const availableNodeIds = company.workflow_graph.nodes.map((node) => node.id);
+    const pendingRetryDecisionByRole = new Map<string, RetryLoopDecision>();
     const pendingRetryFeedbackByRole = new Map<
       string,
       {
@@ -1154,8 +1163,18 @@ export class Orchestrator {
         timestamp: new Date().toISOString(),
       });
 
+      const activeRetryDecision = pendingRetryDecisionByRole.get(roleKey);
+      if (activeRetryDecision !== undefined) {
+        pendingRetryDecisionByRole.delete(roleKey);
+      }
+
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
-      const scopedModelRouter = createAbortScopedModelRouter(this.modelRouter, abortSignal, roleKey);
+      const scopedModelRouter = createAbortScopedModelRouter(
+        this.modelRouter,
+        abortSignal,
+        roleKey,
+        activeRetryDecision?.shouldEscalateModel === true,
+      );
       const repoMapMarkdown = REPO_MAP_ROLES.has(roleKey)
         ? (await buildRepoMap(sandbox)).markdown
         : undefined;
@@ -1163,7 +1182,17 @@ export class Orchestrator {
         ? await buildCompactContractContext(sandbox, roleKey)
         : undefined;
 
-      const stackDetection = await detectWorkspaceStack(sandbox);
+      const isFastTrackSimpleCeo =
+        roleKey === 'ceo_manager' &&
+        !(await sandbox.exists('SPEC.md')) &&
+        !(await sandbox.exists('package.json')) &&
+        !project.prompt.includes('## Revision Request') &&
+        project.prompt.trim().length < 400;
+
+      const suppressRetryGeneralSkills = activeRetryDecision?.suppressGeneralSkills === true;
+      const stackDetection = isFastTrackSimpleCeo
+        ? { stacks: [] as StackTag[], hasPackageJson: false }
+        : await detectWorkspaceStack(sandbox);
       const pendingRetryForRole = pendingRetryFeedbackByRole.get(roleKey);
       const triggerKeywords = extractTriggerKeywords([
         project.title,
@@ -1171,39 +1200,48 @@ export class Orchestrator {
         pendingRetryForRole?.feedback,
       ]);
       const promotedSkillsDir = getPromotedSkillsDir(this.memoryRootDir, company.slug);
-      const skillSelection = await selectSkillsForRole({
-        roleKey,
-        detectedStacks: stackDetection.stacks,
-        triggerKeywords,
-        ...(this.skillsDir !== undefined ? { skillsDir: this.skillsDir } : {}),
-        extraSkillDirs: [promotedSkillsDir],
-      });
-      if (skillSelection.selected.length > 0) {
+      const skillSelection =
+        isFastTrackSimpleCeo || suppressRetryGeneralSkills
+          ? { selected: [], markdown: '', loadedPromotedFingerprints: [] }
+          : await selectSkillsForRole({
+              roleKey,
+              detectedStacks: stackDetection.stacks,
+              triggerKeywords,
+              ...(this.skillsDir !== undefined ? { skillsDir: this.skillsDir } : {}),
+              extraSkillDirs: [promotedSkillsDir],
+            });
+      if (suppressRetryGeneralSkills) {
+        console.info(
+          `[retry-guard] Suppressed general role skills & lessons for "${roleKey}" (category=${activeRetryDecision.errorCategory}, sameErrorCount=${activeRetryDecision.sameErrorCount}).`,
+        );
+      } else if (skillSelection.selected.length > 0) {
         console.info(
           `[skills] ${roleKey} loaded [${skillSelection.selected.map((s) => s.id).join(', ')}] (stacks: ${stackDetection.stacks.join(', ') || 'none'})`,
         );
       }
 
       let lessonsLearnedMarkdown = '';
-      try {
-        const excludeFingerprints = new Set<string>(skillSelection.loadedPromotedFingerprints);
-        const retrieved = await retrieveLessonsForRole({
-          memoryRootDir: this.memoryRootDir,
-          companySlug: company.slug,
-          roleKey,
-          stackTags: stackDetection.stacks,
-          promptText: project.prompt,
-          ...(pendingRetryForRole !== undefined
-            ? { retryFeedback: pendingRetryForRole.feedback }
-            : {}),
-          ...(excludeFingerprints.size > 0
-            ? { excludeFingerprints, excludePromoted: true }
-            : {}),
-        });
-        lessonsLearnedMarkdown = retrieved.markdown;
-      } catch (memoryErr: unknown) {
-        const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
-        console.warn(`[memory] Non-fatal lesson retrieval warning: ${reason}`);
+      if (!isFastTrackSimpleCeo && !suppressRetryGeneralSkills) {
+        try {
+          const excludeFingerprints = new Set<string>(skillSelection.loadedPromotedFingerprints);
+          const retrieved = await retrieveLessonsForRole({
+            memoryRootDir: this.memoryRootDir,
+            companySlug: company.slug,
+            roleKey,
+            stackTags: stackDetection.stacks,
+            promptText: project.prompt,
+            ...(pendingRetryForRole !== undefined
+              ? { retryFeedback: pendingRetryForRole.feedback }
+              : {}),
+            ...(excludeFingerprints.size > 0
+              ? { excludeFingerprints, excludePromoted: true }
+              : {}),
+          });
+          lessonsLearnedMarkdown = retrieved.markdown;
+        } catch (memoryErr: unknown) {
+          const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+          console.warn(`[memory] Non-fatal lesson retrieval warning: ${reason}`);
+        }
       }
 
       let outcome: AgentStepResult;
@@ -1222,6 +1260,7 @@ export class Orchestrator {
             : {}),
           ...(skillSelection.markdown.length > 0 ? { roleSkills: skillSelection.markdown } : {}),
           ...(lessonsLearnedMarkdown.length > 0 ? { lessonsLearned: lessonsLearnedMarkdown } : {}),
+          ...(activeRetryDecision !== undefined ? { retryDecision: activeRetryDecision } : {}),
           detectedStacks: stackDetection.stacks,
           memoryRootDir: this.memoryRootDir,
           terminalWhitelist,
@@ -1405,7 +1444,31 @@ export class Orchestrator {
         }
       }
 
+      if (activeRetryDecision !== undefined && outcome.decision !== 'retry') {
+        retryLoopGuard.recordAttemptSummary(activeRetryDecision.signature, outcome.summary);
+      }
+
+      let computedRetryDecision: RetryLoopDecision | undefined;
       if (outcome.decision === 'retry') {
+        computedRetryDecision = await retryLoopGuard.evaluateRetry({
+          sourceRole: roleKey,
+          defaultTargetRole: outcome.retryTargetNodeId ?? 'frontend_dev',
+          errorSummary: outcome.summary,
+          ...(outcome.smartDiagnostics !== undefined
+            ? { smartDiagnostics: outcome.smartDiagnostics }
+            : {}),
+          sandbox,
+          availableNodeIds,
+        });
+
+        console.info(
+          `[retry-guard] ${roleKey} -> ${computedRetryDecision.targetRole} (category=${computedRetryDecision.errorCategory}, sameErrorCount=${computedRetryDecision.sameErrorCount}, suppressSkills=${computedRetryDecision.suppressGeneralSkills}, escalateModel=${computedRetryDecision.shouldEscalateModel}${
+            computedRetryDecision.reroutedFrom !== undefined
+              ? `, reroutedFrom=${computedRetryDecision.reroutedFrom}`
+              : ''
+          })`,
+        );
+
         const increment = outcome.retryIncrement ?? 1;
         const prevGateRetries =
           retryCountByGateNode.get(currentNode.id) ??
@@ -1419,7 +1482,7 @@ export class Orchestrator {
         await this.updateProjectStatus(project.id, { retry_count: nextGateRetryCount });
 
         const currentFingerprint =
-          outcome.errorFingerprint ?? normalizeErrorFingerprint(outcome.summary);
+          outcome.errorFingerprint ?? computedRetryDecision.signature ?? normalizeErrorFingerprint(outcome.summary);
         const signature = `${currentNode.id}::${currentFingerprint}`;
         const prevGateSig = lastRetrySignatureByGateNode.get(currentNode.id);
         let consecutiveSameErrorCount = 1;
@@ -1448,6 +1511,45 @@ export class Orchestrator {
           const alertMessage =
             `Loop ceiling reached (${nextGateRetryCount}/${ceilingLabel} retries) at "${roleKey}". ` +
             `Auto-paused for Owner review. Last note: ${outcome.summary}`;
+
+          try {
+            const preventiveTargetRole =
+              computedRetryDecision?.targetRole ?? outcome.retryTargetNodeId ?? roleKey;
+            const blockingFeedback =
+              computedRetryDecision !== undefined && computedRetryDecision.blockingErrors.length > 0
+                ? computedRetryDecision.blockingErrors.join('; ')
+                : outcome.summary;
+            const preventiveDrafts = extractLessonsDeterministically({
+              roleKey: preventiveTargetRole,
+              stackTags: stackDetection.stacks,
+              ...(outcome.smartDiagnostics !== undefined
+                ? { smartDiagnostics: outcome.smartDiagnostics }
+                : {}),
+              retrySourceRole: roleKey,
+              retryFeedback: blockingFeedback,
+              source: 'loop_ceiling_pause',
+            });
+            if (preventiveDrafts.length > 0) {
+              const rec = await recordLessons({
+                memoryRootDir: this.memoryRootDir,
+                companySlug: company.slug,
+                drafts: preventiveDrafts,
+              });
+              console.info(
+                `[memory] recorded ${preventiveDrafts.length} preventive lesson(s) on loop-ceiling pause for ${preventiveTargetRole} (total=${rec.totalLessons})`,
+              );
+              await this.hybridContext.writeRawLog(sandbox, {
+                projectId: project.id,
+                nodeId: currentNode.id,
+                roleKey: preventiveTargetRole,
+                event: 'memory_preventive_lesson_recorded',
+                note: `Recorded ${preventiveDrafts.length} preventive lesson(s) on loop_ceiling_pause (added=${rec.addedCount}, updated=${rec.updatedCount}).`,
+              });
+            }
+          } catch (memoryErr: unknown) {
+            const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+            console.warn(`[memory] Non-fatal loop-ceiling preventive lesson warning: ${reason}`);
+          }
 
           await this.hybridContext.writeRawLog(sandbox, {
             projectId: project.id,
@@ -1490,10 +1592,16 @@ export class Orchestrator {
         }
       }
 
+      const effectiveRetryTargetNodeId =
+        computedRetryDecision !== undefined &&
+        availableNodeIds.includes(computedRetryDecision.targetRole)
+          ? computedRetryDecision.targetRole
+          : outcome.retryTargetNodeId;
+
       const nextNode = this.routeNext(company.workflow_graph, currentNode.id, {
         decision: outcome.decision,
         explicitNextNodeId: outcome.nextNodeId,
-        retryTargetNodeId: outcome.retryTargetNodeId,
+        retryTargetNodeId: effectiveRetryTargetNodeId,
       });
 
       const nextRoleKey =
@@ -1502,6 +1610,9 @@ export class Orchestrator {
           : nextNode?.id;
 
       if (outcome.decision === 'retry' && nextRoleKey !== undefined) {
+        if (computedRetryDecision !== undefined) {
+          pendingRetryDecisionByRole.set(nextRoleKey, computedRetryDecision);
+        }
         pendingRetryFeedbackByRole.set(nextRoleKey, {
           sourceRole: roleKey,
           feedback: outcome.summary,

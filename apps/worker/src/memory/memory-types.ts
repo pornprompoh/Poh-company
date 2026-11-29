@@ -6,12 +6,18 @@ export type LessonCategory =
   | 'syntax'
   | 'export'
   | 'import'
+  | 'missing_asset'
   | 'typography'
   | 'layout'
   | 'api'
   | 'qa'
   | 'build'
   | 'general';
+
+export type LessonExtractionSource =
+  | 'self_check_recovery'
+  | 'retry_recovery'
+  | 'loop_ceiling_pause';
 
 export interface LessonEntry {
   readonly id: string;
@@ -51,6 +57,7 @@ export interface LessonExtractionInput {
   readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly retrySourceRole?: string;
   readonly retryFeedback?: string;
+  readonly source?: LessonExtractionSource;
 }
 
 export interface RetrievedLesson {

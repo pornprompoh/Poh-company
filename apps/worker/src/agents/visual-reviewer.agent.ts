@@ -21,6 +21,7 @@ import {
   type ViewportDomSnapshot,
 } from '../verification/layout-audit-evaluator.js';
 import { normalizeLegacyCaptureToSnapshot } from '../verification/playwright-layout-auditor.js';
+import { parseSmartErrors } from '../verification/smart-error-parser.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
@@ -440,10 +441,25 @@ export class VisualReviewerAgent implements AgentStepHandler {
         .map((v) => `[${v.viewport}px] ${v.category}: ${v.message}`)
         .join('; ')}`;
 
+      const visualSmartReport = await parseSmartErrors({
+        rawOutput: `${layoutAudit.actionableFeedback}\n${diagnosticsText}`,
+        workspaceDir: context.sandbox.projectRoot,
+        sandbox: context.sandbox,
+        failedStage: 'visual',
+      });
+
+      const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+      const visualRetryTarget = availableNodeIds.has(visualSmartReport.targetRole)
+        ? visualSmartReport.targetRole
+        : hasFrontendNode
+          ? 'frontend_dev'
+          : undefined;
+
       return {
         decision: 'retry',
-        ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
+        ...(visualRetryTarget !== undefined ? { retryTargetNodeId: visualRetryTarget } : {}),
         errorFingerprint: normalizeErrorFingerprint(layoutAudit.actionableFeedback),
+        smartDiagnostics: visualSmartReport.diagnostics,
         summary: failSummary,
         stepStatus: 'retry',
       };
@@ -630,10 +646,25 @@ export class VisualReviewerAgent implements AgentStepHandler {
       };
     }
 
+    const stage2SmartReport = await parseSmartErrors({
+      rawOutput: `${reportIssuesLines.join('\n')}\n${diagnosticsText}`,
+      workspaceDir: context.sandbox.projectRoot,
+      sandbox: context.sandbox,
+      failedStage: 'visual',
+    });
+
+    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+    const stage2RetryTarget = availableNodeIds.has(stage2SmartReport.targetRole)
+      ? stage2SmartReport.targetRole
+      : hasFrontendNode
+        ? 'frontend_dev'
+        : undefined;
+
     return {
       decision: 'retry',
-      ...(hasFrontendNode ? { retryTargetNodeId: 'frontend_dev' } : {}),
+      ...(stage2RetryTarget !== undefined ? { retryTargetNodeId: stage2RetryTarget } : {}),
       errorFingerprint: normalizeErrorFingerprint(reportIssuesLines.join('; ') || summary),
+      smartDiagnostics: stage2SmartReport.diagnostics,
       summary,
       stepStatus: 'retry',
     };

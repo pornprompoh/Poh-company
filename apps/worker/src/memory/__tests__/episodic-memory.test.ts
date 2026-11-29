@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { Company, Project } from '@poh-company/shared';
+import { HybridContextService } from '../../engine/hybrid-context.js';
+import { Orchestrator } from '../../engine/orchestrator.js';
+import { PauseController } from '../../engine/pause-controller.js';
+import { ModelRouter } from '../../llm/model-router.js';
+import { OllamaClient } from '../../llm/ollama-client.js';
+import { RateLimiter } from '../../llm/rate-limiter.js';
+import { ProcessManagerTool } from '../../tools/process-manager.tool.js';
 import { extractLessonsDeterministically, sanitizeLessonRule } from '../lesson-extractor.js';
 import {
   DEFAULT_MEMORY_MAX_CHARS,
@@ -16,6 +24,7 @@ import {
   resolveCompanyLessonsFilePath,
   resolveMemoryRootDir,
 } from '../memory-store.js';
+import { getPromotedSkillFilePath } from '../skill-promoter.js';
 
 test('memory-store persists atomically outside project repo, deduplicates via fingerprint/Jaccard, enforces 30/role cap, and recovers from corrupt JSON', async () => {
   const tempWorkspace = await mkdtemp(path.join(os.tmpdir(), 'poh-memory-store-test-'));
@@ -213,6 +222,200 @@ test('memory-retriever ranks by stack, keyword overlap, hitCount, and recency wi
       maxChars: 170,
     });
     assert.ok(tightlyCapped.markdown.length <= 170);
+  } finally {
+    await rm(tempWorkspace, { recursive: true, force: true });
+  }
+});
+
+test('lesson-extractor detects missing_asset patterns cleanly without leaking localhost/ports and deduplicates HTML + 404 lessons', () => {
+  const visual404Drafts = extractLessonsDeterministically({
+    roleKey: 'frontend_dev',
+    stackTags: ['static-html'],
+    retrySourceRole: 'visual_reviewer',
+    retryFeedback:
+      'Visual Reviewer Deterministic Audit failed (1 blocking error(s)): Local asset/API request failed with HTTP 404: [http://127.0.0.1:4100/index.js](http://127.0.0.1:4100/index.js)',
+    source: 'loop_ceiling_pause',
+  });
+
+  assert.equal(visual404Drafts.length, 1);
+  assert.equal(visual404Drafts[0]?.category, 'missing_asset');
+  assert.ok(visual404Drafts[0]!.rule.length <= 180);
+  assert.equal(visual404Drafts[0]?.rule.includes('127.0.0.1'), false);
+  assert.equal(visual404Drafts[0]?.rule.includes('4100'), false);
+
+  const htmlCheckDrafts = extractLessonsDeterministically({
+    roleKey: 'frontend_dev',
+    stackTags: ['static-html'],
+    selfCheckIssues: [
+      {
+        category: 'missing_asset',
+        file: 'index.html',
+        line: 12,
+        message: 'Broken local asset reference "index.js" in index.html:12. File does not exist in workspace.',
+      },
+    ],
+  });
+
+  assert.equal(htmlCheckDrafts.length, 1);
+  assert.equal(htmlCheckDrafts[0]?.category, 'missing_asset');
+  assert.equal(htmlCheckDrafts[0]?.fingerprint, visual404Drafts[0]?.fingerprint);
+
+  const backend404Drafts = extractLessonsDeterministically({
+    roleKey: 'backend_dev',
+    stackTags: ['node-esm'],
+    retrySourceRole: 'visual_reviewer',
+    retryFeedback: 'Failed to load resource: the server responded with a status of 404 http://localhost:4102/app.js',
+    source: 'loop_ceiling_pause',
+  });
+  assert.equal(backend404Drafts.length, 1);
+  assert.equal(backend404Drafts[0]?.category, 'missing_asset');
+  assert.ok(backend404Drafts[0]!.rule.includes('static file routes'));
+});
+
+test('Orchestrator records preventive missing_asset lesson on loop_ceiling_pause and promotes after 3 occurrences', async () => {
+  const tempWorkspace = await mkdtemp(path.join(os.tmpdir(), 'poh-loop-memory-test-'));
+  const memoryRootDir = resolveMemoryRootDir(tempWorkspace);
+
+  const company: Company = {
+    id: 'comp-loop-mem',
+    slug: 'love-mook-co',
+    name: 'Love Mook Co',
+    domain_type: 'software_house',
+    workflow_graph: {
+      nodes: [
+        { id: 'frontend_dev', position: { x: 0, y: 0 }, data: { role_key: 'frontend_dev', label: 'FE' } },
+        { id: 'visual_reviewer', position: { x: 100, y: 0 }, data: { role_key: 'visual_reviewer', label: 'Visual' } },
+      ],
+      edges: [
+        { id: 'e-fe-vis', source: 'frontend_dev', target: 'visual_reviewer' },
+        {
+          id: 'e-vis-retry-fe',
+          source: 'visual_reviewer',
+          target: 'frontend_dev',
+          data: { kind: 'retry', max_retries: 3 },
+        },
+      ],
+    },
+  };
+
+  try {
+    for (let runNum = 1; runNum <= 3; runNum += 1) {
+      const projectState: Project = {
+        id: `proj-loop-${runNum}`,
+        company_id: company.id,
+        worker_id: null,
+        slug: `love-mook-${runNum}`,
+        title: `Love Mook ${runNum}`,
+        prompt: 'Build Love Mook card page',
+        status: 'queued',
+        current_node_id: null,
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      };
+
+      const hybridContext = new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      });
+      const processManager = new ProcessManagerTool();
+      const pauseController = new PauseController({
+        workerId: 'worker-mem-test',
+        processManager,
+        store: {
+          async markProjectPaused() {
+            projectState.status = 'paused';
+          },
+          async subscribe() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      const orchestrator = new Orchestrator({
+        workerId: 'worker-mem-test',
+        workspaceRoot: tempWorkspace,
+        memoryRootDir,
+        hybridContext,
+        pauseController,
+        modelRouter: new ModelRouter({
+          rateLimiter: new RateLimiter(),
+          ollamaClient: new OllamaClient({ baseUrl: 'http://127.0.0.1:11434' }),
+        }),
+        processManager,
+        maxRetries: 3,
+        store: {
+          async claimNextQueuedProject(workerId: string) {
+            if (projectState.status !== 'queued') {
+              return null;
+            }
+            projectState.status = 'running';
+            projectState.worker_id = workerId;
+            return { ...projectState };
+          },
+          async loadCompany() {
+            return company;
+          },
+          async loadCompanyAgents() {
+            return [];
+          },
+          async updateProject(_projectId, patch) {
+            Object.assign(projectState, patch);
+          },
+          async subscribeQueuedProjects() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      orchestrator.registerAgentHandler('frontend_dev', {
+        async execute(ctx) {
+          await ctx.sandbox.writeFile(
+            'index.html',
+            '<!doctype html><html><body><h1>Love Mook</h1><script src="index.js"></script></body></html>\n',
+          );
+          return { decision: 'next', summary: 'Updated card typography only.' };
+        },
+      });
+
+      orchestrator.registerAgentHandler('visual_reviewer', {
+        async execute() {
+          return {
+            decision: 'retry',
+            retryTargetNodeId: 'frontend_dev',
+            summary:
+              'Visual Reviewer Deterministic Audit failed: Local asset/API request failed with HTTP 404: [http://127.0.0.1:4100/index.js](http://127.0.0.1:4100/index.js)',
+          };
+        },
+      });
+
+      await orchestrator.processNextQueuedProject();
+      assert.equal(projectState.status, 'paused');
+    }
+
+    const stored = await loadCompanyLessons({ memoryRootDir, companySlug: company.slug });
+    assert.equal(stored.lessons.length, 1);
+    assert.equal(stored.lessons[0]?.roleKey, 'frontend_dev');
+    assert.equal(stored.lessons[0]?.category, 'missing_asset');
+    assert.equal(stored.lessons[0]?.hitCount, 3);
+    assert.equal(stored.lessons[0]?.rule.includes('127.0.0.1'), false);
+
+    // Hit count = 3 must trigger Auto-Skill Promotion automatically!
+    const promotedSkillPath = getPromotedSkillFilePath(
+      memoryRootDir,
+      company.slug,
+      'frontend_dev',
+    );
+    await access(promotedSkillPath);
+    const promotedMd = await readFile(promotedSkillPath, 'utf8');
+    assert.ok(promotedMd.includes('HTTP 404'));
   } finally {
     await rm(tempWorkspace, { recursive: true, force: true });
   }

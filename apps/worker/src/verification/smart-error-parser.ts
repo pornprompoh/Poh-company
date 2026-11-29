@@ -7,6 +7,7 @@ export type ErrorCategory =
   | 'syntax'
   | 'missing_module'
   | 'missing_export'
+  | 'missing_asset'
   | 'type_error'
   | 'test_assertion'
   | 'http_endpoint'
@@ -32,6 +33,7 @@ export interface ParsedDiagnostic {
   readonly line?: number;
   readonly column?: number;
   readonly symbol?: string;
+  readonly assetPath?: string;
   readonly message: string;
   readonly excerpt?: string;
 }
@@ -164,6 +166,78 @@ function isFrontendLikePath(filePath: string): boolean {
   return false;
 }
 
+function normalizeAssetPath(rawAsset: string): string {
+  const withoutMarkdown = rawAsset.replace(/^\[([^\]]+)\]\([^)]+\)$/, '$1');
+  const withoutQueryHash = withoutMarkdown.split(/[?#]/)[0] ?? '';
+  return withoutQueryHash.trim().replace(/^\/+/, '').replace(/^(?:\.\/)+/, '');
+}
+
+function extractMissingAssetDiagnostic(
+  line: string,
+  workspaceDir: string,
+): ParsedDiagnostic | null {
+  const brokenHtmlRefMatch =
+    /Broken local asset reference ["']([^"']+)["'] in ([^:\s]+):(\d+)/i.exec(line);
+  if (
+    brokenHtmlRefMatch !== null &&
+    brokenHtmlRefMatch[1] !== undefined &&
+    brokenHtmlRefMatch[2] !== undefined
+  ) {
+    const assetPath = normalizeAssetPath(brokenHtmlRefMatch[1]);
+    const file = normalizeWorkspaceFile(brokenHtmlRefMatch[2], workspaceDir);
+    const lineNum = Number.parseInt(brokenHtmlRefMatch[3] ?? '', 10);
+    if (assetPath.length > 0) {
+      return {
+        category: 'missing_asset',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        symbol: assetPath,
+        assetPath,
+        message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      };
+    }
+  }
+
+  // Handle markdown-linked URLs cleanly before regex matching (e.g. [http://127.0.0.1:4100/index.js](...))
+  const unwrappedLine = line.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  const is404Signal =
+    /(?:HTTP\s*404|status(?:\s+of)?\s+404|Failed to load resource.*404|\b404\b(?:\s*\(Not Found\))?)/i.test(
+      unwrappedLine,
+    );
+  if (!is404Signal) {
+    return null;
+  }
+
+  const localUrlMatch =
+    /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(\/[^\s"'`<>)\]]*)/i.exec(
+      unwrappedLine,
+    );
+  let rawPathCandidate = localUrlMatch?.[1];
+  if (rawPathCandidate === undefined) {
+    const relPathMatch =
+      /(?:404[^\n]*?\s)(\/[A-Za-z0-9._/@~-]+\.[A-Za-z0-9]{1,8}(?:\?[^\s"'`<>)\]]*)?)/i.exec(
+        unwrappedLine,
+      );
+    rawPathCandidate = relPathMatch?.[1];
+  }
+
+  if (rawPathCandidate === undefined) {
+    return null;
+  }
+
+  const assetPath = normalizeAssetPath(rawPathCandidate);
+  if (assetPath.length === 0 || /^api(?:\/|$)/i.test(assetPath)) {
+    return null;
+  }
+
+  return {
+    category: 'missing_asset',
+    symbol: assetPath,
+    assetPath,
+    message: unwrappedLine.replace(/^[-*]\s*/, '').slice(0, 220),
+  };
+}
+
 function extractRawDiagnostics(
   cleanedText: string,
   workspaceDir: string,
@@ -260,6 +334,13 @@ function extractRawDiagnostics(
         symbol: `${httpFailMatch[1]} ${httpFailMatch[2]}`,
         message: line.replace(/^[-*]\s*/, '').slice(0, 220),
       });
+      continue;
+    }
+
+    // 5b. HTTP 404 Local Static Asset / HTML broken asset reference
+    const missingAssetDiag = extractMissingAssetDiagnostic(line, workspaceDir);
+    if (missingAssetDiag !== null) {
+      diagnostics.push(missingAssetDiag);
       continue;
     }
 
@@ -383,6 +464,18 @@ export function determineTargetRole(params: {
 }): { readonly targetRole: FaultTargetRole; readonly targetReason: string } {
   const { failedStage, diagnostics, apiContract, cleanedText } = params;
   const primaryCategory = diagnostics[0]?.category ?? 'unknown';
+
+  // 0. Broken / 404 local static asset references default to frontend_dev first (RetryLoopGuard can re-route if served from wrong dir)
+  if (primaryCategory === 'missing_asset') {
+    const assetName = diagnostics[0]?.assetPath;
+    return {
+      targetRole: 'frontend_dev',
+      targetReason:
+        assetName !== undefined
+          ? `Local static asset "${assetName}" returned 404 or is missing from workspace (missing_asset).`
+          : 'Local static asset 404 or missing file reference detected (missing_asset).',
+    };
+  }
 
   // 1. Visual / CSS / DOM issues always belong to frontend_dev
   if (failedStage === 'visual' || primaryCategory === 'css_or_dom') {

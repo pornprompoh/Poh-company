@@ -138,18 +138,26 @@ export class FrontendDevAgent implements AgentStepHandler {
     assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
     const agent = context.agent!;
 
+    const retryDecision = context.retryDecision;
+    const suppressGeneralSkills = retryDecision?.suppressGeneralSkills ?? false;
+    const includeStyleSpecs = !suppressGeneralSkills || (retryDecision?.allowLayoutStyleSkills ?? false);
+
     const mdContext = await context.hybridContext.readRelevantMarkdown(
       context.sandbox,
-      FRONTEND_CONTEXT_MARKDOWN,
+      includeStyleSpecs
+        ? FRONTEND_CONTEXT_MARKDOWN
+        : FRONTEND_CONTEXT_MARKDOWN.filter((f) => f !== 'DESIGN.md'),
     );
     const workspaceTree = await listWorkspaceTreeSummary(context.sandbox);
     const repoMapMarkdown = context.repoMap ?? (await buildRepoMap(context.sandbox)).markdown;
-    const contractContext =
-      context.contractContext ??
-      (await buildCompactContractContext(context.sandbox, context.roleKey));
+    const contractContext = includeStyleSpecs
+      ? (context.contractContext ??
+        (await buildCompactContractContext(context.sandbox, context.roleKey)))
+      : '';
     const existingFiles = await readExistingFrontendFiles(context);
 
     const isFixOrRevision =
+      retryDecision !== undefined ||
       mdContext['QA_REPORT.md'] !== undefined ||
       mdContext['VISUAL_REPORT.md'] !== undefined ||
       (mdContext['BRIEF.md']?.includes('## Revision Request') ?? false);
@@ -165,8 +173,15 @@ export class FrontendDevAgent implements AgentStepHandler {
     const targetProvider = context.modelRouter.resolveModelAlias(agent.primary_model);
     const budgetedContext = assembleBudgetedContext({
       taskAndErrors: [
+        ...(retryDecision !== undefined ? [retryDecision.focusedRetryPrompt, ''] : []),
         `Project: ${context.project.title}`,
-        `Mode: ${isFixOrRevision ? 'FIX / REVISION (patch existing files cleanly)' : 'INITIAL IMPLEMENTATION'}`,
+        `Mode: ${
+          retryDecision !== undefined
+            ? `FOCUSED RETRY (Attempt ${retryDecision.sameErrorCount} — fix ONLY blocking errors)`
+            : isFixOrRevision
+              ? 'FIX / REVISION (patch existing files cleanly)'
+              : 'INITIAL IMPLEMENTATION'
+        }`,
         '',
         'Workspace File Tree:',
         workspaceTree.treeText,
@@ -180,8 +195,8 @@ export class FrontendDevAgent implements AgentStepHandler {
           ? `Machine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
           : '',
       repoMap: `Compact Repo Map (Files & Real Exports):\n${repoMapMarkdown}`,
-      lessons: context.lessonsLearned ?? '',
-      skills: context.roleSkills ?? '',
+      lessons: suppressGeneralSkills ? '' : (context.lessonsLearned ?? ''),
+      skills: suppressGeneralSkills ? '' : (context.roleSkills ?? ''),
       ...(targetProvider.kind === 'llm' ? { targetProvider: targetProvider.provider } : {}),
     });
     if (budgetedContext.trimmedSections.length > 0) {
@@ -216,6 +231,8 @@ export class FrontendDevAgent implements AgentStepHandler {
     const completion = await context.modelRouter.complete({
       primaryModel: agent.primary_model,
       fallbackModel: agent.fallback_model,
+      roleKey: context.roleKey,
+      executionPurpose: retryDecision?.shouldEscalateModel ? 'escalate_retry' : 'coding',
       messages: [
         { role: 'system', content: specialistSystemPrompt },
         { role: 'user', content: userPrompt },

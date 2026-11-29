@@ -10,6 +10,7 @@ import {
 import { loadApiContract } from '../contracts/contract-loader.js';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import { verifyApiContractStatic } from './contract-verifier.js';
+import { runHtmlAssetCheck } from './html-asset-check.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,7 +21,13 @@ const TSC_CHECK_TIMEOUT_MS = 25_000;
 const MAX_TSC_ERRORS = 10;
 const MAX_FEEDBACK_CHARS = 2_200;
 
-export type SelfCheckCategory = 'json' | 'syntax' | 'import' | 'export' | 'typecheck';
+export type SelfCheckCategory =
+  | 'json'
+  | 'syntax'
+  | 'import'
+  | 'export'
+  | 'typecheck'
+  | 'missing_asset';
 
 export interface SelfCheckIssue {
   readonly category: SelfCheckCategory;
@@ -555,6 +562,11 @@ export async function runDevSelfCheck(
   await checkJsonFiles(sandbox, targetFiles, issues);
   await runNodeSyntaxCheck(sandbox, targetFiles, issues);
   await checkRelativeImportsAndExports(sandbox, targetFiles, issues);
+
+  const htmlAssetIssues = await runHtmlAssetCheck(sandbox, {
+    touchedFiles: requested,
+  });
+  issues.push(...htmlAssetIssues);
 
   const apiContract = await loadApiContract(sandbox);
   if (apiContract !== null) {
