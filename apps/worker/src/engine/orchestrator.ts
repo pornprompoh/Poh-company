@@ -175,6 +175,7 @@ export interface OrchestratorStore {
   loadCompanyAgents(companyId: string): Promise<readonly Agent[]>;
   updateProject(projectId: string, patch: ProjectStatusPatch): Promise<void>;
   subscribeQueuedProjects(onQueued: () => void): Promise<() => Promise<void>>;
+  requeueIfStillRunningByWorker?(projectId: string, workerId: string): Promise<boolean>;
 }
 
 export interface OrchestratorOptions {
@@ -685,10 +686,34 @@ export function createSupabaseOrchestratorStore(supabase: SupabaseAdminClient): 
     },
 
     async updateProject(projectId: string, patch: ProjectStatusPatch): Promise<void> {
-      const { error } = await supabase.from('projects').update(patch).eq('id', projectId);
+      let query = supabase.from('projects').update(patch).eq('id', projectId);
+      // Never let a finishing run overwrite a newly queued Revision back to 'done'.
+      if (patch.status === 'done') {
+        query = query.eq('status', 'running');
+      }
+      const { error } = await query;
       if (error) {
         throw new Error(`Failed to update project "${projectId}": ${error.message}`);
       }
+    },
+
+    async requeueIfStillRunningByWorker(projectId: string, workerId: string): Promise<boolean> {
+      const { data, error } = await supabase
+        .from('projects')
+        .update({ status: 'queued', local_port: null })
+        .eq('id', projectId)
+        .eq('status', 'running')
+        .eq('worker_id', workerId)
+        .select('id');
+
+      if (error) {
+        console.warn(
+          `[orchestrator] Failed to check/requeue orphaned running project "${projectId}": ${error.message}`,
+        );
+        return false;
+      }
+
+      return Array.isArray(data) && data.length > 0;
     },
 
     async subscribeQueuedProjects(onQueued: () => void): Promise<() => Promise<void>> {
@@ -1315,6 +1340,7 @@ export class Orchestrator {
           summaryText: outcome.summary,
           stepStatus: outcome.stepStatus ?? 'completed',
         });
+        this.hybridContext.clearActiveSnapshot(company.id, project.id);
         await this.hybridContext.broadcastAgentEvent({
           company_id: company.id,
           project_id: project.id,
@@ -1582,6 +1608,18 @@ export class Orchestrator {
       );
       if (project.local_port !== null) {
         await this.updateProjectStatus(project.id, { local_port: null });
+      }
+      if (this.store.requeueIfStillRunningByWorker !== undefined) {
+        const recovered = await this.store.requeueIfStillRunningByWorker(
+          project.id,
+          this.workerId,
+        );
+        if (recovered) {
+          console.warn(
+            `[orchestrator] Re-queued orphaned running project "${project.slug}" after yield to prevent stall.`,
+          );
+          this.pendingPollRequested = true;
+        }
       }
     }
 

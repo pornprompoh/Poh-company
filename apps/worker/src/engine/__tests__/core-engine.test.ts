@@ -957,4 +957,287 @@ describe('Phase 2 Step 2.3 — Core Engine & Guardrails', () => {
       { node: 'pm_ba', prompt: 'Brand new revision prompt' },
     ]);
   });
+
+  it('ignores delayed queued DB updates and resume broadcasts once the newly queued revision run has already claimed running', async () => {
+    const company: Company = {
+      id: 'comp-stale-resume',
+      slug: 'software-house',
+      name: 'Poh Software House',
+      domain_type: 'software_house',
+      workflow_graph: {
+        nodes: [
+          { id: 'ceo_manager', position: { x: 0, y: 0 }, data: { role_key: 'ceo_manager', label: 'CEO' } },
+          { id: 'devops_release', position: { x: 100, y: 0 }, data: { role_key: 'devops_release', label: 'DevOps' } },
+        ],
+        edges: [{ id: 'e-1', source: 'ceo_manager', target: 'devops_release' }],
+      },
+    };
+
+    const projectState: Project = {
+      id: 'proj-stale-resume',
+      company_id: company.id,
+      worker_id: null,
+      slug: 'love-mook',
+      title: 'Love Mook',
+      prompt: 'Follow-up revision after done',
+      status: 'queued',
+      current_node_id: null,
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+      github_repo_mode: null,
+      github_target_repo: null,
+    };
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+    const processManager = createMockProcessManager([]);
+    let orchestratorRef: Orchestrator | null = null;
+
+    const pauseController = new PauseController({
+      workerId: 'worker-stale-test',
+      processManager,
+      onResumeRequested: () => {
+        orchestratorRef?.triggerPoll();
+      },
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+        },
+        async isProjectQueued() {
+          return projectState.status === 'queued';
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-stale-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext,
+      pauseController,
+      modelRouter: createMockModelRouter(),
+      processManager,
+      pollIntervalMs: 60_000,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return company;
+        },
+        async loadCompanyAgents() {
+          return [];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+        async requeueIfStillRunningByWorker(projectId, workerId) {
+          if (
+            projectState.id === projectId &&
+            projectState.status === 'running' &&
+            projectState.worker_id === workerId
+          ) {
+            projectState.status = 'queued';
+            return true;
+          }
+          return false;
+        },
+      },
+    });
+    orchestratorRef = orchestrator;
+
+    let releaseFirstStep!: () => void;
+    const firstStepEntered = new Promise<void>((resolve) => {
+      const original = orchestrator.registerAgentHandler.bind(orchestrator);
+      original('ceo_manager', {
+        async execute(ctx) {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseFirstStep = done;
+          });
+          assert.equal(ctx.abortSignal.aborted, false);
+          return { decision: 'next', summary: 'CEO routed' };
+        },
+      });
+    });
+
+    orchestrator.registerAgentHandler('devops_release', {
+      async execute() {
+        return { decision: 'done', projectStatusUpdate: 'done', summary: 'Released cleanly' };
+      },
+    });
+
+    await orchestrator.start();
+    await firstStepEntered;
+
+    // Delayed queued DB update + delayed resume broadcast arrive AFTER Run #2 already claimed 'running'
+    pauseController.handleProjectStatusChange(projectState.id, 'queued');
+    pauseController.handleWorkerControlEvent({
+      company_id: company.id,
+      project_id: projectState.id,
+      command: 'resume',
+      timestamp: new Date().toISOString(),
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    releaseFirstStep();
+
+    const deadline = Date.now() + 2_000;
+    while (projectState.status !== 'done' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    await orchestrator.stop();
+    assert.equal(projectState.status, 'done');
+  });
+
+  it('Orchestrator self-heals via requeueIfStillRunningByWorker if a claimed running run is ever aborted without a queued replacement', async () => {
+    const company: Company = {
+      id: 'comp-orphan-heal',
+      slug: 'software-house',
+      name: 'Poh Software House',
+      domain_type: 'software_house',
+      workflow_graph: {
+        nodes: [
+          { id: 'ceo_manager', position: { x: 0, y: 0 }, data: { role_key: 'ceo_manager', label: 'CEO' } },
+        ],
+        edges: [],
+      },
+    };
+
+    const projectState: Project = {
+      id: 'proj-orphan-heal',
+      company_id: company.id,
+      worker_id: null,
+      slug: 'orphan-heal',
+      title: 'Orphan Heal',
+      prompt: 'Fix footer text',
+      status: 'queued',
+      current_node_id: null,
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+      github_repo_mode: null,
+      github_target_repo: null,
+    };
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+    const processManager = createMockProcessManager([]);
+    let orchestratorRef: Orchestrator | null = null;
+
+    // Store WITHOUT isProjectQueued forces legacy synchronous abort when handleResume fires,
+    // verifying Orchestrator's requeueIfStillRunningByWorker prevents any permanent 'running' stall.
+    const pauseController = new PauseController({
+      workerId: 'worker-orphan-test',
+      processManager,
+      onResumeRequested: () => {
+        orchestratorRef?.triggerPoll();
+      },
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-orphan-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext,
+      pauseController,
+      modelRouter: createMockModelRouter(),
+      processManager,
+      pollIntervalMs: 60_000,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return company;
+        },
+        async loadCompanyAgents() {
+          return [];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+        async requeueIfStillRunningByWorker(projectId, workerId) {
+          if (
+            projectState.id === projectId &&
+            projectState.status === 'running' &&
+            projectState.worker_id === workerId
+          ) {
+            projectState.status = 'queued';
+            return true;
+          }
+          return false;
+        },
+      },
+    });
+    orchestratorRef = orchestrator;
+
+    let attempts = 0;
+    orchestrator.registerAgentHandler('ceo_manager', {
+      async execute(ctx) {
+        attempts += 1;
+        if (attempts === 1) {
+          // Simulate synchronous spurious supersede while DB row is still 'running'
+          pauseController.handleResume(ctx.project.id);
+        }
+        return { decision: 'done', projectStatusUpdate: 'done', summary: 'Recovered and done' };
+      },
+    });
+
+    await orchestrator.start();
+
+    const deadline = Date.now() + 2_000;
+    while (projectState.status !== 'done' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    await orchestrator.stop();
+    assert.equal(attempts, 2);
+    assert.equal(projectState.status, 'done');
+  });
 });
