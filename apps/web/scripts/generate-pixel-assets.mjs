@@ -1441,6 +1441,122 @@ const CHARACTER_SPECS = [
   },
 ];
 
+// ============================================================================
+// VISITOR CHARACTERS (4 Randomized Guest Skins x 2 Poses = 8 PNGs, 48x64 px)
+// ============================================================================
+const VISITOR_SPECS = [
+  {
+    key: 'guest-cyan',
+    skin: '#f3c6a5',
+    hair: '#1e293b',
+    hairStyle: 'swept',
+    top: '#0ea5e9',
+    accent: '#e0f2fe',
+    pants: '#1e293b',
+    accessory: 'visitor_satchel',
+  },
+  {
+    key: 'guest-amber',
+    skin: '#ecc09c',
+    hair: '#5c3a21',
+    hairStyle: 'spiky',
+    top: '#f59e0b',
+    accent: '#fef3c7',
+    pants: '#292524',
+    accessory: 'visitor_headphones',
+  },
+  {
+    key: 'guest-rose',
+    skin: '#f7d2b5',
+    hair: '#4c1d95',
+    hairStyle: 'long',
+    top: '#f43f5e',
+    accent: '#ffe4e6',
+    pants: '#1f2937',
+    accessory: 'visitor_beret',
+  },
+  {
+    key: 'guest-mint',
+    skin: '#e8bc96',
+    hair: '#0f172a',
+    hairStyle: 'parted',
+    top: '#10b981',
+    accent: '#d1fae5',
+    pants: '#1e293b',
+    accessory: 'visitor_glasses',
+  },
+];
+
+function createMailboxProp(themeId) {
+  // Interactive Office Mailbox Prop (48x64 px, anchor 0.5, 0.80)
+  const c = new PixelCanvas(24, 32);
+  c.ellipse(12, 27, 7, 3, '#05070b', 115);
+
+  if (themeId === 'cyberpunk-lab') {
+    // Neon holo dropbox post
+    c.rect(10, 17, 4, 10, '#1e1b4b');
+    c.rect(10, 17, 2, 10, '#312e81');
+    c.rect(8, 25, 8, 2, '#0f172a');
+    c.isoBox(12, 6, 7, 3.5, 9, {
+      top: '#312e81',
+      left: '#1e1b4b',
+      right: '#0f172a',
+      highlight: '#22d3ee',
+      outline: '#090514',
+    });
+    // Neon cyan envelope mail slot on front-left face
+    c.line(7, 13, 11, 15, '#22d3ee');
+    c.line(7, 14, 11, 16, '#0891b2');
+    // Magenta holo flag / beacon on right side
+    c.rect(18, 5, 1, 7, '#e879f9');
+    c.rect(19, 5, 3, 2, '#f472b6');
+    c.px(19, 5, '#fdf4ff');
+    // Subtle top holo strip
+    c.line(10, 9, 14, 9, '#38bdf8');
+  } else if (themeId === 'cozy-loft') {
+    // Warm walnut wood post & brass mailbox
+    c.rect(10, 17, 4, 10, '#5c3c22');
+    c.rect(10, 17, 2, 10, '#7a5230');
+    c.rect(8, 25, 8, 2, '#3b2413');
+    c.isoBox(12, 6, 7, 3.5, 9, {
+      top: '#b8895a',
+      left: '#8c5e35',
+      right: '#6b4524',
+      highlight: '#dfba8a',
+      outline: '#1c110b',
+    });
+    // Brass mail flap + cream envelope peeking out
+    c.line(7, 13, 11, 15, '#fbbf24');
+    c.rect(8, 12, 3, 2, '#fef3c7');
+    // Warm crimson/brass flag on side
+    c.rect(18, 5, 1, 7, '#d97706');
+    c.rect(19, 5, 3, 2, '#ef4444');
+    c.px(19, 5, '#fca5a5');
+  } else {
+    // Software House: sleek silver-blue tech mailbox + red flag
+    c.rect(10, 17, 4, 10, '#334155');
+    c.rect(10, 17, 2, 10, '#64748b');
+    c.rect(8, 25, 8, 2, '#1e293b');
+    c.isoBox(12, 6, 7, 3.5, 9, {
+      top: '#94a3b8',
+      left: '#475569',
+      right: '#334155',
+      highlight: '#cbd5e1',
+      outline: '#0f172a',
+    });
+    // Cyan tech mail slot + crisp white letter corner
+    c.line(7, 13, 11, 15, '#38bdf8');
+    c.rect(8, 12, 3, 2, '#f8fafc');
+    // Bright crimson raised mail flag on side
+    c.rect(18, 5, 1, 7, '#94a3b8');
+    c.rect(19, 5, 3, 2, '#ef4444');
+    c.px(19, 5, '#fecaca');
+    c.px(12, 9, '#38bdf8');
+  }
+
+  return c.upscale(2).toPngBuffer();
+}
+
 function createCharacterSprite(spec, pose) {
   const c = new PixelCanvas(24, 32);
   const topHi = shadeHex(spec.top, 26);
@@ -1515,6 +1631,25 @@ function createCharacterSprite(spec, pose) {
   } else if (spec.accessory === 'cap_lanyard') {
     c.rect(11, torsoY + 2, 2, 4, '#22d3ee');
     c.px(11, torsoY + 5, '#f8fafc');
+  } else if (spec.accessory === 'visitor_satchel') {
+    // Cross-body explorer strap + satchel bag
+    c.line(9, torsoY + 1, 14, torsoY + 6, '#e0f2fe');
+    c.rect(14, torsoY + 4, 3, 4, '#0369a1');
+    c.px(15, torsoY + 5, '#7dd3fc');
+  } else if (spec.accessory === 'visitor_headphones') {
+    // Headphones resting around collar + bright visitor pass
+    c.rect(9, torsoY, 6, 2, '#1e293b');
+    c.px(9, torsoY + 1, '#fef08a');
+    c.px(14, torsoY + 1, '#fef08a');
+    c.rect(11, torsoY + 3, 2, 3, '#fef3c7');
+  } else if (spec.accessory === 'visitor_beret') {
+    // Crisp scarf & guest badge
+    c.rect(9, torsoY, 6, 2, '#ffe4e6');
+    c.px(13, torsoY + 3, '#fda4af');
+  } else if (spec.accessory === 'visitor_glasses') {
+    // Guest lanyard badge
+    c.rect(11, torsoY + 1, 2, 4, '#d1fae5');
+    c.px(11, torsoY + 4, '#34d399');
   }
 
   c.rect(8, headY, 8, 8, spec.skin);
@@ -1536,8 +1671,17 @@ function createCharacterSprite(spec, pose) {
     c.px(14, headY + 4, '#0f172a');
   }
 
-  if (spec.accessory === 'glasses_blueprint' || spec.accessory === 'glasses_lens') {
-    const rim = spec.accessory === 'glasses_lens' ? '#c084fc' : '#1e293b';
+  if (
+    spec.accessory === 'glasses_blueprint' ||
+    spec.accessory === 'glasses_lens' ||
+    spec.accessory === 'visitor_glasses'
+  ) {
+    const rim =
+      spec.accessory === 'glasses_lens'
+        ? '#c084fc'
+        : spec.accessory === 'visitor_glasses'
+          ? '#34d399'
+          : '#1e293b';
     c.rect(9, headY + 3, 3, 3, rim, 180);
     c.rect(13, headY + 3, 3, 3, rim, 180);
     c.px(10, headY + 4, '#e0f2fe');
@@ -1574,6 +1718,10 @@ function createCharacterSprite(spec, pose) {
     c.rect(6, headY + 2, 2, 4, '#f472b6');
     c.rect(16, headY + 2, 2, 4, '#f472b6');
     c.px(6, headY + 3, '#fdf2f8');
+  } else if (spec.accessory === 'visitor_beret') {
+    c.rect(7, headY - 2, 9, 2, '#fb7185');
+    c.rect(8, headY - 3, 6, 1, '#fda4af');
+    c.px(11, headY - 4, '#ffe4e6');
   }
 
   c.addOutline('#141824', 180);
@@ -1698,6 +1846,7 @@ const SHARED_THEME_ASSETS = {
     blueprintBoard: 'props/blueprint-board.png',
     waterCooler: 'props/water-cooler.png',
     trophyShelf: 'props/trophy-shelf.png',
+    mailbox: 'props/mailbox.png',
   },
 };
 
@@ -1834,8 +1983,9 @@ apps/web/public/assets/office/
 │       ├── partitions/    # glass-wall-left, glass-wall-right, partition-low-left, partition-low-right
 │       ├── doors/         # glass-door-closed, glass-door-half, glass-door-open
 │       ├── furniture/     # desk-{idle,working,alert}, desk-ceo-{idle,working,alert}
-│       └── props/         # server-rack, plant, coffee-station, whiteboard-kanban, whiteboard-wireframe, blueprint-board, water-cooler, trophy-shelf
+│       └── props/         # server-rack, plant, coffee-station, whiteboard-kanban, whiteboard-wireframe, blueprint-board, water-cooler, trophy-shelf, mailbox
 ├── characters/            # 9 ตำแหน่ง + default (แต่ละโฟลเดอร์มี idle.png, working.png, alert.png, walk.png)
+├── visitors/              # 4 สกินผู้เข้าชมแบบสุ่ม (guest-cyan, guest-amber, guest-rose, guest-mint — idle.png, walk.png)
 └── fx/                    # shadow, handoff-package, bubble-working, bubble-alert, bubble-done
 \`\`\`
 
@@ -1853,8 +2003,9 @@ apps/web/public/assets/office/
 | **Doors (3 เฟรม)** | \`glass-door-closed\`, \`glass-door-half\`, \`glass-door-open\` | \`56 × 96\` px | \`(0.5, 0.844)\` |
 | **Furniture** | \`desk-{idle,working,alert}\` | \`96 × 80\` px | \`(0.5, 0.68)\` |
 | **Furniture (CEO)** | \`desk-ceo-{idle,working,alert}\` | \`108 × 88\` px | \`(0.5, 0.68)\` |
-| **Props** | \`server-rack\`, \`trophy-shelf\` (\`64×88\`), \`whiteboard-*\`, \`blueprint-board\` (\`64×84\`), \`coffee-station\` (\`64×76\`), \`water-cooler\` (\`48×72\`), \`plant\` (\`48×64\`) | ตามรายการ | \`(0.5, 0.80)\` |
+| **Props** | \`server-rack\`, \`trophy-shelf\` (\`64×88\`), \`whiteboard-*\`, \`blueprint-board\` (\`64×84\`), \`coffee-station\` (\`64×76\`), \`water-cooler\` (\`48×72\`), \`plant\`, \`mailbox\` (\`48×64\`) | ตามรายการ | \`(0.5, 0.80)\` |
 | **Characters** | \`idle.png\`, \`working.png\`, \`alert.png\`, \`walk.png\` | \`48 × 64\` px | \`(0.5, 0.85)\` |
+| **Visitors** | \`guest-{cyan,amber,rose,mint}/{idle,walk}.png\` | \`48 × 64\` px | \`(0.5, 0.85)\` |
 | **FX** | \`shadow\` (\`40×20\`), \`handoff-package\` (\`24×24\`), \`bubble-working\` (\`32×24\`), \`bubble-alert/done\` (\`28×28\`) | ตามรายการ | \`(0.5, 0.5 / 1.0)\` |
 
 > ทุก Texture โหลดด้วย \`scaleMode = 'nearest'\` ใน PixiJS และสามารถรีเจนชุดภาพมาตรฐานทั้งหมดได้ผ่าน \`pnpm --filter @poh-company/web assets:pixel\`
@@ -1961,12 +2112,13 @@ function main() {
       `${themeBase}/props/trophy-shelf.png`,
       createTrophyShelf(PixelCanvas, themeDef.id),
     );
+    writeAssetFile(`${themeBase}/props/mailbox.png`, createMailboxProp(themeDef.id));
 
     writeAssetFile(
       `${themeBase}/theme.manifest.json`,
       Buffer.from(`${JSON.stringify(buildThemeManifest(themeDef), null, 2)}\n`, 'utf8'),
     );
-    fileCount += 28;
+    fileCount += 29;
   }
 
   // 2. Characters (9 roles + default, 4 poses each)
@@ -1974,6 +2126,15 @@ function main() {
   for (const spec of CHARACTER_SPECS) {
     for (const pose of poses) {
       writeAssetFile(`characters/${spec.key}/${pose}.png`, createCharacterSprite(spec, pose));
+      fileCount += 1;
+    }
+  }
+
+  // 2b. Visitor Skins (4 randomized guest avatars x 2 poses)
+  const visitorPoses = ['idle', 'walk'];
+  for (const spec of VISITOR_SPECS) {
+    for (const pose of visitorPoses) {
+      writeAssetFile(`visitors/${spec.key}/${pose}.png`, createCharacterSprite(spec, pose));
       fileCount += 1;
     }
   }

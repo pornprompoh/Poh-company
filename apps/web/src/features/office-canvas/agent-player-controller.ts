@@ -1,4 +1,13 @@
-import type { Agent, DeskPosition } from '@poh-company/shared';
+import {
+  OFFICE_EMOTE_KEYS,
+  type Agent,
+  type DeskPosition,
+  type OfficeEmoteKey,
+} from '@poh-company/shared';
+import type {
+  ControllableEntity,
+  ControllableEntityKind,
+} from '@/features/office-canvas/controllable-entity';
 import { TILE_HEIGHT, TILE_WIDTH } from '@/features/office-canvas/isometric-math';
 import {
   findWalkablePath,
@@ -23,32 +32,47 @@ export interface ActiveSpeedBuff {
 
 export interface ControlSessionSnapshot {
   readonly mode: ControlModeState;
+  readonly entityKind: ControllableEntityKind | null;
+  readonly displayName: string | null;
+  readonly avatarSrc: string | null;
+  readonly accentColorHex: string | null;
   readonly agent: Agent | null;
   readonly recallReason: string | null;
   readonly activeBuff: ActiveSpeedBuff | null;
   readonly nearbyInteractionLabel: string | null;
 }
 
+export interface StartControlOptions {
+  readonly allowAutoRecall?: boolean;
+  readonly allowEscExit?: boolean;
+}
+
 /**
- * Generic contract satisfied by any AgentSprite (seeded or custom Agent Pool member).
+ * Generic contract satisfied by any controllable entity (`AgentSprite` or `VisitorSprite`).
  */
-export interface ControllableAgentTarget {
-  readonly agent: Agent;
-  getCurrentGridPosition(): DeskPosition;
-  getDeskGridPosition(): DeskPosition;
-  setManualPosition(gridX: number, gridY: number, facingDir: 1 | -1, isMoving: boolean): void;
-  setManualControlActive(active: boolean): void;
-  finishManualReturnToDesk(): void;
+export type ControllableAgentTarget = ControllableEntity;
+
+export interface LocalPositionUpdatePayload {
+  readonly entityId: string;
+  readonly entityKind: ControllableEntityKind;
+  readonly gridX: number;
+  readonly gridY: number;
+  readonly facingSign: 1 | -1;
+  readonly isMoving: boolean;
 }
 
 export interface AgentPlayerControllerOptions {
-  readonly resolveTarget: (agentId: string) => ControllableAgentTarget | undefined;
+  readonly resolveTarget: (entityId: string) => ControllableEntity | undefined;
   readonly getWalkability: () => OfficeWalkability;
   readonly onSessionChange?: (snapshot: ControlSessionSnapshot) => void;
-  readonly onControlCompleted?: (agentId: string, reason: 'work' | 'manual') => void;
+  readonly onControlCompleted?: (entityId: string, reason: 'work' | 'manual') => void;
   readonly onFootstep?: (gridX: number, gridY: number) => void;
   readonly onInteractPressed?: () => void;
+  readonly onLocalPositionUpdate?: (state: LocalPositionUpdatePayload) => void;
+  readonly onQuickEmote?: (emote: OfficeEmoteKey) => void;
 }
+
+const EMOTE_COOLDOWN_MS = 900;
 
 const MANUAL_WALK_SPEED_TILES_PER_SEC = 3.5;
 const RETURN_FOR_WORK_SPEED_MULTIPLIER = 1.28;
@@ -92,13 +116,21 @@ export class AgentPlayerController {
   private readonly onControlCompleted?: (agentId: string, reason: 'work' | 'manual') => void;
   private readonly onFootstep?: (gridX: number, gridY: number) => void;
   private readonly onInteractPressed?: () => void;
+  private readonly onLocalPositionUpdate?: (state: LocalPositionUpdatePayload) => void;
+  private readonly onQuickEmote?: (emote: OfficeEmoteKey) => void;
 
   private mode: ControlModeState = 'inactive';
   private controlledAgentId: string | null = null;
   private recallReason: string | null = null;
   private activeBuff: ActiveSpeedBuff | null = null;
   private nearbyInteractionLabel: string | null = null;
+  private allowAutoRecall = true;
+  private allowEscExit = true;
+  private inputLocked = false;
   private currentFacing: 1 | -1 = 1;
+  private analogScreenX = 0;
+  private analogScreenY = 0;
+  private lastEmoteSentAtMs = 0;
   private activePath: DeskPosition[] = [];
   private activePathIndex = 0;
   private strideAccumulator = 0;
@@ -113,6 +145,8 @@ export class AgentPlayerController {
     this.onControlCompleted = options.onControlCompleted;
     this.onFootstep = options.onFootstep;
     this.onInteractPressed = options.onInteractPressed;
+    this.onLocalPositionUpdate = options.onLocalPositionUpdate;
+    this.onQuickEmote = options.onQuickEmote;
 
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
@@ -139,11 +173,94 @@ export class AgentPlayerController {
       this.controlledAgentId !== null ? this.resolveTarget(this.controlledAgentId) : undefined;
     return {
       mode: this.mode,
+      entityKind: target?.kind ?? null,
+      displayName: target?.displayName ?? null,
+      avatarSrc: target?.avatarSrc ?? null,
+      accentColorHex: target?.accentColorHex ?? null,
       agent: target?.agent ?? null,
       recallReason: this.recallReason,
       activeBuff: this.activeBuff,
       nearbyInteractionLabel: this.mode === 'manual' ? this.nearbyInteractionLabel : null,
     };
+  }
+
+  public setInputLocked(locked: boolean): void {
+    this.inputLocked = locked;
+    if (locked) {
+      this.pressedKeys.clear();
+      this.analogScreenX = 0;
+      this.analogScreenY = 0;
+      this.activePath = [];
+      this.activePathIndex = 0;
+      if (this.controlledAgentId !== null) {
+        const target = this.resolveTarget(this.controlledAgentId);
+        if (target !== undefined) {
+          const pos = target.getCurrentGridPosition();
+          target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+        }
+      }
+    }
+  }
+
+  /**
+   * Feeds a normalized 360-degree screen-space analog vector `[-1, 1]` from the mobile
+   * Floating Virtual Joystick. Immediately cancels any active Click/Tap-to-Move path.
+   */
+  public setAnalogInput(screenDx: number, screenDy: number): void {
+    if (this.mode !== 'manual' || this.inputLocked) {
+      this.analogScreenX = 0;
+      this.analogScreenY = 0;
+      return;
+    }
+
+    const len = Math.hypot(screenDx, screenDy);
+    if (!Number.isFinite(len) || len <= 0.05) {
+      this.analogScreenX = 0;
+      this.analogScreenY = 0;
+      return;
+    }
+
+    const clampedLen = Math.min(1, len);
+    const scale = clampedLen / len;
+    this.analogScreenX = screenDx * scale;
+    this.analogScreenY = screenDy * scale;
+    this.activePath = [];
+    this.activePathIndex = 0;
+  }
+
+  public clearAnalogInput(): void {
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
+  }
+
+  public hasActiveAnalogInput(): boolean {
+    return Math.hypot(this.analogScreenX, this.analogScreenY) > 0.05;
+  }
+
+  /**
+   * Invokes the exact same proximity interaction handler as pressing keyboard `[E]`.
+   */
+  public triggerActiveInteraction(): void {
+    if (this.mode !== 'manual' || this.inputLocked) {
+      return;
+    }
+    this.onInteractPressed?.();
+  }
+
+  /**
+   * Triggers a Quick Emote with a 900ms anti-spam cooldown when actively in Control Mode.
+   */
+  public triggerQuickEmote(emote: OfficeEmoteKey): boolean {
+    if (this.mode !== 'manual' || this.inputLocked || this.controlledAgentId === null) {
+      return false;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastEmoteSentAtMs < EMOTE_COOLDOWN_MS) {
+      return false;
+    }
+    this.lastEmoteSentAtMs = nowMs;
+    this.onQuickEmote?.(emote);
+    return true;
   }
 
   public applySpeedBuff(kind: SpeedBuffKind): void {
@@ -172,7 +289,7 @@ export class AgentPlayerController {
     }
   }
 
-  public startControl(agentId: string): boolean {
+  public startControl(agentId: string, options?: StartControlOptions): boolean {
     const target = this.resolveTarget(agentId);
     if (target === undefined) {
       return false;
@@ -185,22 +302,28 @@ export class AgentPlayerController {
 
     this.controlledAgentId = agentId;
     this.mode = 'manual';
+    this.allowAutoRecall = options?.allowAutoRecall ?? true;
+    this.allowEscExit = options?.allowEscExit ?? true;
+    this.inputLocked = false;
     this.recallReason = null;
     this.activeBuff = null;
     this.nearbyInteractionLabel = null;
     this.activePath = [];
     this.activePathIndex = 0;
     this.strideAccumulator = 0;
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
     this.pressedKeys.clear();
     target.setManualControlActive(true);
     const pos = target.getCurrentGridPosition();
     target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+    this.reportLocalPosition(target, pos.x, pos.y, false);
     this.emitSnapshot();
     return true;
   }
 
   public moveToGridPoint(goal: DeskPosition): boolean {
-    if (this.mode !== 'manual' || this.controlledAgentId === null) {
+    if (this.mode !== 'manual' || this.controlledAgentId === null || this.inputLocked) {
       return false;
     }
     const target = this.resolveTarget(this.controlledAgentId);
@@ -238,6 +361,8 @@ export class AgentPlayerController {
     }
 
     this.pressedKeys.clear();
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
     this.mode = 'returning_manual';
     this.recallReason = null;
     this.nearbyInteractionLabel = null;
@@ -250,7 +375,7 @@ export class AgentPlayerController {
    * along walkable corridors/doors when an incoming task or handoff arrives.
    */
   public recallForWork(reason = 'Incoming task'): void {
-    if (this.mode === 'inactive' || this.controlledAgentId === null) {
+    if (this.mode === 'inactive' || this.controlledAgentId === null || !this.allowAutoRecall) {
       return;
     }
     const target = this.resolveTarget(this.controlledAgentId);
@@ -267,6 +392,8 @@ export class AgentPlayerController {
     }
 
     this.pressedKeys.clear();
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
     this.mode = 'returning_for_work';
     this.recallReason = reason;
     this.nearbyInteractionLabel = null;
@@ -288,6 +415,8 @@ export class AgentPlayerController {
     this.activePath = [];
     this.activePathIndex = 0;
     this.strideAccumulator = 0;
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
     this.pressedKeys.clear();
     if (wasActive) {
       this.emitSnapshot();
@@ -382,19 +511,43 @@ export class AgentPlayerController {
   }
 
   private tickManualMode(target: ControllableAgentTarget, deltaSec: number): void {
+    if (this.inputLocked) {
+      const pos = target.getCurrentGridPosition();
+      target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+      return;
+    }
+
     const walkSpeed = this.getCurrentWalkSpeed();
-    const screenInput = this.readKeyboardScreenVector();
-    if (screenInput.x !== 0 || screenInput.y !== 0) {
-      // Manual keyboard input cancels any active Click-to-Move path immediately
+    const keyboardInput = this.readKeyboardScreenVector();
+    let inputX = 0;
+    let inputY = 0;
+    let speedMultiplier = 1;
+
+    if (keyboardInput.x !== 0 || keyboardInput.y !== 0) {
+      inputX = keyboardInput.x;
+      inputY = keyboardInput.y;
+      speedMultiplier = 1;
+    } else {
+      const analogMag = Math.hypot(this.analogScreenX, this.analogScreenY);
+      if (analogMag > 0.05) {
+        inputX = this.analogScreenX;
+        inputY = this.analogScreenY;
+        const clampedMag = Math.min(1, analogMag);
+        speedMultiplier = 0.35 + 0.65 * clampedMag;
+      }
+    }
+
+    if (inputX !== 0 || inputY !== 0) {
+      // Direct keyboard or analog joystick input cancels any active Click/Tap-to-Move path immediately
       this.activePath = [];
       this.activePathIndex = 0;
 
       // Inverse Isometric transform: map screen-aligned input to grid velocity
-      const rawGx = screenInput.x / (TILE_WIDTH / 2) + screenInput.y / (TILE_HEIGHT / 2);
-      const rawGy = screenInput.y / (TILE_HEIGHT / 2) - screenInput.x / (TILE_WIDTH / 2);
+      const rawGx = inputX / (TILE_WIDTH / 2) + inputY / (TILE_HEIGHT / 2);
+      const rawGy = inputY / (TILE_HEIGHT / 2) - inputX / (TILE_WIDTH / 2);
       const len = Math.hypot(rawGx, rawGy);
       if (len > 0.0001) {
-        const step = walkSpeed * deltaSec;
+        const step = walkSpeed * speedMultiplier * deltaSec;
         const dx = (rawGx / len) * step;
         const dy = (rawGy / len) * step;
 
@@ -407,10 +560,11 @@ export class AgentPlayerController {
         );
 
         const movedDist = Math.hypot(next.x - current.x, next.y - current.y);
-        if (Math.abs(screenInput.x) > 0.01) {
-          this.currentFacing = screenInput.x < 0 ? -1 : 1;
+        if (Math.abs(inputX) > 0.01) {
+          this.currentFacing = inputX < 0 ? -1 : 1;
         }
         target.setManualPosition(next.x, next.y, this.currentFacing, movedDist > 0.002);
+        this.reportLocalPosition(target, next.x, next.y, movedDist > 0.002);
         this.recordStepDistance(movedDist, next);
         return;
       }
@@ -423,6 +577,7 @@ export class AgentPlayerController {
 
     const pos = target.getCurrentGridPosition();
     target.setManualPosition(pos.x, pos.y, this.currentFacing, false);
+    this.reportLocalPosition(target, pos.x, pos.y, false);
   }
 
   private prepareReturnPath(target: ControllableAgentTarget): void {
@@ -474,11 +629,13 @@ export class AgentPlayerController {
         y: current.y + (dy / dist) * remainingBudget,
       };
       target.setManualPosition(current.x, current.y, this.currentFacing, true);
+      this.reportLocalPosition(target, current.x, current.y, true);
       this.recordStepDistance(totalMovedThisFrame, current);
       return false;
     }
 
     target.setManualPosition(current.x, current.y, this.currentFacing, false);
+    this.reportLocalPosition(target, current.x, current.y, false);
     this.recordStepDistance(totalMovedThisFrame, current);
     this.activePath = [];
     this.activePathIndex = 0;
@@ -500,6 +657,8 @@ export class AgentPlayerController {
     this.activePath = [];
     this.activePathIndex = 0;
     this.strideAccumulator = 0;
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
     this.pressedKeys.clear();
 
     this.emitSnapshot();
@@ -528,6 +687,25 @@ export class AgentPlayerController {
     return { x, y };
   }
 
+  private reportLocalPosition(
+    target: ControllableEntity,
+    gridX: number,
+    gridY: number,
+    isMoving: boolean,
+  ): void {
+    if (this.isDestroyed || this.onLocalPositionUpdate === undefined) {
+      return;
+    }
+    this.onLocalPositionUpdate({
+      entityId: target.id,
+      entityKind: target.kind,
+      gridX,
+      gridY,
+      facingSign: this.currentFacing,
+      isMoving,
+    });
+  }
+
   private emitSnapshot(): void {
     if (!this.isDestroyed) {
       this.onSessionChange?.(this.getSnapshot());
@@ -535,7 +713,7 @@ export class AgentPlayerController {
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (this.mode === 'inactive') {
+    if (this.mode === 'inactive' || this.inputLocked) {
       return;
     }
 
@@ -549,7 +727,7 @@ export class AgentPlayerController {
     }
 
     if (event.key === 'Escape') {
-      if (this.mode === 'manual') {
+      if (this.mode === 'manual' && this.allowEscExit) {
         event.preventDefault();
         this.requestManualExit();
       }
@@ -565,6 +743,24 @@ export class AgentPlayerController {
       event.preventDefault();
       this.onInteractPressed?.();
       return;
+    }
+
+    // Keys 1..5 trigger Quick Emotes in manual Control Mode (skipped when typing or dialog open)
+    if (
+      !event.repeat &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key >= '1' &&
+      event.key <= '5'
+    ) {
+      const idx = Number.parseInt(event.key, 10) - 1;
+      const emote = OFFICE_EMOTE_KEYS[idx];
+      if (emote !== undefined) {
+        event.preventDefault();
+        this.triggerQuickEmote(emote);
+        return;
+      }
     }
 
     if (
@@ -588,5 +784,7 @@ export class AgentPlayerController {
 
   private readonly handleWindowBlur = (): void => {
     this.pressedKeys.clear();
+    this.analogScreenX = 0;
+    this.analogScreenY = 0;
   };
 }

@@ -7,7 +7,7 @@ import {
 } from '@/features/office-canvas/office-floorplan';
 import type { OfficePropKey, OfficeThemeId } from '@/features/office-canvas/office-theme-registry';
 
-export type InteractionKind = 'coffee' | 'water' | 'board' | 'coworker';
+export type InteractionKind = 'coffee' | 'water' | 'board' | 'coworker' | 'mailbox';
 export type FloorSurfaceKind = 'wood' | 'tile';
 
 export interface BoardTargetInfo {
@@ -136,6 +136,16 @@ export function findNearestInteractionTarget(
         gridPosition: propGrid,
         worldX,
         worldY,
+        distanceTiles,
+      });
+    } else if (prop.prop === 'mailbox') {
+      consider({
+        id: `prop:mailbox:${prop.gx},${prop.gy}`,
+        kind: 'mailbox',
+        label: 'Mailbox',
+        gridPosition: propGrid,
+        worldX,
+        worldY: worldY - 4,
         distanceTiles,
       });
     } else {

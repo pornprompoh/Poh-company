@@ -1,14 +1,18 @@
 import type {
   Agent,
   Company,
+  OfficeEmoteKey,
+  PresenceEmotePayload,
+  PresenceMovePayload,
   Project,
+  RemotePresencePeer,
   WorkflowEdge,
   WorkflowGraph,
   WorkflowNode,
 } from '@poh-company/shared';
 import { Workflow } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AppTopbar } from '@/components/layout/app-topbar';
 import { SplitScreenShell } from '@/components/layout/split-screen-shell';
 import { Button } from '@/components/ui/button';
@@ -40,11 +44,14 @@ import {
   OfficeCanvas,
   type FloorSurfaceKind,
   type LightingMode,
+  type LocalPlayerMoveEvent,
   type OfficeCanvasHandle,
   type OfficeCanvasStateSnapshot,
   type OfficeThemeId,
 } from '@/features/office-canvas';
+import { useOfficePresence } from '@/features/presence';
 import { PreviewPanel } from '@/features/preview-panel';
+import { useShowcaseSettings } from '@/features/showcase';
 import {
   BGM_TRACK_CATALOG,
   attachSoundFxListener,
@@ -54,6 +61,11 @@ import {
   updateSoundPreferences,
   useSoundPreferences,
 } from '@/features/sound-fx';
+import {
+  MailboxModal,
+  deriveDefaultSenderName,
+  useVisitorMailbox,
+} from '@/features/visitor-mailbox';
 import { useWorkersRealtime } from '@/features/workers/use-workers-realtime';
 import { cn } from '@/lib/utils';
 
@@ -130,17 +142,31 @@ function parseWorkflowGraph(raw: unknown): WorkflowGraph {
   return { nodes, edges };
 }
 
+function parseShowcaseLightingMode(raw: string): LightingMode {
+  if (raw === 'day' || raw === 'night' || raw === 'auto') {
+    return raw;
+  }
+  return 'auto';
+}
+
 export function CompanyRoom() {
+  const navigate = useNavigate();
   const { slug = '' } = useParams();
   const [searchParams] = useSearchParams();
   const requestedProjectId = searchParams.get('project');
   const consumedQueryProjectIdRef = useRef<string | null>(null);
-  const { user } = useAuth();
+  const { user, isOwner, isVisitor } = useAuth();
+  const {
+    settings: showcaseSettings,
+    loaded: showcaseLoaded,
+    updateShowcaseSettings,
+  } = useShowcaseSettings();
 
   const [company, setCompany] = useState<Company | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [workflowOverlayOpen, setWorkflowOverlayOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [mailboxOpen, setMailboxOpen] = useState(false);
   const [panelToggleSignal, setPanelToggleSignal] = useState(0);
   const [officeSyncVersion, setOfficeSyncVersion] = useState(0);
   const [agentRefreshToken, setAgentRefreshToken] = useState(0);
@@ -154,10 +180,61 @@ export function CompanyRoom() {
     orderedAgents: [],
   });
   const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
+  const isVisitorExitingRef = useRef(false);
+  const [localVisitorSkinKey, setLocalVisitorSkinKey] = useState<string | null>(null);
   const soundPrefs = useSoundPreferences();
 
+  const visitorDisplayName = useMemo(
+    () => deriveDefaultSenderName(user?.email),
+    [user?.email],
+  );
+
+  const handlePresencePeersSync = useCallback((peers: readonly RemotePresencePeer[]): void => {
+    officeCanvasRef.current?.syncRemotePeers(peers);
+  }, []);
+
+  const handlePresencePeerJoin = useCallback((peer: RemotePresencePeer): void => {
+    officeCanvasRef.current?.handleRemotePeerJoin(peer);
+  }, []);
+
+  const handlePresencePeerLeave = useCallback((peerSessionId: string): void => {
+    officeCanvasRef.current?.triggerRemoteWarpOut(peerSessionId);
+  }, []);
+
+  const handlePresenceRemoteMove = useCallback((payload: PresenceMovePayload): void => {
+    officeCanvasRef.current?.applyRemoteMove(payload);
+  }, []);
+
+  const handlePresenceRemoteEmote = useCallback((payload: PresenceEmotePayload): void => {
+    officeCanvasRef.current?.triggerRemoteEmote(payload);
+  }, []);
+
+  const handlePresenceRemoteWarpOut = useCallback((peerSessionId: string): void => {
+    officeCanvasRef.current?.triggerRemoteWarpOut(peerSessionId);
+  }, []);
+
+  const presence = useOfficePresence({
+    companyId: company?.id,
+    userId: user?.id,
+    role: isOwner ? 'owner' : 'visitor',
+    displayName: visitorDisplayName,
+    skinKey: isVisitor ? localVisitorSkinKey : null,
+    onPeersSync: handlePresencePeersSync,
+    onPeerJoin: handlePresencePeerJoin,
+    onPeerLeave: handlePresencePeerLeave,
+    onRemoteMove: handlePresenceRemoteMove,
+    onRemoteEmote: handlePresenceRemoteEmote,
+    onRemoteWarpOut: handlePresenceRemoteWarpOut,
+  });
+
+  const mailbox = useVisitorMailbox({
+    companyId: company?.id,
+    userEmail: user?.email,
+    isOwner,
+  });
+
   const { agents: poolAgents, createAgent, updateAgent } = useAgentPool();
-  const { workers, availability } = useWorkersRealtime();
+  const { workers, availability } = useWorkersRealtime({ enabled: isOwner });
   const { status: realtimeStatus, lastEvent } = useCompanyRealtimeBridge(company?.id);
   const projectMessagesResult = useProjectMessages(selectedProjectId);
   const {
@@ -355,9 +432,21 @@ export function CompanyRoom() {
       soundFxController.setActiveTheme(themeId);
       if (userInitiated) {
         void soundFxController.play('theme:switch', { themeOverride: themeId });
+        if (isOwner) {
+          void updateShowcaseSettings({ base_theme_id: themeId });
+        }
       }
     },
-    [],
+    [isOwner, updateShowcaseSettings],
+  );
+
+  const handleOfficeLightingChange = useCallback(
+    (mode: LightingMode, userInitiated: boolean): void => {
+      if (userInitiated && isOwner) {
+        void updateShowcaseSettings({ lighting_mode: mode });
+      }
+    },
+    [isOwner, updateShowcaseSettings],
   );
 
   const handleOfficeDoorSound = useCallback((action: 'open' | 'close'): void => {
@@ -375,6 +464,74 @@ export function CompanyRoom() {
   const handleOfficeInteractSound = useCallback((kind: 'buff' | 'greet'): void => {
     void soundFxController.play(kind === 'buff' ? 'interact:buff' : 'interact:greet');
   }, []);
+
+  const handleOfficeWarpSound = useCallback((kind: 'in' | 'out'): void => {
+    void soundFxController.play(kind === 'in' ? 'warp:in' : 'warp:out', {
+      bypassCooldown: true,
+    });
+  }, []);
+
+  const handleRemoteWarpSound = useCallback((kind: 'in' | 'out'): void => {
+    void soundFxController.play(kind === 'in' ? 'warp:in' : 'warp:out');
+  }, []);
+
+  const handleLocalPlayerMove = useCallback(
+    (state: LocalPlayerMoveEvent): void => {
+      presence.publishLocalMove(state);
+    },
+    [presence.publishLocalMove],
+  );
+
+  const handleLocalEmote = useCallback(
+    (emote: OfficeEmoteKey, targetEntityId: string | null): void => {
+      presence.broadcastEmote(emote, targetEntityId);
+    },
+    [presence.broadcastEmote],
+  );
+
+  const handleLocalVisitorSkinReady = useCallback((skinKey: string): void => {
+    setLocalVisitorSkinKey(skinKey);
+  }, []);
+
+  const handleMailboxSentSound = useCallback((): void => {
+    void soundFxController.play('mailbox:send', { bypassCooldown: true });
+  }, []);
+
+  const handleOpenMailbox = useCallback((): void => {
+    setMailboxOpen(true);
+  }, []);
+
+  const handleVisitorExitWithWarp = useCallback(
+    (proceed: () => void): void => {
+      if (!isVisitor) {
+        proceed();
+        return;
+      }
+      if (isVisitorExitingRef.current) {
+        return;
+      }
+      isVisitorExitingRef.current = true;
+      setMailboxOpen(false);
+      setCommandPaletteOpen(false);
+      presence.broadcastWarpOut();
+
+      const warpPromise = officeCanvasRef.current?.triggerVisitorWarpOut() ?? Promise.resolve();
+      const hardCapPromise = new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 900);
+      });
+
+      void Promise.race([warpPromise, hardCapPromise]).finally(() => {
+        proceed();
+      });
+    },
+    [isVisitor, presence.broadcastWarpOut],
+  );
+
+  const handleRequestVisitorExit = useCallback((): void => {
+    handleVisitorExitWithWarp(() => {
+      navigate('/');
+    });
+  }, [handleVisitorExitWithWarp, navigate]);
 
   const handleEditAgentFromInspector = useCallback((agent: Agent): void => {
     void soundFxController.play('ui:click');
@@ -463,16 +620,33 @@ export function CompanyRoom() {
         active: officeSnapshot.autoDirectorEnabled,
         onSelect: () => officeCanvasRef.current?.toggleAutoDirector(),
       },
+      ...(isOwner
+        ? [
+            {
+              id: 'action:toggle-workflow',
+              group: 'Quick Actions',
+              label: workflowOverlayOpen
+                ? 'Close Workflow Node Editor'
+                : 'Open Workflow Node Editor',
+              keywords: 'graph nodes edges workflow pipeline',
+              active: workflowOverlayOpen,
+              onSelect: () => {
+                void soundFxController.play('ui:click');
+                setWorkflowOverlayOpen((open) => !open);
+              },
+            },
+          ]
+        : []),
       {
-        id: 'action:toggle-workflow',
+        id: 'action:open-mailbox',
         group: 'Quick Actions',
-        label: workflowOverlayOpen ? 'Close Workflow Node Editor' : 'Open Workflow Node Editor',
-        keywords: 'graph nodes edges workflow pipeline',
-        active: workflowOverlayOpen,
-        onSelect: () => {
-          void soundFxController.play('ui:click');
-          setWorkflowOverlayOpen((open) => !open);
-        },
+        label: isOwner
+          ? mailbox.unreadCount > 0
+            ? `Open Visitor Mailbox (${mailbox.unreadCount} unread)`
+            : 'Open Visitor Mailbox'
+          : 'Open Office Mailbox (Leave a Note)',
+        keywords: 'mailbox inbox suggestion note feedback message',
+        onSelect: handleOpenMailbox,
       },
       {
         id: 'action:reset-camera',
@@ -483,68 +657,74 @@ export function CompanyRoom() {
       },
     ];
 
-    // 2. Base Themes
-    for (const theme of OFFICE_THEMES) {
-      items.push({
-        id: `theme:${theme.id}`,
-        group: 'Base Themes',
-        label: `Theme: ${theme.name}`,
-        keywords: `base theme skin ${theme.id} ${theme.tagline}`,
-        dotColor: theme.previewSwatches[2],
-        active: officeSnapshot.activeThemeId === theme.id,
-        onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
-      });
-    }
+    if (isOwner) {
+      // 2. Base Themes (Owner only)
+      for (const theme of OFFICE_THEMES) {
+        items.push({
+          id: `theme:${theme.id}`,
+          group: 'Base Themes',
+          label: `Theme: ${theme.name}`,
+          keywords: `base theme skin ${theme.id} ${theme.tagline}`,
+          dotColor: theme.previewSwatches[2],
+          active: officeSnapshot.activeThemeId === theme.id,
+          onSelect: () => officeCanvasRef.current?.setTheme(theme.id),
+        });
+      }
 
-    // 3. Lighting
-    const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
-      { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
-      { mode: 'day', label: 'Lighting: Day' },
-      { mode: 'night', label: 'Lighting: Night' },
-    ];
-    for (const entry of lightingEntries) {
-      items.push({
-        id: `lighting:${entry.mode}`,
-        group: 'Lighting',
-        label: entry.label,
-        keywords: `light sun moon day night auto ${entry.mode}`,
-        active: officeSnapshot.lightingMode === entry.mode,
-        onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
-      });
-    }
+      // 3. Lighting (Owner only)
+      const lightingEntries: readonly { readonly mode: LightingMode; readonly label: string }[] = [
+        { mode: 'auto', label: 'Lighting: Auto (Real-time)' },
+        { mode: 'day', label: 'Lighting: Day' },
+        { mode: 'night', label: 'Lighting: Night' },
+      ];
+      for (const entry of lightingEntries) {
+        items.push({
+          id: `lighting:${entry.mode}`,
+          group: 'Lighting',
+          label: entry.label,
+          keywords: `light sun moon day night auto ${entry.mode}`,
+          active: officeSnapshot.lightingMode === entry.mode,
+          onSelect: () => officeCanvasRef.current?.setLightingMode(entry.mode),
+        });
+      }
 
-    // 4. Background Music (BGM)
-    items.push({
-      id: 'bgm:toggle',
-      group: 'Background Music',
-      label: soundPrefs.bgmEnabled ? 'Pause Background Music (BGM)' : 'Play Background Music (BGM)',
-      keywords: 'music bgm audio toggle play pause',
-      active: soundPrefs.bgmEnabled,
-      onSelect: () => {
-        const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
-        if (next.enabled && next.bgmEnabled) {
-          void bgmPlayer.unlock();
-        }
-        void soundFxController.play('ui:click');
-      },
-    });
-    for (const track of BGM_TRACK_CATALOG) {
+      // 4. Background Music (Owner only — synced to showcase_settings)
       items.push({
-        id: `bgm:${track.id}`,
+        id: 'bgm:toggle',
         group: 'Background Music',
-        label: `Music: ${track.title}`,
-        keywords: `bgm track music lofi synth ${track.mood}`,
-        dotColor: track.accentHex,
-        active: soundPrefs.bgmTrackId === track.id,
+        label: soundPrefs.bgmEnabled
+          ? 'Pause Background Music (BGM)'
+          : 'Play Background Music (BGM)',
+        keywords: 'music bgm audio toggle play pause',
+        active: soundPrefs.bgmEnabled,
         onSelect: () => {
-          void bgmPlayer.unlock();
-          updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+          const next = updateSoundPreferences({ bgmEnabled: !soundPrefs.bgmEnabled });
+          void updateShowcaseSettings({ bgm_enabled: next.bgmEnabled });
+          if (next.enabled && next.bgmEnabled) {
+            void bgmPlayer.unlock();
+          }
           void soundFxController.play('ui:click');
         },
       });
+      for (const track of BGM_TRACK_CATALOG) {
+        items.push({
+          id: `bgm:${track.id}`,
+          group: 'Background Music',
+          label: `Music: ${track.title}`,
+          keywords: `bgm track music lofi synth ${track.mood}`,
+          dotColor: track.accentHex,
+          active: soundPrefs.bgmTrackId === track.id,
+          onSelect: () => {
+            void bgmPlayer.unlock();
+            updateSoundPreferences({ bgmTrackId: track.id, bgmEnabled: true });
+            void updateShowcaseSettings({ bgm_track_id: track.id, bgm_enabled: true });
+            void soundFxController.play('ui:click');
+          },
+        });
+      }
     }
 
-    // 5. Agents (Focus & Control)
+    // 5. Agents (Focus available to everyone; Control restricted to Owner)
     officeSnapshot.orderedAgents.forEach((agent, idx) => {
       const color = agent.sprite_config.color ?? '#38bdf8';
       items.push({
@@ -558,22 +738,27 @@ export function CompanyRoom() {
       });
     });
 
-    for (const agent of officeSnapshot.orderedAgents) {
-      const color = agent.sprite_config.color ?? '#34d399';
-      items.push({
-        id: `control:${agent.id}`,
-        group: 'Control Character',
-        label: `Control: ${agent.name}`,
-        keywords: `agent control walk wasd play ${agent.role_key}`,
-        dotColor: color,
-        onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
-      });
+    if (isOwner) {
+      for (const agent of officeSnapshot.orderedAgents) {
+        const color = agent.sprite_config.color ?? '#34d399';
+        items.push({
+          id: `control:${agent.id}`,
+          group: 'Control Character',
+          label: `Control: ${agent.name}`,
+          keywords: `agent control walk wasd play ${agent.role_key}`,
+          dotColor: color,
+          onSelect: () => officeCanvasRef.current?.startControlAgentById(agent.id),
+        });
+      }
     }
 
     return items;
   }, [
+    handleOpenMailbox,
     handleToggleChatPanelShortcut,
     handleToggleMasterMuteShortcut,
+    isOwner,
+    mailbox.unreadCount,
     officeSnapshot.activeThemeId,
     officeSnapshot.autoDirectorEnabled,
     officeSnapshot.lightingMode,
@@ -581,8 +766,16 @@ export function CompanyRoom() {
     soundPrefs.bgmEnabled,
     soundPrefs.bgmTrackId,
     soundPrefs.enabled,
+    updateShowcaseSettings,
     workflowOverlayOpen,
   ]);
+
+  const syncedShowcaseThemeId: OfficeThemeId | undefined =
+    isVisitor && showcaseLoaded ? showcaseSettings.base_theme_id : undefined;
+  const syncedShowcaseLightingMode: LightingMode | undefined =
+    isVisitor && showcaseLoaded
+      ? parseShowcaseLightingMode(showcaseSettings.lighting_mode)
+      : undefined;
 
   const officeStageSlot = (
     <OfficeCanvas
@@ -595,20 +788,35 @@ export function CompanyRoom() {
       lastEvent={lastEvent}
       activeProject={selectedProject}
       recentMessages={projectMessagesResult.messages}
-      overlayOpen={workflowOverlayOpen}
+      overlayOpen={isOwner && workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
-      onEditAgent={handleEditAgentFromInspector}
+      isReadOnlyVisitor={isVisitor}
+      visitorDisplayName={visitorDisplayName}
+      mailboxUnreadCount={isOwner ? mailbox.unreadCount : 0}
+      onlineCount={presence.onlineCount}
+      remotePeers={presence.remotePeers}
+      syncedThemeId={syncedShowcaseThemeId}
+      syncedLightingMode={syncedShowcaseLightingMode}
+      onEditAgent={isOwner ? handleEditAgentFromInspector : undefined}
       onSelectSound={handleSelectAgentSound}
       onThemeChange={handleOfficeThemeChange}
+      onLightingModeChange={handleOfficeLightingChange}
       onDoorSound={handleOfficeDoorSound}
       onHandoffReceiveSound={handleOfficeHandoffReceiveSound}
       onFootstepSurface={handleOfficeFootstepSurface}
       onInteractSound={handleOfficeInteractSound}
+      onWarpSound={handleOfficeWarpSound}
+      onRemoteWarpSound={handleRemoteWarpSound}
+      onOpenMailbox={handleOpenMailbox}
+      onRequestVisitorExit={isVisitor ? handleRequestVisitorExit : undefined}
+      onLocalPlayerMove={handleLocalPlayerMove}
+      onLocalEmote={handleLocalEmote}
+      onLocalVisitorSkinReady={handleLocalVisitorSkinReady}
       onStateSnapshot={setOfficeSnapshot}
     />
   );
 
-  const workflowOverlaySlot = (
+  const workflowOverlaySlot = isOwner ? (
     <NodeEditorOverlay
       companyId={company?.id}
       workflowGraph={company?.workflow_graph ?? null}
@@ -617,7 +825,7 @@ export function CompanyRoom() {
       onClose={() => setWorkflowOverlayOpen(false)}
       onGraphSaved={handleGraphSaved}
     />
-  );
+  ) : null;
 
   const sidePanelSlot = (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
@@ -658,6 +866,7 @@ export function CompanyRoom() {
             companyReady={company !== null}
             companySlug={company?.slug ?? slug}
             hasOnlineWorker={availability.hasOnlineWorker}
+            isReadOnlyVisitor={isVisitor}
             projects={projects}
             queuePositionMap={queuePositionMap}
             queuedCount={queuedCount}
@@ -673,7 +882,7 @@ export function CompanyRoom() {
             prefetchedMessages={projectMessagesResult}
           />
         ) : (
-          <PreviewPanel project={selectedProject} />
+          <PreviewPanel project={selectedProject} isReadOnlyVisitor={isVisitor} />
         )}
       </div>
     </div>
@@ -684,16 +893,19 @@ export function CompanyRoom() {
       <AppTopbar
         companyName={company?.name ?? slug}
         companySlug={slug}
+        onBeforeExitRoom={isVisitor ? handleVisitorExitWithWarp : undefined}
         actions={
-          <Button
-            variant={workflowOverlayOpen ? 'secondary' : 'outline'}
-            size="sm"
-            className="h-8 px-2.5 text-xs"
-            onClick={() => setWorkflowOverlayOpen((open) => !open)}
-          >
-            <Workflow className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Workflow</span>
-          </Button>
+          isOwner ? (
+            <Button
+              variant={workflowOverlayOpen ? 'secondary' : 'outline'}
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={() => setWorkflowOverlayOpen((open) => !open)}
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Workflow</span>
+            </Button>
+          ) : undefined
         }
       />
 
@@ -701,7 +913,7 @@ export function CompanyRoom() {
         stageSlot={officeStageSlot}
         panelSlot={sidePanelSlot}
         overlaySlot={workflowOverlaySlot}
-        overlayOpen={workflowOverlayOpen}
+        overlayOpen={isOwner && workflowOverlayOpen}
         stageLabel="Office"
         panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
         storageKey="poh-company:room-split-pane"
@@ -715,14 +927,32 @@ export function CompanyRoom() {
         onClose={() => setCommandPaletteOpen(false)}
       />
 
-      <AgentFormDrawer
-        open={editingAgent !== null}
-        agent={editingAgent}
-        localOllamaModels={localOllamaModels}
-        onClose={() => setEditingAgent(null)}
-        onCreate={handleCreateAgentFromRoom}
-        onUpdate={handleUpdateAgentFromRoom}
+      <MailboxModal
+        open={mailboxOpen}
+        isOwner={isOwner}
+        userEmail={user?.email}
+        messages={mailbox.messages}
+        unreadCount={mailbox.unreadCount}
+        loading={mailbox.loading}
+        error={mailbox.error}
+        onClose={() => setMailboxOpen(false)}
+        onSendMessage={mailbox.sendMessage}
+        onMarkAsRead={mailbox.markAsRead}
+        onMarkAllAsRead={mailbox.markAllAsRead}
+        onDeleteMessage={mailbox.deleteMessage}
+        onSentSound={handleMailboxSentSound}
       />
+
+      {isOwner && (
+        <AgentFormDrawer
+          open={editingAgent !== null}
+          agent={editingAgent}
+          localOllamaModels={localOllamaModels}
+          onClose={() => setEditingAgent(null)}
+          onCreate={handleCreateAgentFromRoom}
+          onUpdate={handleUpdateAgentFromRoom}
+        />
+      )}
     </div>
   );
 }

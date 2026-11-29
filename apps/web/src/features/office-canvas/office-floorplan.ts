@@ -48,6 +48,7 @@ export interface OfficeFloorplan {
   readonly corridorAxisYBottom: number;
   readonly ceoDoorInsideWaypoint: DeskPosition;
   readonly ceoDoorOutsideWaypoint: DeskPosition;
+  readonly visitorSpawnGrid: DeskPosition;
   readonly wallSignPlacement: { readonly gx: number; readonly gy: number };
   readonly partitions: readonly FloorplanPartitionSegment[];
   readonly doors: readonly FloorplanDoorPlacement[];
@@ -83,6 +84,7 @@ export const ZONED_OFFICE_FLOORPLAN: OfficeFloorplan = {
   corridorAxisYBottom: 7.5,
   ceoDoorInsideWaypoint: { x: 3.25, y: 2.5 },
   ceoDoorOutsideWaypoint: { x: 4.5, y: 2.5 },
+  visitorSpawnGrid: { x: 4.5, y: 8.15 },
   wallSignPlacement: { gx: 8.6, gy: 0 },
   partitions: [
     // CEO Glass Wall (front-right edge gx=4, with door gap at gy=2)
@@ -149,6 +151,9 @@ export const ZONED_OFFICE_FLOORPLAN: OfficeFloorplan = {
     { prop: 'serverRack', gx: 11, gy: 8 },
     { prop: 'serverRack', gx: 11, gy: 9 },
     { prop: 'coffeeStation', gx: 8, gy: 9 },
+
+    // Main entrance interactive suggestion mailbox
+    { prop: 'mailbox', gx: 4, gy: 9 },
   ],
   zones: [
     {

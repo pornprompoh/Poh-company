@@ -2,6 +2,7 @@ import type { Agent } from '@poh-company/shared';
 import { Assets, Texture } from 'pixi.js';
 import {
   DEFAULT_SOFTWARE_HOUSE_MANIFEST,
+  OFFICE_ASSETS_BASE_URL,
   getCharacterAssetPaths,
   getFxAssetPaths,
   getThemeAssetUrl,
@@ -11,6 +12,59 @@ import {
   type OfficeThemeId,
   type OfficeThemeManifest,
 } from '@/features/office-canvas/office-theme-registry';
+
+export const VISITOR_SKIN_KEYS = [
+  'guest-cyan',
+  'guest-amber',
+  'guest-rose',
+  'guest-mint',
+] as const;
+
+export type VisitorSkinKey = (typeof VISITOR_SKIN_KEYS)[number];
+
+export const VISITOR_SKIN_ACCENTS: Readonly<Record<VisitorSkinKey, string>> = {
+  'guest-cyan': '#38bdf8',
+  'guest-amber': '#f59e0b',
+  'guest-rose': '#f43f5e',
+  'guest-mint': '#10b981',
+};
+
+export interface LoadedVisitorTextures {
+  readonly skinKey: VisitorSkinKey;
+  readonly idle: Texture | null;
+  readonly walk: Texture | null;
+}
+
+export function pickRandomVisitorSkin(): VisitorSkinKey {
+  const idx = Math.floor(Math.random() * VISITOR_SKIN_KEYS.length);
+  return VISITOR_SKIN_KEYS[idx] ?? 'guest-cyan';
+}
+
+export function getVisitorAssetPaths(skinKey: VisitorSkinKey): {
+  readonly idle: string;
+  readonly walk: string;
+} {
+  const safeKey = encodeURIComponent(skinKey);
+  return {
+    idle: `${OFFICE_ASSETS_BASE_URL}/visitors/${safeKey}/idle.png`,
+    walk: `${OFFICE_ASSETS_BASE_URL}/visitors/${safeKey}/walk.png`,
+  };
+}
+
+export async function loadVisitorTextures(
+  skinKey: VisitorSkinKey,
+): Promise<LoadedVisitorTextures> {
+  const paths = getVisitorAssetPaths(skinKey);
+  const [idle, walk] = await Promise.all([
+    loadPixelTexture(paths.idle),
+    loadPixelTexture(paths.walk),
+  ]);
+  return {
+    skinKey,
+    idle,
+    walk: walk ?? idle,
+  };
+}
 
 export interface LoadedThemeAssets {
   readonly manifest: OfficeThemeManifest;
@@ -51,6 +105,7 @@ export interface LoadedThemeAssets {
     readonly blueprintBoard: Texture | null;
     readonly waterCooler: Texture | null;
     readonly trophyShelf: Texture | null;
+    readonly mailbox: Texture | null;
   };
 }
 
@@ -194,6 +249,7 @@ export async function loadThemeAssetsOnly(themeId: OfficeThemeId): Promise<Loade
     blueprintBoard,
     waterCooler,
     trophyShelf,
+    mailbox,
   ] = await Promise.all([
     loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorTile)),
     loadPixelTexture(getThemeAssetUrl(themeId, a.base.floorTileAlt)),
@@ -223,6 +279,7 @@ export async function loadThemeAssetsOnly(themeId: OfficeThemeId): Promise<Loade
     loadPixelTexture(getThemeAssetUrl(themeId, a.props.blueprintBoard)),
     loadPixelTexture(getThemeAssetUrl(themeId, a.props.waterCooler)),
     loadPixelTexture(getThemeAssetUrl(themeId, a.props.trophyShelf)),
+    loadPixelTexture(getThemeAssetUrl(themeId, a.props.mailbox)),
   ]);
 
   const loaded: LoadedThemeAssets = {
@@ -264,6 +321,7 @@ export async function loadThemeAssetsOnly(themeId: OfficeThemeId): Promise<Loade
       blueprintBoard,
       waterCooler,
       trophyShelf,
+      mailbox,
     },
   };
 

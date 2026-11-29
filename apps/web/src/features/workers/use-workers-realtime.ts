@@ -64,16 +64,31 @@ function sortWorkersByHeartbeat(list: readonly Worker[]): Worker[] {
   );
 }
 
-export function useWorkersRealtime(): UseWorkersRealtimeResult {
+export interface UseWorkersRealtimeOptions {
+  readonly enabled?: boolean;
+}
+
+export function useWorkersRealtime(
+  options: UseWorkersRealtimeOptions = {},
+): UseWorkersRealtimeResult {
+  const { enabled = true } = options;
   const instanceId = useId();
   const [rawWorkers, setRawWorkers] = useState<Worker[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
+    if (!enabled) {
+      setRawWorkers([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     const supabase = getSupabaseClient();
     let active = true;
+    setLoading(true);
 
     const loadWorkers = async (): Promise<void> => {
       const { data, error: queryError } = await supabase
@@ -144,7 +159,7 @@ export function useWorkersRealtime(): UseWorkersRealtimeResult {
       window.clearInterval(timer);
       void supabase.removeChannel(channel);
     };
-  }, [instanceId]);
+  }, [enabled, instanceId]);
 
   const workers = useMemo<WorkerViewModel[]>(() => {
     return rawWorkers.map((worker) => {

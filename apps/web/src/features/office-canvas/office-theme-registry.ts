@@ -15,7 +15,8 @@ export type OfficePropKey =
   | 'whiteboardWireframe'
   | 'blueprintBoard'
   | 'waterCooler'
-  | 'trophyShelf';
+  | 'trophyShelf'
+  | 'mailbox';
 export type OfficeDecorEdge = 'top-left' | 'top-right' | 'back-left' | 'back-right';
 
 export interface OfficeThemeCatalogItem {
@@ -106,6 +107,7 @@ export interface OfficeThemeAssetMap {
     readonly blueprintBoard: string;
     readonly waterCooler: string;
     readonly trophyShelf: string;
+    readonly mailbox: string;
   };
 }
 
@@ -216,6 +218,7 @@ export const DEFAULT_SOFTWARE_HOUSE_MANIFEST: OfficeThemeManifest = {
       blueprintBoard: 'props/blueprint-board.png',
       waterCooler: 'props/water-cooler.png',
       trophyShelf: 'props/trophy-shelf.png',
+      mailbox: 'props/mailbox.png',
     },
   },
   decorPlacements: [],
@@ -261,6 +264,7 @@ function parseDecorPlacements(
     'blueprintBoard',
     'waterCooler',
     'trophyShelf',
+    'mailbox',
   ]);
   const validEdges: ReadonlySet<string> = new Set([
     'top-left',
@@ -487,6 +491,7 @@ export function parseThemeManifest(
         ),
         waterCooler: readString(rawPropAssets, 'waterCooler', base.assets.props.waterCooler),
         trophyShelf: readString(rawPropAssets, 'trophyShelf', base.assets.props.trophyShelf),
+        mailbox: readString(rawPropAssets, 'mailbox', base.assets.props.mailbox),
       },
     },
     decorPlacements: parseDecorPlacements(raw.decorPlacements, base.decorPlacements),

@@ -2,8 +2,12 @@ import type {
   Agent,
   AgentRealtimeBroadcastPayload,
   AgentVisualState,
+  OfficeEmoteKey,
+  PresenceEmotePayload,
+  PresenceMovePayload,
   Project,
   ProjectMessage,
+  RemotePresencePeer,
 } from '@poh-company/shared';
 import { Minus, Plus, Radio, RotateCcw } from 'lucide-react';
 import {
@@ -29,23 +33,39 @@ import {
   type LightingMode,
 } from '@/features/office-canvas/day-night-lighting';
 import { LightingModeSwitcher } from '@/features/office-canvas/lighting-mode-switcher';
+import { MobileInteractButton } from '@/features/office-canvas/mobile-interact-button';
+import {
+  HIDDEN_JOYSTICK_STATE,
+  JOYSTICK_ACTIVATION_DRAG_PX,
+  JOYSTICK_OUTER_RADIUS_PX,
+  MobileTouchJoystick,
+  computeJoystickVector,
+  type FloatingJoystickVisualState,
+} from '@/features/office-canvas/mobile-touch-joystick';
 import type {
   BoardTargetInfo,
   FloorSurfaceKind,
+  InteractionTarget,
 } from '@/features/office-canvas/office-interaction';
-import { OfficeScene, type SelectedAgentInfo } from '@/features/office-canvas/office-scene';
+import {
+  OfficeScene,
+  type LocalPlayerMoveEvent,
+  type SelectedAgentInfo,
+} from '@/features/office-canvas/office-scene';
 import {
   getStoredCompanyThemeId,
   resolveCompanyThemeId,
   setStoredCompanyThemeId,
   type OfficeThemeId,
 } from '@/features/office-canvas/office-theme-registry';
+import type { VisitorSkinKey } from '@/features/office-canvas/pixel-asset-loader';
 import {
   PipelineProgressBar,
   sortEntitiesByPipelineOrder,
 } from '@/features/office-canvas/pipeline-progress-bar';
 import { ThemeSwitcher } from '@/features/office-canvas/theme-switcher';
 import { useCompanyAgents } from '@/features/office-canvas/use-company-agents';
+import { useIsTouchDevice } from '@/features/office-canvas/use-is-touch-device';
 import { cn } from '@/lib/utils';
 
 const PIPELINE_BAR_MIN_STAGE_WIDTH_PX = 480;
@@ -71,6 +91,12 @@ export interface OfficeCanvasHandle {
   readonly setTheme: (themeId: OfficeThemeId) => void;
   readonly setLightingMode: (mode: LightingMode) => void;
   readonly toggleAutoDirector: () => void;
+  readonly triggerVisitorWarpOut: () => Promise<void>;
+  readonly syncRemotePeers: (peers: readonly RemotePresencePeer[]) => void;
+  readonly handleRemotePeerJoin: (peer: RemotePresencePeer) => void;
+  readonly applyRemoteMove: (payload: PresenceMovePayload) => void;
+  readonly triggerRemoteEmote: (payload: PresenceEmotePayload) => void;
+  readonly triggerRemoteWarpOut: (sessionId: string) => void;
 }
 
 export interface OfficeCanvasProps {
@@ -83,13 +109,28 @@ export interface OfficeCanvasProps {
   readonly recentMessages?: readonly ProjectMessage[];
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
+  readonly isReadOnlyVisitor?: boolean;
+  readonly visitorDisplayName?: string;
+  readonly mailboxUnreadCount?: number;
+  readonly onlineCount?: number;
+  readonly remotePeers?: readonly RemotePresencePeer[];
+  readonly syncedThemeId?: OfficeThemeId;
+  readonly syncedLightingMode?: LightingMode;
   readonly onEditAgent?: (agent: Agent) => void;
   readonly onSelectSound?: () => void;
   readonly onThemeChange?: (themeId: OfficeThemeId, userInitiated: boolean) => void;
+  readonly onLightingModeChange?: (mode: LightingMode, userInitiated: boolean) => void;
   readonly onDoorSound?: (action: 'open' | 'close') => void;
   readonly onHandoffReceiveSound?: () => void;
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
+  readonly onWarpSound?: (kind: 'in' | 'out') => void;
+  readonly onRemoteWarpSound?: (kind: 'in' | 'out') => void;
+  readonly onOpenMailbox?: () => void;
+  readonly onRequestVisitorExit?: () => void;
+  readonly onLocalPlayerMove?: (state: LocalPlayerMoveEvent) => void;
+  readonly onLocalEmote?: (emote: OfficeEmoteKey, targetEntityId: string | null) => void;
+  readonly onLocalVisitorSkinReady?: (skinKey: VisitorSkinKey) => void;
   readonly onStateSnapshot?: (snapshot: OfficeCanvasStateSnapshot) => void;
 }
 
@@ -105,13 +146,28 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       recentMessages = [],
       overlayOpen = false,
       agentRefreshToken = 0,
+      isReadOnlyVisitor = false,
+      visitorDisplayName,
+      mailboxUnreadCount = 0,
+      onlineCount = 1,
+      remotePeers = [],
+      syncedThemeId,
+      syncedLightingMode,
       onEditAgent,
       onSelectSound,
       onThemeChange,
+      onLightingModeChange,
       onDoorSound,
       onHandoffReceiveSound,
       onFootstepSurface,
       onInteractSound,
+      onWarpSound,
+      onRemoteWarpSound,
+      onOpenMailbox,
+      onRequestVisitorExit,
+      onLocalPlayerMove,
+      onLocalEmote,
+      onLocalVisitorSkinReady,
       onStateSnapshot,
     },
     ref,
@@ -121,19 +177,37 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const sceneRef = useRef<OfficeScene | null>(null);
     const onSelectSoundRef = useRef(onSelectSound);
     const onThemeChangeRef = useRef(onThemeChange);
+    const onLightingModeChangeRef = useRef(onLightingModeChange);
     const onDoorSoundRef = useRef(onDoorSound);
     const onHandoffReceiveSoundRef = useRef(onHandoffReceiveSound);
     const onFootstepSurfaceRef = useRef(onFootstepSurface);
     const onInteractSoundRef = useRef(onInteractSound);
+    const onWarpSoundRef = useRef(onWarpSound);
+    const onRemoteWarpSoundRef = useRef(onRemoteWarpSound);
+    const onOpenMailboxRef = useRef(onOpenMailbox);
+    const onRequestVisitorExitRef = useRef(onRequestVisitorExit);
+    const onLocalPlayerMoveRef = useRef(onLocalPlayerMove);
+    const onLocalEmoteRef = useRef(onLocalEmote);
+    const onLocalVisitorSkinReadyRef = useRef(onLocalVisitorSkinReady);
     const onStateSnapshotRef = useRef(onStateSnapshot);
+    const remotePeersRef = useRef(remotePeers);
     const prevSelectedIdRef = useRef<string | null>(null);
     onSelectSoundRef.current = onSelectSound;
     onThemeChangeRef.current = onThemeChange;
+    onLightingModeChangeRef.current = onLightingModeChange;
     onDoorSoundRef.current = onDoorSound;
     onHandoffReceiveSoundRef.current = onHandoffReceiveSound;
     onFootstepSurfaceRef.current = onFootstepSurface;
     onInteractSoundRef.current = onInteractSound;
+    onWarpSoundRef.current = onWarpSound;
+    onRemoteWarpSoundRef.current = onRemoteWarpSound;
+    onOpenMailboxRef.current = onOpenMailbox;
+    onRequestVisitorExitRef.current = onRequestVisitorExit;
+    onLocalPlayerMoveRef.current = onLocalPlayerMove;
+    onLocalEmoteRef.current = onLocalEmote;
+    onLocalVisitorSkinReadyRef.current = onLocalVisitorSkinReady;
     onStateSnapshotRef.current = onStateSnapshot;
+    remotePeersRef.current = remotePeers;
 
     const companyKey = companySlug ?? companyId ?? null;
     const defaultCompanyThemeId = resolveCompanyThemeId({
@@ -141,10 +215,14 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       slug: companySlug,
     });
 
-    const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(
-      () => getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId,
+    const [activeThemeId, setActiveThemeId] = useState<OfficeThemeId>(() =>
+      isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId),
     );
-    const [lightingMode, setLightingMode] = useState<LightingMode>(() => getStoredLightingMode());
+    const [lightingMode, setLightingMode] = useState<LightingMode>(() =>
+      isReadOnlyVisitor ? (syncedLightingMode ?? 'auto') : getStoredLightingMode(),
+    );
     const [autoDirectorEnabled, setAutoDirectorEnabled] = useState(false);
     const [isThemeSwitching, setIsThemeSwitching] = useState(false);
     const [stageWidthPx, setStageWidthPx] = useState(1024);
@@ -165,12 +243,26 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     >({});
     const [controlSession, setControlSession] = useState<ControlSessionSnapshot>({
       mode: 'inactive',
+      entityKind: null,
+      displayName: null,
+      avatarSrc: null,
+      accentColorHex: null,
       agent: null,
       recallReason: null,
       activeBuff: null,
       nearbyInteractionLabel: null,
     });
     const [openBoard, setOpenBoard] = useState<BoardTargetInfo | null>(null);
+    const [isWarpingOut, setIsWarpingOut] = useState(false);
+    const [activeInteractionTarget, setActiveInteractionTarget] =
+      useState<InteractionTarget | null>(null);
+    const [joystickState, setJoystickState] =
+      useState<FloatingJoystickVisualState>(HIDDEN_JOYSTICK_STATE);
+    const isTouchDevice = useIsTouchDevice();
+    const resetTouchJoystickRef = useRef<() => void>(() => {
+      setJoystickState(HIDDEN_JOYSTICK_STATE);
+      sceneRef.current?.clearTouchAnalogInput();
+    });
 
     const agentNameById = useMemo<ReadonlyMap<string, string>>(() => {
       const map = new Map<string, string>();
@@ -217,13 +309,20 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         return;
       }
 
-      const initialThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
-      const initialLightingMode = getStoredLightingMode();
+      const initialThemeId = isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId);
+      const initialLightingMode = isReadOnlyVisitor
+        ? (syncedLightingMode ?? 'auto')
+        : getStoredLightingMode();
       const scene = new OfficeScene({
         hostElement,
         eventBus: clientEventBus,
         themeId: initialThemeId,
         lightingMode: initialLightingMode,
+        isVisitorMode: isReadOnlyVisitor,
+        visitorDisplayName,
+        mailboxUnreadCount,
         onAgentSelect: (info) => {
           const nextId = info?.agent.id ?? null;
           if (nextId !== null && nextId !== prevSelectedIdRef.current) {
@@ -236,6 +335,8 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           setControlSession(snapshot);
           if (snapshot.mode !== 'manual') {
             setOpenBoard(null);
+            setActiveInteractionTarget(null);
+            resetTouchJoystickRef.current();
           }
         },
         onAutoDirectorChange: (enabled) => {
@@ -256,12 +357,44 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         onInteractSound: (kind) => {
           onInteractSoundRef.current?.(kind);
         },
+        onWarpSound: (kind) => {
+          onWarpSoundRef.current?.(kind);
+        },
+        onRemoteWarpSound: (kind) => {
+          onRemoteWarpSoundRef.current?.(kind);
+        },
+        onLocalPlayerMove: (state) => {
+          onLocalPlayerMoveRef.current?.(state);
+        },
+        onLocalEmote: (emote, targetEntityId) => {
+          onLocalEmoteRef.current?.(emote, targetEntityId);
+        },
+        onLocalVisitorSkinReady: (skinKey) => {
+          onLocalVisitorSkinReadyRef.current?.(skinKey);
+        },
         onOpenBoardSummary: (board) => {
+          resetTouchJoystickRef.current();
           setOpenBoard(board);
+        },
+        onOpenMailbox: () => {
+          resetTouchJoystickRef.current();
+          onOpenMailboxRef.current?.();
+        },
+        onInteractionTargetChange: (target) => {
+          setActiveInteractionTarget(target);
+        },
+        onPinchStateChange: (isPinching) => {
+          if (isPinching) {
+            resetTouchJoystickRef.current();
+          }
         },
       });
       sceneRef.current = scene;
-      void scene.init();
+      void scene.init().then(() => {
+        if (sceneRef.current === scene && remotePeersRef.current.length > 0) {
+          scene.syncRemotePeers(remotePeersRef.current);
+        }
+      });
 
       return () => {
         scene.destroy();
@@ -269,18 +402,214 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           sceneRef.current = null;
         }
       };
-    }, []);
+    }, [isReadOnlyVisitor]);
 
-    // Re-resolve stored per-company theme when switching between companies
+    // Sync live Owner Mailbox unread count to the floating pixel badge above the mailbox prop
     useEffect(() => {
-      const nextThemeId = getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId;
+      sceneRef.current?.setMailboxUnreadCount(mailboxUnreadCount);
+    }, [mailboxUnreadCount]);
+
+    // Sync Presence remote peers snapshot whenever Presence sync updates
+    useEffect(() => {
+      sceneRef.current?.syncRemotePeers(remotePeers);
+    }, [remotePeers]);
+
+    // Block 1-finger touch camera pan during mobile Control Mode while keeping 2-finger pinch-zoom active
+    useEffect(() => {
+      sceneRef.current?.setTouchPanBlocked(isTouchDevice && controlSession.mode === 'manual');
+    }, [isTouchDevice, controlSession.mode]);
+
+    // Mobile Floating Dynamic Virtual Joystick + Multi-Touch Gesture Arbitration
+    useEffect(() => {
+      const hostEl = hostRef.current;
+      const wrapperEl = wrapperRef.current;
+      const joystickEligible =
+        isTouchDevice &&
+        controlSession.mode === 'manual' &&
+        !overlayOpen &&
+        !isWarpingOut &&
+        openBoard === null;
+
+      if (!joystickEligible || hostEl === null || wrapperEl === null) {
+        setJoystickState(HIDDEN_JOYSTICK_STATE);
+        sceneRef.current?.clearTouchAnalogInput();
+        resetTouchJoystickRef.current = () => {
+          setJoystickState(HIDDEN_JOYSTICK_STATE);
+          sceneRef.current?.clearTouchAnalogInput();
+        };
+        return;
+      }
+
+      const activeTouchIds = new Set<number>();
+      let pinchInterrupted = false;
+      let session: {
+        readonly pointerId: number;
+        readonly startX: number;
+        readonly startY: number;
+        readonly originX: number;
+        readonly originY: number;
+        readonly downTimeMs: number;
+        activated: boolean;
+      } | null = null;
+
+      const clearSession = (): void => {
+        session = null;
+        setJoystickState(HIDDEN_JOYSTICK_STATE);
+        sceneRef.current?.clearTouchAnalogInput();
+      };
+
+      resetTouchJoystickRef.current = clearSession;
+
+      const handlePointerDown = (event: PointerEvent): void => {
+        if (event.pointerType !== 'touch') {
+          return;
+        }
+        if (document.querySelector('[role="dialog"]') !== null) {
+          clearSession();
+          return;
+        }
+
+        activeTouchIds.add(event.pointerId);
+
+        // 2nd finger down -> immediately dismiss floating joystick and yield to 2-finger Pinch-to-Zoom
+        if (activeTouchIds.size >= 2) {
+          pinchInterrupted = true;
+          clearSession();
+          sceneRef.current?.suppressManualFloorTap(240);
+          return;
+        }
+
+        if (pinchInterrupted) {
+          return;
+        }
+
+        const rect = wrapperEl.getBoundingClientRect();
+        const pad = JOYSTICK_OUTER_RADIUS_PX + 10;
+        const rawOriginX = event.clientX - rect.left;
+        const rawOriginY = event.clientY - rect.top;
+        const originX =
+          rect.width > pad * 2 ? Math.max(pad, Math.min(rect.width - pad, rawOriginX)) : rawOriginX;
+        const originY =
+          rect.height > pad * 2
+            ? Math.max(pad, Math.min(rect.height - pad, rawOriginY))
+            : rawOriginY;
+
+        session = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          originX,
+          originY,
+          downTimeMs: performance.now(),
+          activated: false,
+        };
+      };
+
+      const handlePointerMove = (event: PointerEvent): void => {
+        if (event.pointerType !== 'touch') {
+          return;
+        }
+        if (session === null || event.pointerId !== session.pointerId) {
+          return;
+        }
+        if (pinchInterrupted || activeTouchIds.size >= 2) {
+          clearSession();
+          return;
+        }
+        if (document.querySelector('[role="dialog"]') !== null) {
+          clearSession();
+          return;
+        }
+
+        const dx = event.clientX - session.startX;
+        const dy = event.clientY - session.startY;
+        const dist = Math.hypot(dx, dy);
+
+        if (!session.activated) {
+          if (dist <= JOYSTICK_ACTIVATION_DRAG_PX) {
+            return;
+          }
+          session.activated = true;
+        }
+
+        const vec = computeJoystickVector(dx, dy);
+        setJoystickState({
+          visible: true,
+          originX: session.originX,
+          originY: session.originY,
+          knobOffsetX: vec.knobOffsetX,
+          knobOffsetY: vec.knobOffsetY,
+          magnitude: vec.magnitude,
+        });
+        sceneRef.current?.setTouchAnalogInput(vec.analogX, vec.analogY);
+      };
+
+      const handlePointerEnd = (event: PointerEvent): void => {
+        if (event.pointerType !== 'touch') {
+          return;
+        }
+        activeTouchIds.delete(event.pointerId);
+
+        if (session !== null && event.pointerId === session.pointerId) {
+          const wasActivated = session.activated;
+          const heldMs = performance.now() - session.downTimeMs;
+          clearSession();
+          if (wasActivated || heldMs >= 260) {
+            sceneRef.current?.suppressManualFloorTap(220);
+          }
+        }
+
+        if (activeTouchIds.size === 0) {
+          pinchInterrupted = false;
+        }
+      };
+
+      const handleWindowBlur = (): void => {
+        activeTouchIds.clear();
+        pinchInterrupted = false;
+        clearSession();
+      };
+
+      hostEl.addEventListener('pointerdown', handlePointerDown);
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handlePointerEnd);
+      window.addEventListener('pointercancel', handlePointerEnd);
+      window.addEventListener('blur', handleWindowBlur);
+
+      return () => {
+        hostEl.removeEventListener('pointerdown', handlePointerDown);
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerEnd);
+        window.removeEventListener('pointercancel', handlePointerEnd);
+        window.removeEventListener('blur', handleWindowBlur);
+        clearSession();
+      };
+    }, [isTouchDevice, controlSession.mode, overlayOpen, isWarpingOut, openBoard]);
+
+    // Re-resolve stored per-company theme for Owner, or follow Owner's synced showcase theme for Visitor
+    useEffect(() => {
+      const nextThemeId = isReadOnlyVisitor
+        ? (syncedThemeId ?? defaultCompanyThemeId)
+        : (getStoredCompanyThemeId(companyKey) ?? defaultCompanyThemeId);
       setActiveThemeId(nextThemeId);
       onThemeChangeRef.current?.(nextThemeId, false);
       void sceneRef.current?.setTheme(nextThemeId);
-    }, [companyKey, defaultCompanyThemeId]);
+    }, [companyKey, defaultCompanyThemeId, isReadOnlyVisitor, syncedThemeId]);
+
+    // Sync Owner's live lighting mode updates to Visitors
+    useEffect(() => {
+      if (!isReadOnlyVisitor || syncedLightingMode === undefined) {
+        return;
+      }
+      setLightingMode(syncedLightingMode);
+      sceneRef.current?.setLightingMode(syncedLightingMode);
+    }, [isReadOnlyVisitor, syncedLightingMode]);
 
     const handleSelectTheme = useCallback(
       (nextThemeId: OfficeThemeId): void => {
+        if (isReadOnlyVisitor) {
+          return;
+        }
         setActiveThemeId(nextThemeId);
         setStoredCompanyThemeId(companyKey, nextThemeId);
         onThemeChangeRef.current?.(nextThemeId, true);
@@ -295,15 +624,21 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
           setIsThemeSwitching(false);
         });
       },
-      [companyKey],
+      [companyKey, isReadOnlyVisitor],
     );
 
-    const handleChangeLightingMode = useCallback((nextMode: LightingMode): void => {
-      setLightingMode(nextMode);
-      setStoredLightingMode(nextMode);
-      onSelectSoundRef.current?.();
-      sceneRef.current?.setLightingMode(nextMode);
-    }, []);
+    const handleChangeLightingMode = useCallback(
+      (nextMode: LightingMode): void => {
+        setLightingMode(nextMode);
+        if (!isReadOnlyVisitor) {
+          setStoredLightingMode(nextMode);
+        }
+        onSelectSoundRef.current?.();
+        onLightingModeChangeRef.current?.(nextMode, true);
+        sceneRef.current?.setLightingMode(nextMode);
+      },
+      [isReadOnlyVisitor],
+    );
 
     const handleToggleAutoDirector = useCallback((): void => {
       onSelectSoundRef.current?.();
@@ -319,10 +654,16 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       sceneRef.current?.selectAgent(agentId);
     }, []);
 
-    const handleStartControlAgentById = useCallback((agentId: string): void => {
-      onSelectSoundRef.current?.();
-      sceneRef.current?.startControlAgent(agentId);
-    }, []);
+    const handleStartControlAgentById = useCallback(
+      (agentId: string): void => {
+        if (isReadOnlyVisitor) {
+          return;
+        }
+        onSelectSoundRef.current?.();
+        sceneRef.current?.startControlAgent(agentId);
+      },
+      [isReadOnlyVisitor],
+    );
 
     useImperativeHandle(
       ref,
@@ -352,6 +693,31 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
         },
         toggleAutoDirector: () => {
           handleToggleAutoDirector();
+        },
+        triggerVisitorWarpOut: async () => {
+          resetTouchJoystickRef.current();
+          setIsWarpingOut(true);
+          setOpenBoard(null);
+          const scene = sceneRef.current;
+          if (scene === null) {
+            return;
+          }
+          await scene.triggerVisitorWarpOut();
+        },
+        syncRemotePeers: (peers: readonly RemotePresencePeer[]) => {
+          sceneRef.current?.syncRemotePeers(peers);
+        },
+        handleRemotePeerJoin: (peer: RemotePresencePeer) => {
+          sceneRef.current?.handleRemotePeerJoin(peer);
+        },
+        applyRemoteMove: (payload: PresenceMovePayload) => {
+          sceneRef.current?.applyRemoteMove(payload);
+        },
+        triggerRemoteEmote: (payload: PresenceEmotePayload) => {
+          sceneRef.current?.triggerRemoteEmote(payload);
+        },
+        triggerRemoteWarpOut: (sessionId: string) => {
+          sceneRef.current?.triggerRemoteWarpOut(sessionId);
         },
       }),
       [
@@ -490,8 +856,24 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     }, [handleStartControlAgentById]);
 
     const handleExitControlMode = useCallback((): void => {
+      resetTouchJoystickRef.current();
+      if (controlSession.entityKind === 'visitor') {
+        setIsWarpingOut(true);
+        setOpenBoard(null);
+        onRequestVisitorExitRef.current?.();
+        return;
+      }
       onSelectSoundRef.current?.();
       sceneRef.current?.exitControlMode();
+    }, [controlSession.entityKind]);
+
+    const handleMobileInteract = useCallback((): void => {
+      resetTouchJoystickRef.current();
+      sceneRef.current?.triggerInteract();
+    }, []);
+
+    const handleTriggerLocalEmote = useCallback((emote: OfficeEmoteKey): void => {
+      sceneRef.current?.triggerLocalEmote(emote);
     }, []);
 
     const handleStepAgent = useCallback(
@@ -527,10 +909,19 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     return (
       <div
         ref={wrapperRef}
-        className="relative h-full w-full overflow-hidden bg-zinc-950 select-none"
+        style={{ WebkitTouchCallout: 'none' }}
+        className="relative h-full w-full touch-none overflow-hidden bg-zinc-950 select-none"
       >
         {/* PixiJS WebGL / Canvas Mount Host */}
-        <div ref={hostRef} className="h-full w-full overflow-hidden" />
+        <div ref={hostRef} className="h-full w-full touch-none overflow-hidden select-none" />
+
+        {/* Mobile-Only Floating Dynamic Virtual Joystick (strictly hidden unless dragging on touch) */}
+        {isTouchDevice && (
+          <MobileTouchJoystick
+            state={joystickState}
+            accent={controlSession.entityKind === 'visitor' ? 'sky' : 'emerald'}
+          />
+        )}
 
         {/* Unified Single-Row Container-Responsive Top Stage HUD (zero overlap at every stage width) */}
         <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex items-center justify-between gap-2">
@@ -553,6 +944,12 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
               {!isStatusCompact && <span className="font-mono">{realtimeStatus}</span>}
               {!isStatusCompact && <span className="text-zinc-600">·</span>}
               <span className="font-mono text-zinc-400">{entities.length}</span>
+              {onlineCount > 1 && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span className="font-mono text-sky-300">{onlineCount} live</span>
+                </>
+              )}
             </div>
 
             {lastEvent !== null && !showPipelineBar && stageWidthPx >= 420 && (
@@ -586,18 +983,22 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
               compact={isControlsCompact}
               onToggle={handleToggleAutoDirector}
             />
-            <LightingModeSwitcher
-              mode={lightingMode}
-              compact={isControlsCompact}
-              onChangeMode={handleChangeLightingMode}
-            />
-            <ThemeSwitcher
-              embedded
-              density={themeDensity}
-              activeThemeId={activeThemeId}
-              isSwitching={isThemeSwitching}
-              onSelectTheme={handleSelectTheme}
-            />
+            {!isReadOnlyVisitor && (
+              <LightingModeSwitcher
+                mode={lightingMode}
+                compact={isControlsCompact}
+                onChangeMode={handleChangeLightingMode}
+              />
+            )}
+            {!isReadOnlyVisitor && (
+              <ThemeSwitcher
+                embedded
+                density={themeDensity}
+                activeThemeId={activeThemeId}
+                isSwitching={isThemeSwitching}
+                onSelectTheme={handleSelectTheme}
+              />
+            )}
           </div>
         </div>
 
@@ -629,17 +1030,38 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
             recentMessages={recentMessages}
             currentIndex={Math.max(0, selectedEntityIndex)}
             totalAgents={orderedEntities.length}
-            onControl={handleStartControlAgent}
-            onEdit={onEditAgent}
+            isReadOnlyVisitor={isReadOnlyVisitor}
+            onControl={isReadOnlyVisitor ? undefined : handleStartControlAgent}
+            onEdit={isReadOnlyVisitor ? undefined : onEditAgent}
             onClose={handleCloseInspector}
             onSelectPrev={() => handleStepAgent(-1)}
             onSelectNext={() => handleStepAgent(1)}
           />
         )}
 
-        {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent) */}
+        {/* Minimal Control Mode HUD (Bottom-Left when controlling any agent or exploring as Visitor) */}
         {!overlayOpen && controlSession.mode !== 'inactive' && (
-          <ControlModeHud session={controlSession} onRequestExit={handleExitControlMode} />
+          <ControlModeHud
+            session={controlSession}
+            isWarpingOut={isWarpingOut}
+            isTouchDevice={isTouchDevice}
+            onRequestExit={handleExitControlMode}
+            onTriggerEmote={handleTriggerLocalEmote}
+          />
+        )}
+
+        {/* Mobile-Only Tap-to-Interact Button (appears only when near interactive prop/coworker on touch) */}
+        {isTouchDevice && (
+          <MobileInteractButton
+            target={activeInteractionTarget}
+            visible={
+              controlSession.mode === 'manual' &&
+              !overlayOpen &&
+              !isWarpingOut &&
+              openBoard === null
+            }
+            onInteract={handleMobileInteract}
+          />
         )}
 
         {/* Board Summary Popover opened by pressing [E] near Kanban / Wireframe / Blueprint board */}

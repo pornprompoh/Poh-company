@@ -25,6 +25,7 @@ export interface AgentInspectorPanelProps {
   readonly recentMessages: readonly ProjectMessage[];
   readonly currentIndex: number;
   readonly totalAgents: number;
+  readonly isReadOnlyVisitor?: boolean;
   readonly onControl?: (agent: Agent) => void;
   readonly onEdit?: (agent: Agent) => void;
   readonly onClose: () => void;
@@ -78,6 +79,7 @@ export function AgentInspectorPanel({
   recentMessages,
   currentIndex,
   totalAgents,
+  isReadOnlyVisitor = false,
   onControl,
   onEdit,
   onClose,
@@ -160,7 +162,7 @@ export function AgentInspectorPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {onControl !== undefined && (
+          {!isReadOnlyVisitor && onControl !== undefined && (
             <button
               type="button"
               onClick={() => onControl(agent)}
@@ -173,7 +175,7 @@ export function AgentInspectorPanel({
             </button>
           )}
 
-          {onEdit !== undefined && (
+          {!isReadOnlyVisitor && onEdit !== undefined && (
             <button
               type="button"
               onClick={() => onEdit(agent)}
@@ -292,34 +294,36 @@ export function AgentInspectorPanel({
           )}
         </div>
 
-        {/* System Prompt Preview (Expandable) */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-              System Prompt
-            </p>
-            <button
-              type="button"
-              onClick={() => setPromptExpanded((prev) => !prev)}
-              className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-400 transition-colors hover:text-zinc-100 cursor-pointer"
-            >
-              <span>{promptExpanded ? 'Collapse' : 'Expand'}</span>
-              {promptExpanded ? (
-                <ChevronUp className="h-3 w-3" />
-              ) : (
-                <ChevronDown className="h-3 w-3" />
+        {/* System Prompt Preview (Owner-only — never exposed to Visitors) */}
+        {!isReadOnlyVisitor && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                System Prompt
+              </p>
+              <button
+                type="button"
+                onClick={() => setPromptExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-400 transition-colors hover:text-zinc-100 cursor-pointer"
+              >
+                <span>{promptExpanded ? 'Collapse' : 'Expand'}</span>
+                {promptExpanded ? (
+                  <ChevronUp className="h-3 w-3" />
+                ) : (
+                  <ChevronDown className="h-3 w-3" />
+                )}
+              </button>
+            </div>
+            <p
+              className={cn(
+                'whitespace-pre-wrap rounded-lg border border-zinc-800/70 bg-zinc-900/50 p-2 font-mono text-[10px] leading-relaxed text-zinc-300',
+                !promptExpanded && 'line-clamp-3',
               )}
-            </button>
+            >
+              {agent.system_prompt}
+            </p>
           </div>
-          <p
-            className={cn(
-              'whitespace-pre-wrap rounded-lg border border-zinc-800/70 bg-zinc-900/50 p-2 font-mono text-[10px] leading-relaxed text-zinc-300',
-              !promptExpanded && 'line-clamp-3',
-            )}
-          >
-            {agent.system_prompt}
-          </p>
-        </div>
+        )}
       </div>
 
       {/* Quick Prev / Next Footer Navigation */}

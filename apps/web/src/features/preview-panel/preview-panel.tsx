@@ -6,9 +6,10 @@ import { useProjectScreenshots } from '@/features/preview-panel/use-project-scre
 
 export interface PreviewPanelProps {
   readonly project: Project | null;
+  readonly isReadOnlyVisitor?: boolean;
 }
 
-export function PreviewPanel({ project }: PreviewPanelProps) {
+export function PreviewPanel({ project, isReadOnlyVisitor = false }: PreviewPanelProps) {
   const [viewport, setViewport] = useState<ScreenshotViewport>(1440);
   const { screenshots, loading, clearing, error, clearProjectCache } = useProjectScreenshots(
     project?.id ?? null,
@@ -22,6 +23,7 @@ export function PreviewPanel({ project }: PreviewPanelProps) {
         onViewportChange={setViewport}
         totalCount={screenshots.length}
         clearing={clearing}
+        isReadOnlyVisitor={isReadOnlyVisitor}
         onClearCache={clearProjectCache}
       />
 

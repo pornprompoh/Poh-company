@@ -283,6 +283,140 @@ function buildInteractGreetWav(f1 = 587.33, f2 = 880.0, wave = 'sine') {
   return normalizeAndEncode(b, 0.56);
 }
 
+function buildWarpInWav(rootHz, wave = 'triangle', sparkleSeed = 601) {
+  // ~0.55s pixel teleport arrival shimmer + warm landing chime
+  const b = createBuffer(0.56);
+  addFilteredNoise(b, {
+    startSec: 0.0,
+    durationSec: 0.34,
+    cutoffStartHz: 500,
+    cutoffEndHz: 3600,
+    gain: 0.14,
+    seed: sparkleSeed,
+  });
+  addTone(b, {
+    startSec: 0.02,
+    durationSec: 0.36,
+    freqStart: rootHz * 0.5,
+    freqEnd: rootHz * 2.0,
+    wave,
+    gain: 0.28,
+    harmonic2: 0.22,
+    attackSec: 0.02,
+    releaseSec: 0.16,
+  });
+  // Crisp sparkle notes during beam materialization
+  const steps = [1.0, 1.25, 1.5, 2.0];
+  steps.forEach((ratio, idx) => {
+    addTone(b, {
+      startSec: 0.08 + idx * 0.07,
+      durationSec: 0.16,
+      freqStart: rootHz * ratio,
+      wave: 'sine',
+      gain: 0.2,
+      harmonic2: 0.16,
+      attackSec: 0.006,
+      releaseSec: 0.12,
+    });
+  });
+  // Soft landing chime
+  addTone(b, {
+    startSec: 0.34,
+    durationSec: 0.2,
+    freqStart: rootHz * 2.0,
+    wave: 'triangle',
+    gain: 0.24,
+    harmonic2: 0.18,
+    attackSec: 0.008,
+    releaseSec: 0.16,
+  });
+  applyLowPass(b, 4800);
+  return normalizeAndEncode(b, 0.64);
+}
+
+function buildWarpOutWav(rootHz, wave = 'triangle', sparkleSeed = 611) {
+  // ~0.50s brief charge + fast upward beam zip departure
+  const b = createBuffer(0.5);
+  addTone(b, {
+    startSec: 0.0,
+    durationSec: 0.14,
+    freqStart: rootHz * 1.25,
+    freqEnd: rootHz * 0.9,
+    wave: 'sine',
+    gain: 0.22,
+    attackSec: 0.008,
+    releaseSec: 0.08,
+  });
+  addFilteredNoise(b, {
+    startSec: 0.1,
+    durationSec: 0.34,
+    cutoffStartHz: 900,
+    cutoffEndHz: 4600,
+    gain: 0.16,
+    seed: sparkleSeed,
+  });
+  addTone(b, {
+    startSec: 0.1,
+    durationSec: 0.36,
+    freqStart: rootHz * 0.75,
+    freqEnd: rootHz * 3.0,
+    wave,
+    gain: 0.3,
+    harmonic2: 0.24,
+    attackSec: 0.015,
+    releaseSec: 0.16,
+  });
+  addTone(b, {
+    startSec: 0.24,
+    durationSec: 0.22,
+    freqStart: rootHz * 1.5,
+    freqEnd: rootHz * 3.5,
+    wave: 'sine',
+    gain: 0.18,
+    attackSec: 0.01,
+    releaseSec: 0.15,
+  });
+  applyLowPass(b, 5200);
+  return normalizeAndEncode(b, 0.64);
+}
+
+function buildMailboxSendWav(baseHz, wave = 'sine') {
+  // ~0.24s soft envelope drop + warm confirmation chime
+  const b = createBuffer(0.25);
+  addTone(b, {
+    startSec: 0.0,
+    durationSec: 0.065,
+    freqStart: baseHz * 0.85,
+    freqEnd: baseHz * 0.65,
+    wave: 'triangle',
+    gain: 0.26,
+    attackSec: 0.004,
+    releaseSec: 0.045,
+  });
+  addTone(b, {
+    startSec: 0.055,
+    durationSec: 0.09,
+    freqStart: baseHz * 1.25,
+    wave,
+    gain: 0.3,
+    harmonic2: 0.16,
+    attackSec: 0.005,
+    releaseSec: 0.06,
+  });
+  addTone(b, {
+    startSec: 0.11,
+    durationSec: 0.13,
+    freqStart: baseHz * 1.5,
+    wave,
+    gain: 0.32,
+    harmonic2: 0.2,
+    attackSec: 0.006,
+    releaseSec: 0.1,
+  });
+  applyLowPass(b, 4200);
+  return normalizeAndEncode(b, 0.62);
+}
+
 // ============================================================================
 // THEME 1: SOFTWARE-HOUSE (Clean 16-bit/32-bit Tech Studio)
 // ============================================================================
@@ -384,6 +518,9 @@ function buildSoftwareHouseAudio() {
     'environment/footstep-tile.wav': () => buildFootstepTileWav(1120, 502),
     'environment/interact-buff.wav': () => buildInteractBuffWav([523.25, 659.25, 987.77], 'triangle'),
     'environment/interact-greet.wav': () => buildInteractGreetWav(587.33, 880.0, 'sine'),
+    'environment/warp-in.wav': () => buildWarpInWav(523.25, 'triangle', 601),
+    'environment/warp-out.wav': () => buildWarpOutWav(523.25, 'triangle', 611),
+    'environment/mailbox-send.wav': () => buildMailboxSendWav(587.33, 'triangle'),
   };
 }
 
@@ -497,6 +634,9 @@ function buildCyberpunkAudio() {
     'environment/footstep-tile.wav': () => buildFootstepTileWav(1320, 512),
     'environment/interact-buff.wav': () => buildInteractBuffWav([440.0, 659.25, 1174.66], 'saw'),
     'environment/interact-greet.wav': () => buildInteractGreetWav(659.25, 987.77, 'triangle'),
+    'environment/warp-in.wav': () => buildWarpInWav(440.0, 'saw', 602),
+    'environment/warp-out.wav': () => buildWarpOutWav(440.0, 'saw', 612),
+    'environment/mailbox-send.wav': () => buildMailboxSendWav(659.25, 'triangle'),
   };
 }
 
@@ -602,6 +742,9 @@ function buildCozyLoftAudio() {
     'environment/footstep-tile.wav': () => buildFootstepTileWav(980, 522),
     'environment/interact-buff.wav': () => buildInteractBuffWav([392.0, 523.25, 783.99], 'sine'),
     'environment/interact-greet.wav': () => buildInteractGreetWav(523.25, 698.46, 'sine'),
+    'environment/warp-in.wav': () => buildWarpInWav(392.0, 'sine', 603),
+    'environment/warp-out.wav': () => buildWarpOutWav(392.0, 'sine', 613),
+    'environment/mailbox-send.wav': () => buildMailboxSendWav(523.25, 'sine'),
   };
 }
 
@@ -1153,6 +1296,9 @@ const SHARED_CUES_MANIFEST = {
   'footstep:tile': 'environment/footstep-tile.wav',
   'interact:buff': 'environment/interact-buff.wav',
   'interact:greet': 'environment/interact-greet.wav',
+  'warp:in': 'environment/warp-in.wav',
+  'warp:out': 'environment/warp-out.wav',
+  'mailbox:send': 'environment/mailbox-send.wav',
 };
 
 const AUDIO_THEMES = [
@@ -1208,7 +1354,10 @@ apps/web/public/assets/audio/
 │           ├── footstep-wood.wav
 │           ├── footstep-tile.wav
 │           ├── interact-buff.wav
-│           └── interact-greet.wav
+│           ├── interact-greet.wav
+│           ├── warp-in.wav
+│           ├── warp-out.wav
+│           └── mailbox-send.wav
 └── ui/
     ├── button-click.wav
     └── toggle-sound.wav
@@ -1249,6 +1398,9 @@ apps/web/public/assets/audio/
 | \`footstep:tile\` | \`environment/footstep-tile.wav\` | เสียงฝีเท้าพื้นกระเบื้อง/พื้นเรียบโถงออฟฟิศ |
 | \`interact:buff\` | \`environment/interact-buff.wav\` | กด \`[E]\` ดื่มกาแฟ/น้ำ รับบัฟเดินไวชั่วคราว |
 | \`interact:greet\` | \`environment/interact-greet.wav\` | กด \`[E]\` หรือเดินชนทักทายเพื่อนร่วมงาน |
+| \`warp:in\` | \`environment/warp-in.wav\` | ผู้เข้าชม (\`Visitor\`) วาปเข้ามาในฐานออฟฟิศ |
+| \`warp:out\` | \`environment/warp-out.wav\` | ผู้เข้าชม (\`Visitor\`) วาปออกจากฐานออฟฟิศ |
+| \`mailbox:send\` | \`environment/mailbox-send.wav\` | ผู้เข้าชมส่งข้อเสนอแนะลงกล่องจดหมาย (\`Mailbox\`) สำเร็จ |
 | \`ui:click\` | \`ui/button-click.wav\` | เสียงคลิก UI สั้นๆ |
 | \`ui:toggle\` | \`ui/toggle-sound.wav\` | เสียงสลับปุ่มเปิด/ปิดเสียง |
 

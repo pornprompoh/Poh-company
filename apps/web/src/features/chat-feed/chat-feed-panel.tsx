@@ -5,7 +5,7 @@ import {
   type ProjectStatus,
 } from '@poh-company/shared';
 import { FolderGit2, FolderPlus, Pause, Play, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ChatMessageItem } from '@/features/chat-feed/chat-message-item';
@@ -24,6 +24,7 @@ export interface ChatFeedPanelProps {
   readonly companyReady: boolean;
   readonly companySlug: string;
   readonly hasOnlineWorker: boolean;
+  readonly isReadOnlyVisitor?: boolean;
   readonly projects: readonly Project[];
   readonly queuePositionMap: ReadonlyMap<string, number>;
   readonly queuedCount: number;
@@ -53,6 +54,7 @@ export function ChatFeedPanel({
   companyReady,
   companySlug,
   hasOnlineWorker,
+  isReadOnlyVisitor = false,
   projects,
   queuePositionMap,
   queuedCount,
@@ -70,11 +72,11 @@ export function ChatFeedPanel({
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
 
   const [promptMode, setPromptMode] = useState<PromptBarMode>(
-    selectedProject === null ? 'new' : 'revision',
+    selectedProject === null && !isReadOnlyVisitor ? 'new' : 'revision',
   );
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
-  const isDraftingNew = promptMode === 'new' || selectedProject === null;
+  const isDraftingNew = !isReadOnlyVisitor && (promptMode === 'new' || selectedProject === null);
   const activeProject = isDraftingNew ? null : selectedProject;
   const activeQueuePosition =
     activeProject !== null ? (queuePositionMap.get(activeProject.id) ?? null) : null;
@@ -89,14 +91,15 @@ export function ChatFeedPanel({
       : (prefetchedMessages ?? fallbackMessages);
   const { messages, loading: messagesLoading, error: messagesError } = resolvedMessages;
 
+  const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
 
   useEffect(() => {
-    if (selectedProject === null) {
+    if (selectedProject === null && !isReadOnlyVisitor) {
       setPromptMode('new');
     }
-  }, [selectedProject]);
+  }, [isReadOnlyVisitor, selectedProject]);
 
   const handleScroll = (): void => {
     const el = scrollRef.current;
@@ -107,18 +110,38 @@ export function ChatFeedPanel({
     pinnedToBottomRef.current = distanceFromBottom < 48;
   };
 
-  useEffect(() => {
+  const keepBottomVisibleIfPinned = useCallback((): void => {
     const el = scrollRef.current;
     if (el === null || !pinnedToBottomRef.current) {
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, activeProject?.id]);
+  }, []);
+
+  useEffect(() => {
+    keepBottomVisibleIfPinned();
+  }, [messages.length, activeProject?.id, keepBottomVisibleIfPinned]);
+
+  // Preserve stick-to-bottom automatically whenever the Feed viewport shrinks (e.g. prompt composer expands)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el === null || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      keepBottomVisibleIfPinned();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [keepBottomVisibleIfPinned]);
 
   const activeError = projectError ?? messagesError;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div ref={feedContainerRef} className="flex h-full min-h-0 flex-col">
       {/* Compact Project Selector + Status + Pause/Resume Header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -155,26 +178,28 @@ export function ChatFeedPanel({
             )}
           </select>
 
-          <Button
-            variant={isDraftingNew ? 'secondary' : 'ghost'}
-            size="sm"
-            className="h-7 shrink-0 px-2 text-[11px]"
-            onClick={() =>
-              setPromptMode((prev) =>
-                prev === 'new' && selectedProject !== null ? 'revision' : 'new',
-              )
-            }
-            title={
-              isDraftingNew && selectedProject !== null
-                ? 'Back to selected project chat'
-                : 'Clear chat view to create a new project'
-            }
-          >
-            <Plus className="h-3 w-3" />
-            <span>New</span>
-          </Button>
+          {!isReadOnlyVisitor && (
+            <Button
+              variant={isDraftingNew ? 'secondary' : 'ghost'}
+              size="sm"
+              className="h-7 shrink-0 px-2 text-[11px]"
+              onClick={() =>
+                setPromptMode((prev) =>
+                  prev === 'new' && selectedProject !== null ? 'revision' : 'new',
+                )
+              }
+              title={
+                isDraftingNew && selectedProject !== null
+                  ? 'Back to selected project chat'
+                  : 'Clear chat view to create a new project'
+              }
+            >
+              <Plus className="h-3 w-3" />
+              <span>New</span>
+            </Button>
+          )}
 
-          {activeProject !== null && (
+          {!isReadOnlyVisitor && activeProject !== null && (
             <Button
               variant="ghost"
               size="icon"
@@ -195,7 +220,7 @@ export function ChatFeedPanel({
 
         {activeProject !== null && (
           <div className="flex shrink-0 items-center gap-1.5">
-            {activeProject.github_repo_mode === 'auto_create' && (
+            {!isReadOnlyVisitor && activeProject.github_repo_mode === 'auto_create' && (
               <span
                 className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
                 title="New dedicated GitHub repository"
@@ -204,7 +229,7 @@ export function ChatFeedPanel({
                 <span>new</span>
               </span>
             )}
-            {activeProject.github_repo_mode === 'single_repo' && (
+            {!isReadOnlyVisitor && activeProject.github_repo_mode === 'single_repo' && (
               <span
                 className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
                 title={activeProject.github_target_repo ?? 'Existing target repository'}
@@ -228,19 +253,20 @@ export function ChatFeedPanel({
               </span>
             )}
 
-            {(activeProject.status === 'running' || activeProject.status === 'queued') && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 px-2 text-[11px]"
-                onClick={() => void onPauseProject(activeProject)}
-              >
-                <Pause className="h-3 w-3" />
-                <span>Pause</span>
-              </Button>
-            )}
+            {!isReadOnlyVisitor &&
+              (activeProject.status === 'running' || activeProject.status === 'queued') && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-[11px]"
+                  onClick={() => void onPauseProject(activeProject)}
+                >
+                  <Pause className="h-3 w-3" />
+                  <span>Pause</span>
+                </Button>
+              )}
 
-            {activeProject.status === 'paused' && (
+            {!isReadOnlyVisitor && activeProject.status === 'paused' && (
               <Button
                 variant="default"
                 size="sm"
@@ -254,7 +280,7 @@ export function ChatFeedPanel({
           </div>
         )}
 
-        {(!hasOnlineWorker || queuedCount > 0) && (
+        {!isReadOnlyVisitor && (!hasOnlineWorker || queuedCount > 0) && (
           <div className="w-full pt-0.5">
             <QueueStatusPill
               hasOnlineWorker={hasOnlineWorker}
@@ -284,6 +310,10 @@ export function ChatFeedPanel({
               Choose New Repo or Existing Repo below and describe what to build.
             </p>
           </div>
+        ) : activeProject === null ? (
+          <div className="flex h-full items-center justify-center py-10 text-center font-mono text-xs text-zinc-600">
+            No projects in this office yet.
+          </div>
         ) : messagesLoading ? (
           <div className="space-y-2">
             <div className="h-16 animate-pulse rounded-lg border border-zinc-800/70 bg-zinc-900/40" />
@@ -300,26 +330,32 @@ export function ChatFeedPanel({
         )}
       </div>
 
-      {/* Prompt Bar (New Project or Revision on Selected Project) */}
-      <ProjectPromptBar
-        mode={isDraftingNew ? 'new' : 'revision'}
-        selectedProject={activeProject}
-        disabled={!companyReady}
-        onCreateProject={async (input) => {
-          await onCreateProject(input);
-          setPromptMode('revision');
-        }}
-        onSubmitRevision={onSubmitRevision}
-      />
+      {/* Prompt Bar (Owner only — hidden in Read-Only Visitor Mode) */}
+      {!isReadOnlyVisitor && (
+        <ProjectPromptBar
+          mode={isDraftingNew ? 'new' : 'revision'}
+          selectedProject={activeProject}
+          disabled={!companyReady}
+          feedContainerRef={feedContainerRef}
+          onCreateProject={async (input) => {
+            await onCreateProject(input);
+            setPromptMode('revision');
+          }}
+          onSubmitRevision={onSubmitRevision}
+          onPromptHeightChange={keepBottomVisibleIfPinned}
+        />
+      )}
 
-      {/* Safe Typed Confirmation Modal for Permanent Deletion */}
-      <DeleteProjectDialog
-        open={deleteDialogOpen}
-        project={activeProject}
-        companySlug={companySlug}
-        onClose={() => setDeleteDialogOpen(false)}
-        onConfirmDelete={onDeleteProject}
-      />
+      {/* Safe Typed Confirmation Modal for Permanent Deletion (Owner only) */}
+      {!isReadOnlyVisitor && (
+        <DeleteProjectDialog
+          open={deleteDialogOpen}
+          project={activeProject}
+          companySlug={companySlug}
+          onClose={() => setDeleteDialogOpen(false)}
+          onConfirmDelete={onDeleteProject}
+        />
+      )}
     </div>
   );
 }

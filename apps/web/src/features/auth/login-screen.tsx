@@ -45,9 +45,12 @@ export function LoginScreen({ onSignIn, error }: LoginScreenProps) {
       <div className="flex w-full max-w-xs flex-col items-center gap-6 rounded-xl border border-border/80 bg-card p-8">
         <div className="flex flex-col items-center gap-2.5 text-center">
           <BrandLogo size="lg" status="online" statusTitle="Poh-company HQ" />
-          <div className="space-y-0.5">
+          <div className="space-y-1">
             <h1 className="text-lg font-semibold tracking-tight text-foreground">Poh-company</h1>
             <p className="font-mono text-[11px] text-zinc-500">AI Software House Command Center</p>
+            <p className="text-[11px] text-zinc-500">
+              Sign in with Google to manage or visit the live AI office
+            </p>
           </div>
         </div>
 

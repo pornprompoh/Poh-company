@@ -21,6 +21,7 @@ export interface PreviewToolbarProps {
   readonly onViewportChange: (viewport: ScreenshotViewport) => void;
   readonly totalCount: number;
   readonly clearing: boolean;
+  readonly isReadOnlyVisitor?: boolean;
   readonly onClearCache: () => Promise<void>;
 }
 
@@ -32,6 +33,7 @@ export function PreviewToolbar({
   onViewportChange,
   totalCount,
   clearing,
+  isReadOnlyVisitor = false,
   onClearCache,
 }: PreviewToolbarProps) {
   const [confirmClear, setConfirmClear] = useState(false);
@@ -103,44 +105,47 @@ export function PreviewToolbar({
             {totalCount}/{SCREENSHOT_POLICY.maxCapPerProject}
           </span>
 
-          <Button
-            variant={confirmClear ? 'outline' : 'ghost'}
-            size="sm"
-            disabled={project === null || totalCount === 0 || clearing}
-            onClick={handleClearClick}
-            className={cn(
-              'h-7 px-2 text-[11px]',
-              confirmClear
-                ? 'border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20 hover:text-red-200'
-                : 'text-zinc-400 hover:text-zinc-100',
-            )}
-            aria-label={confirmClear ? 'Confirm clear screenshot cache' : 'Clear screenshot cache'}
-          >
-            <Trash2 className="h-3 w-3" />
-            <span>{clearing ? 'Clearing...' : confirmClear ? 'Confirm?' : 'Clear Cache'}</span>
-          </Button>
+          {!isReadOnlyVisitor && (
+            <Button
+              variant={confirmClear ? 'outline' : 'ghost'}
+              size="sm"
+              disabled={project === null || totalCount === 0 || clearing}
+              onClick={handleClearClick}
+              className={cn(
+                'h-7 px-2 text-[11px]',
+                confirmClear
+                  ? 'border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20 hover:text-red-200'
+                  : 'text-zinc-400 hover:text-zinc-100',
+              )}
+              aria-label={confirmClear ? 'Confirm clear screenshot cache' : 'Clear screenshot cache'}
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>{clearing ? 'Clearing...' : confirmClear ? 'Confirm?' : 'Clear Cache'}</span>
+            </Button>
+          )}
         </div>
       </div>
 
       {project !== null && (
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-          {project.local_port !== null ? (
-            <a
-              href={`http://127.0.0.1:${project.local_port}`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 transition-colors hover:bg-emerald-500/20"
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              <Globe className="h-3 w-3" />
-              <span>localhost:{project.local_port}</span>
-            </a>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-0.5 text-zinc-500">
-              <Globe className="h-3 w-3" />
-              <span>Dev server idle</span>
-            </span>
-          )}
+          {!isReadOnlyVisitor &&
+            (project.local_port !== null ? (
+              <a
+                href={`http://127.0.0.1:${project.local_port}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 transition-colors hover:bg-emerald-500/20"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <Globe className="h-3 w-3" />
+                <span>localhost:{project.local_port}</span>
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-0.5 text-zinc-500">
+                <Globe className="h-3 w-3" />
+                <span>Dev server idle</span>
+              </span>
+            ))}
 
           {project.pr_url !== null && (
             <a
