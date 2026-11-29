@@ -89,6 +89,54 @@ function buildStepCommitMessage(roleKey: string, summary: string): string {
   return `${prefix}(${scope}): ${cleanSummary}`;
 }
 
+const ACTIVE_ORDER_SECTION_REGEX =
+  /\n*## Active Owner Order \(Current Revision\)\r?\n[\s\S]*?(?:\r?\n---(?=\r?\n|$)|(?=\r?\n## |\r?\n# |$))/i;
+
+function extractLastRevisionBody(briefMarkdown: string): string | null {
+  const matches = Array.from(
+    briefMarkdown.matchAll(/## Revision Request \([^)]+\)\r?\n+([\s\S]*?)(?=\r?\n## Revision Request \([^)]+\)|$)/gi),
+  );
+  const last = matches[matches.length - 1];
+  return last?.[1]?.trim() ?? null;
+}
+
+/**
+ * Updates `BRIEF.md` on a new Revision so:
+ * 1. `## Active Owner Order (Current Revision)` always sits cleanly at the top under `# Title`,
+ * 2. Chronological `## Revision Request (...)` history is preserved at the bottom, and
+ * 3. Re-submitting text that happened to be a substring of an older revision still updates cleanly.
+ */
+export function upsertActiveOrderInBrief(
+  existingBrief: string,
+  projectTitle: string,
+  rawPrompt: string,
+  timestampIso = new Date().toISOString(),
+): string {
+  const trimmedPrompt = rawPrompt.trim();
+  if (trimmedPrompt.length === 0) {
+    return existingBrief;
+  }
+
+  const normalized = existingBrief.trimEnd();
+  const activeHeader = `## Active Owner Order (Current Revision)\n${trimmedPrompt}\n\n---`;
+
+  // Strip any previous Active Owner Order banner before rewriting it at the top
+  const withoutOldBanner = normalized.replace(ACTIVE_ORDER_SECTION_REGEX, '');
+  const lines = withoutOldBanner.split(/\r?\n/);
+  const hasH1 = lines[0]?.trimStart().startsWith('# ') ?? false;
+  const remainderAfterH1 = lines.slice(1).join('\n').replace(/^\r?\n+/, '');
+  const withTopBanner = hasH1
+    ? `${lines[0]}\n\n${activeHeader}${remainderAfterH1.length > 0 ? `\n\n${remainderAfterH1}` : ''}`
+    : `# ${projectTitle}\n\n${activeHeader}${withoutOldBanner.length > 0 ? `\n\n${withoutOldBanner}` : ''}`;
+
+  const lastRev = extractLastRevisionBody(withoutOldBanner);
+  if (lastRev === trimmedPrompt) {
+    return `${withTopBanner.trimEnd()}\n`;
+  }
+
+  return `${withTopBanner.trimEnd()}\n\n## Revision Request (${timestampIso})\n\n${trimmedPrompt}\n`;
+}
+
 function createAbortScopedModelRouter(
   modelRouter: ModelRouter,
   abortSignal: AbortSignal,
@@ -1081,12 +1129,15 @@ export class Orchestrator {
     } else {
       const existingBrief = await sandbox.readFile('BRIEF.md');
       const trimmedPrompt = initialProject.prompt.trim();
-      if (trimmedPrompt.length > 0 && !existingBrief.includes(trimmedPrompt)) {
-        const updatedBrief =
-          `${existingBrief.trimEnd()}\n\n` +
-          `## Revision Request (${new Date().toISOString()})\n\n` +
-          `${trimmedPrompt}\n`;
-        await this.hybridContext.writeContextMarkdown(sandbox, 'BRIEF.md', updatedBrief);
+      if (trimmedPrompt.length > 0) {
+        const updatedBrief = upsertActiveOrderInBrief(
+          existingBrief,
+          initialProject.title,
+          trimmedPrompt,
+        );
+        if (updatedBrief !== existingBrief) {
+          await this.hybridContext.writeContextMarkdown(sandbox, 'BRIEF.md', updatedBrief);
+        }
       }
     }
 

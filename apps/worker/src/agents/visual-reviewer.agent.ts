@@ -56,6 +56,31 @@ export interface VisualReviewerAgentOptions {
 const UNSAFE_DIRECT_NODE_PATTERN = /["'`;|&<>(){}$*?]/;
 const INLINE_NODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
 
+function summarizeDomFallbackReason(rawReason: string | undefined): string {
+  if (rawReason === undefined || rawReason.trim().length === 0) {
+    return 'Vision quota unavailable';
+  }
+  const normalized = rawReason.replace(/\s+/g, ' ').trim();
+  if (/local-first/i.test(normalized)) {
+    return 'Local-first Playwright Audit';
+  }
+  const cooldownMatch = /in cooldown \((\d+)ms/i.exec(normalized);
+  if (cooldownMatch?.[1] !== undefined) {
+    const secs = Math.max(1, Math.round(Number(cooldownMatch[1]) / 1_000));
+    return `Vision cooldown (${secs}s)`;
+  }
+  if (/503|high demand|unavailable/i.test(normalized)) {
+    return 'Gemini Vision temporarily unavailable (503)';
+  }
+  if (/429|quota|resource_exhausted/i.test(normalized)) {
+    return 'Gemini Vision quota reached';
+  }
+  if (/missing gemini_api_key/i.test(normalized)) {
+    return 'No Gemini key (Local Playwright Audit)';
+  }
+  return normalized.length > 80 ? `${normalized.slice(0, 77)}...` : normalized;
+}
+
 function parseSimpleNodeScript(scriptBody: string): ParsedStartCommand | null {
   const trimmed = scriptBody.trim();
   if (UNSAFE_DIRECT_NODE_PATTERN.test(trimmed)) {
@@ -553,9 +578,8 @@ export class VisualReviewerAgent implements AgentStepHandler {
     let summary = '';
 
     if (completion.mode === 'dom_check_queue') {
-      evaluationModeLabel = `Deterministic Playwright Layout Audit (dom_check_queue — ${
-        completion.fallbackReason ?? 'Vision quota unavailable'
-      })`;
+      const compactReason = summarizeDomFallbackReason(completion.fallbackReason);
+      evaluationModeLabel = `Deterministic Playwright Layout Audit (dom_check_queue — ${compactReason})`;
       passed = layoutAudit.passed && domEval.passed;
       reportIssuesLines = [
         ...layoutAudit.violations.map(

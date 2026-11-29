@@ -8,6 +8,7 @@ import {
   PROVIDER_SAFE_INPUT_TOKENS,
   ProviderHealthRegistry,
   estimateTokenCount,
+  inferFailureCooldownMs,
 } from '../provider-health.js';
 import { RateLimiter, type LlmProvider } from '../rate-limiter.js';
 
@@ -198,4 +199,59 @@ test('model-tier-router escalates repeat retries (escalate_retry) to healthy Clo
   });
   assert.equal(ceoFast.candidates[0]?.provider, 'groq');
   assert.ok(ceoFast.candidates[0]?.reason.includes('ceo_fast_track_healthy_provider'));
+});
+
+test('model-tier-router supports local_first mode and inferFailureCooldownMs differentiates daily vs transient cloud failures', () => {
+  const health = new ProviderHealthRegistry();
+  const configured = new Set<LlmProvider>(['gemini', 'groq', 'ollama']);
+
+  for (const purpose of ['planning', 'coding', 'review', 'escalate_retry'] as const) {
+    const res = resolveModelCandidates({
+      roleKey: purpose === 'planning' ? 'ceo_manager' : 'frontend_dev',
+      executionPurpose: purpose,
+      primaryCandidate: DEFAULTS.gemini!,
+      fallbackCandidate: DEFAULTS.groq!,
+      providerDefaults: DEFAULTS,
+      configuredProviders: configured,
+      health,
+      estimatedTokens: 2_000,
+      tieringMode: 'local_first',
+    });
+    assert.equal(res.candidates[0]?.provider, 'ollama');
+    assert.equal(res.candidates[0]?.reason, 'local_first_ollama');
+  }
+
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 429,
+      isRateLimit: true,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: false,
+      message: 'Quota exceeded for metric: GenerateRequestsPerDay free tier',
+    }),
+    600_000,
+  );
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 502,
+      isRateLimit: false,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: false,
+      message: 'Bad Gateway',
+    }),
+    45_000,
+  );
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 403,
+      isRateLimit: false,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: true,
+      message: 'Forbidden',
+    }),
+    300_000,
+  );
 });

@@ -19,8 +19,54 @@ const DEFAULT_BASE_COOLDOWN_MS: Readonly<Record<LlmProvider, number>> = {
   ollama: 15_000,
 };
 
-const MAX_EXPONENTIAL_COOLDOWN_MS = 180_000;
+const MAX_STANDARD_BACKOFF_COOLDOWN_MS = 180_000;
+const DAILY_QUOTA_COOLDOWN_MS = 600_000;
+const MAX_QUOTA_COOLDOWN_MS = 600_000;
+const TRANSIENT_FAILURE_COOLDOWN_MS = 45_000;
+const AUTH_FAILURE_COOLDOWN_MS = 300_000;
 const CHARS_PER_ESTIMATED_TOKEN = 3.8;
+const DAILY_QUOTA_ERROR_PATTERN =
+  /(per[ _-]?day|daily|requests per day|\brpd\b|generaterequestsperday|free[_ ]tier.*limit:\s*0)/i;
+
+export function isDailyQuotaExhaustedMessage(message: string): boolean {
+  return DAILY_QUOTA_ERROR_PATTERN.test(message);
+}
+
+/**
+ * Computes an appropriate cooldown duration for failing Cloud providers so consecutive
+ * pipeline steps shift immediately to healthy alternatives (e.g., Local Ollama)
+ * instead of stalling repeatedly on an exhausted or overloaded endpoint.
+ */
+export function inferFailureCooldownMs(error: {
+  readonly statusCode?: number;
+  readonly isRateLimit: boolean;
+  readonly retryAfterMs?: number;
+  readonly isTimeout: boolean;
+  readonly isNetworkError: boolean;
+  readonly isAuthError: boolean;
+  readonly message: string;
+}): number | undefined {
+  if (error.isRateLimit) {
+    if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
+      return Math.min(error.retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
+    }
+    if (isDailyQuotaExhaustedMessage(error.message)) {
+      return DAILY_QUOTA_COOLDOWN_MS;
+    }
+    return undefined;
+  }
+  if (error.isAuthError) {
+    return AUTH_FAILURE_COOLDOWN_MS;
+  }
+  if (
+    error.isTimeout ||
+    error.isNetworkError ||
+    (error.statusCode !== undefined && error.statusCode >= 500)
+  ) {
+    return TRANSIENT_FAILURE_COOLDOWN_MS;
+  }
+  return undefined;
+}
 
 export interface ProviderHealthSnapshot {
   readonly provider: LlmProvider;
@@ -104,10 +150,10 @@ export class ProviderHealthRegistry {
     const backoffMultiplier = Math.min(4, 2 ** Math.max(0, rec.consecutive429s - 1));
     const computedDurationMs =
       options.retryAfterMs !== undefined && options.retryAfterMs > 0
-        ? Math.min(options.retryAfterMs, MAX_EXPONENTIAL_COOLDOWN_MS)
+        ? Math.min(options.retryAfterMs, MAX_QUOTA_COOLDOWN_MS)
         : Math.min(
             DEFAULT_BASE_COOLDOWN_MS[provider] * backoffMultiplier,
-            MAX_EXPONENTIAL_COOLDOWN_MS,
+            MAX_STANDARD_BACKOFF_COOLDOWN_MS,
           );
 
     const until = this.now() + computedDurationMs;

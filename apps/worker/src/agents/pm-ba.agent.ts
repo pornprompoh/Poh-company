@@ -9,6 +9,7 @@ import {
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
 } from './tool-guard.js';
@@ -29,6 +30,11 @@ export class PmBaAgent implements AgentStepHandler {
       : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Produce or update SPEC.md and TASKS.md specifically for this Latest Owner Request (treat older BRIEF.md revision history as context only).',
+      ),
+      '',
       `Project: ${context.project.title}`,
       '',
       '### BRIEF.md',

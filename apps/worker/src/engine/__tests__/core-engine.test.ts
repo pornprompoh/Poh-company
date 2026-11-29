@@ -30,6 +30,7 @@ import {
 } from '../hybrid-context.js';
 import {
   Orchestrator,
+  upsertActiveOrderInBrief,
   type AgentStepHandler,
   type OrchestratorStore,
   type ProjectStatusPatch,
@@ -1239,5 +1240,83 @@ describe('Phase 2 Step 2.3 — Core Engine & Guardrails', () => {
     await orchestrator.stop();
     assert.equal(attempts, 2);
     assert.equal(projectState.status, 'done');
+  });
+
+  it('upsertActiveOrderInBrief updates top banner across multiple revisions and preserves history even on substring repeats', () => {
+    const rev1 = upsertActiveOrderInBrief(
+      '# Love Mook\n\nInitial version prompt.\n',
+      'Love Mook',
+      'Add POH badge and footer note.',
+      '2026-11-30T00:01:00.000Z',
+    );
+    assert.ok(rev1.includes('## Active Owner Order (Current Revision)\nAdd POH badge and footer note.'));
+    assert.ok(rev1.includes('Initial version prompt.'));
+    assert.ok(rev1.includes('## Revision Request (2026-11-30T00:01:00.000Z)'));
+
+    // Second revision is a strict substring ("POH badge") of rev1; must STILL replace active banner and append rev2
+    const rev2 = upsertActiveOrderInBrief(
+      rev1,
+      'Love Mook',
+      'POH badge',
+      '2026-11-30T00:02:00.000Z',
+    );
+    assert.ok(rev2.includes('## Active Owner Order (Current Revision)\nPOH badge\n\n---'));
+    assert.ok(!rev2.includes('## Active Owner Order (Current Revision)\nAdd POH badge and footer note.'));
+    assert.ok(rev2.includes('Initial version prompt.'));
+    assert.ok(rev2.includes('## Revision Request (2026-11-30T00:01:00.000Z)'));
+    assert.ok(rev2.includes('## Revision Request (2026-11-30T00:02:00.000Z)\n\nPOH badge'));
+
+    // Re-submitting identical last revision does not duplicate the last ## Revision Request block
+    const rev2Repeat = upsertActiveOrderInBrief(
+      rev2,
+      'Love Mook',
+      'POH badge',
+      '2026-11-30T00:03:00.000Z',
+    );
+    assert.ok(!rev2Repeat.includes('2026-11-30T00:03:00.000Z'));
+  });
+
+  it('HybridContextService.readRelevantMarkdown keeps head active order and tail newest revision under maxCharsPerFile truncation', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'brief-head-tail-test',
+    });
+    await sandbox.ensureProjectDir();
+
+    const longMiddle = Array.from({ length: 40 }, (_, i) => `- Historical task line ${i + 1} `.repeat(3)).join('\n');
+    const fullBrief = [
+      '# Long Project',
+      '',
+      '## Active Owner Order (Current Revision)',
+      'FINAL_LATEST_ORDER_TOKEN: Update hero CTA and add POH box.',
+      '',
+      '---',
+      '',
+      longMiddle,
+      '',
+      '## Revision Request (2026-11-30T00:10:00.000Z)',
+      '',
+      'TAIL_NEWEST_REVISION_TOKEN: Update hero CTA and add POH box.',
+    ].join('\n');
+    await sandbox.writeMarkdown('BRIEF.md', fullBrief);
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+
+    const docs = await hybridContext.readRelevantMarkdown(sandbox, ['BRIEF.md'], 650);
+    const truncated = docs['BRIEF.md'] ?? '';
+    assert.ok(truncated.length <= 650);
+    assert.ok(truncated.includes('FINAL_LATEST_ORDER_TOKEN'));
+    assert.ok(truncated.includes('TAIL_NEWEST_REVISION_TOKEN'));
+    assert.ok(truncated.includes('...[older middle truncated]...'));
   });
 });

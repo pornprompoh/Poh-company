@@ -213,6 +213,16 @@ export function getRoleMasteryProfile(roleKey: string): RoleMasteryProfile | nul
   return isAgentRoleKey(roleKey) ? ROLE_MASTERY_PROFILES[roleKey] : null;
 }
 
+const OUTPUT_LANGUAGE_RULE =
+  'Output Language Rule: Respond in English or Thai ONLY (match the Owner prompt or use clear English technical summaries). NEVER output Chinese characters or switch unexpectedly to another language.';
+
+function appendOutputLanguageRule(promptText: string): string {
+  if (promptText.includes('Output Language Rule:')) {
+    return promptText;
+  }
+  return promptText.length > 0 ? `${promptText}\n\n${OUTPUT_LANGUAGE_RULE}` : OUTPUT_LANGUAGE_RULE;
+}
+
 /**
  * Composes the final LLM system prompt by combining the agent's persisted
  * persona/instructions with its dedicated Grandmaster Domain Mastery Doctrine
@@ -230,14 +240,14 @@ export function composeSpecialistSystemPrompt(
   }
 
   if (trimmedBase.includes('GRANDMASTER ROLE DOCTRINE:')) {
-    return trimmedBase;
+    return appendOutputLanguageRule(trimmedBase);
   }
 
   const artifactHint = buildArtifactDirectoryHint(roleKey);
 
   if (trimmedBase.length === 0) {
-    return `${profile.masteryDoctrine}\n\n${artifactHint}`;
+    return appendOutputLanguageRule(`${profile.masteryDoctrine}\n\n${artifactHint}`);
   }
 
-  return `${trimmedBase}\n\n${profile.masteryDoctrine}\n\n${artifactHint}`;
+  return appendOutputLanguageRule(`${trimmedBase}\n\n${profile.masteryDoctrine}\n\n${artifactHint}`);
 }

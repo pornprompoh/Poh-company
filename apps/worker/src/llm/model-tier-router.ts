@@ -4,7 +4,7 @@ import {
 } from './provider-health.js';
 import type { LlmProvider } from './rate-limiter.js';
 
-export type ModelTieringMode = 'auto' | 'strict_agent_config';
+export type ModelTieringMode = 'auto' | 'local_first' | 'strict_agent_config';
 export type ExecutionPurpose =
   | 'planning'
   | 'coding'
@@ -120,14 +120,18 @@ export function resolveModelCandidates(
       : []),
   ];
 
-  // In auto mode, also append other configured providers as graceful fallbacks
-  if (tieringMode === 'auto') {
+  // In auto or local_first mode, also append other configured providers as graceful fallbacks
+  if (tieringMode === 'auto' || tieringMode === 'local_first') {
     const extraOrder: readonly LlmProvider[] =
-      executionPurpose === 'inner_fix'
-        ? ['ollama', 'groq', 'gemini']
-        : executionPurpose === 'vision'
-          ? ['gemini']
-          : ['gemini', 'groq', 'ollama'];
+      tieringMode === 'local_first'
+        ? executionPurpose === 'vision'
+          ? ['ollama', 'gemini']
+          : ['ollama', 'groq', 'gemini']
+        : executionPurpose === 'inner_fix'
+          ? ['ollama', 'groq', 'gemini']
+          : executionPurpose === 'vision'
+            ? ['gemini']
+            : ['gemini', 'groq', 'ollama'];
     for (const provider of extraOrder) {
       if (!configuredProviders.has(provider)) {
         continue;
@@ -189,7 +193,15 @@ export function resolveModelCandidates(
         ? 'agent_fallback'
         : 'configured_fallback';
 
-    if (executionPurpose === 'escalate_retry') {
+    if (tieringMode === 'local_first' && executionPurpose !== 'vision') {
+      if (spec.provider === 'ollama') {
+        tierRank = 0;
+        reason = 'local_first_ollama';
+      } else {
+        tierRank = 20 + originalIdx;
+        reason = spec.isAgentPrimary ? 'local_first_cloud_fallback' : 'configured_cloud_fallback';
+      }
+    } else if (executionPurpose === 'escalate_retry') {
       // Escalate repeat failures to the strongest healthy Cloud model before local 7B Ollama
       if (spec.provider === 'ollama') {
         tierRank = 8;
@@ -213,11 +225,19 @@ export function resolveModelCandidates(
       tierRank = 4;
     }
 
-    if (roleKey === 'ceo_manager' && !spec.isAgentPrimary && !inCooldown) {
+    if (roleKey === 'ceo_manager' && !spec.isAgentPrimary && !inCooldown && tieringMode !== 'local_first') {
       const primaryCooldownMs = health.getRemainingCooldownMs(primaryCandidate.provider);
       if (primaryCooldownMs > 0) {
         reason = `ceo_fast_track_healthy_provider(skip_${primaryCandidate.provider})`;
       }
+    } else if (
+      tieringMode === 'auto' &&
+      spec.provider === 'ollama' &&
+      !inCooldown &&
+      primaryCandidate.provider !== 'ollama' &&
+      health.getRemainingCooldownMs(primaryCandidate.provider) > 0
+    ) {
+      reason = `cloud_cooldown_local_ollama(skip_${primaryCandidate.provider})`;
     }
 
     if (exceedsSafeTpm) {

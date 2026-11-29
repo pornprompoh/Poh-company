@@ -23,6 +23,18 @@ const CEO_CONTEXT_FILES = [
 
 type CeoAction = 'route_next' | 'retry' | 'pause' | 'complete';
 
+const VERIFICATION_OR_RELEASE_NODES = new Set([
+  'qa_engineer',
+  'visual_reviewer',
+  'devops_release',
+]);
+
+const EXPLICIT_CHECK_ONLY_PROMPT_PATTERN =
+  /(?:ไม่ต้องแก้โค้ด|ข้ามไปที่\s*node\s*(?:qa_engineer|visual_reviewer|devops_release)|skip\s+(?:dev|frontend|backend|coding)|แค่ตรวจ(?:สอบ)?|verify\s+only|audit\s+only|check\s+only)/i;
+
+const BACKEND_PLANNING_HINT_PATTERN =
+  /(?:\bapi\b|\/api\/|endpoint|database|\bsql\b|migration|backend|server\.mjs|sqlite|postgresql)/i;
+
 export interface CeoManagerAgentOptions {
   readonly maxRetries?: number;
 }
@@ -82,15 +94,24 @@ export class CeoManagerAgent implements AgentStepHandler {
 
     const hasSpecOrPackage =
       (await context.sandbox.exists('SPEC.md')) || (await context.sandbox.exists('package.json'));
+    const explicitCheckOnly = EXPLICIT_CHECK_ONLY_PROMPT_PATTERN.test(context.project.prompt);
+    const isFreshOwnerEntry = context.stepIndex === 1 && context.project.retry_count === 0;
     const isFastTrackSimple =
       !hasSpecOrPackage &&
       !context.project.prompt.includes('## Revision Request') &&
       context.project.retry_count === 0 &&
       context.project.prompt.trim().length < 400;
 
+    // CRITICAL: On a fresh run/revision starting at CEO (retry_count=0, stepIndex=1),
+    // never load stale QA_REPORT.md / VISUAL_REPORT.md from a previous run unless the Owner explicitly requested check-only.
+    const ceoContextFilesToRead =
+      isFastTrackSimple || (isFreshOwnerEntry && !explicitCheckOnly)
+        ? (['BRIEF.md', 'HANDOFF.md'] as const)
+        : CEO_CONTEXT_FILES;
+
     const mdContext = await context.hybridContext.readRelevantMarkdown(
       context.sandbox,
-      isFastTrackSimple ? ['BRIEF.md', 'HANDOFF.md'] : CEO_CONTEXT_FILES,
+      ceoContextFilesToRead,
     );
 
     const isRevisionMode =
@@ -104,12 +125,19 @@ export class CeoManagerAgent implements AgentStepHandler {
     const defaultNextNode = availableNodeIds.includes('pm_ba')
       ? 'pm_ba'
       : availableNodeIds.find((id) => id !== context.node.id);
+    const planningAndDevNodes = availableNodeIds.filter(
+      (id) => id !== context.node.id && (explicitCheckOnly || !VERIFICATION_OR_RELEASE_NODES.has(id)),
+    );
 
     const contextSummaryBlock = Object.entries(mdContext)
       .map(([fileName, content]) => `### ${fileName}\n${content}`)
       .join('\n\n');
 
     const userPrompt = [
+      '=== LATEST OWNER REQUEST (HIGHEST PRIORITY — ROUTE TO FULFILL THIS EXACT ORDER) ===',
+      context.project.prompt.trim(),
+      '==================================================================================',
+      '',
       `Project: ${context.project.title} (slug: ${context.project.slug})`,
       `Mode: ${
         isRevisionMode
@@ -119,7 +147,7 @@ export class CeoManagerAgent implements AgentStepHandler {
             : 'NEW PROJECT'
       }`,
       `Status: ${context.project.status} | Retry Count: ${context.project.retry_count}/${this.maxRetries}`,
-      `Available workflow nodes: ${availableNodeIds.join(', ')}`,
+      `Allowed nextNodeId targets: ${planningAndDevNodes.join(', ') || availableNodeIds.join(', ')}`,
       '',
       'Current Markdown Context:',
       contextSummaryBlock || '(no markdown files yet)',
@@ -127,11 +155,11 @@ export class CeoManagerAgent implements AgentStepHandler {
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "action": "route_next" | "retry" | "pause" | "complete",',
-      '  "nextNodeId": "<node id from available workflow nodes>",',
-      '  "summary": "<concise 1-2 sentence Thai/English summary for project_messages>",',
-      '  "handoffNotes": "<concise markdown handoff directives for the next agent>"',
+      '  "nextNodeId": "<node id from Allowed nextNodeId targets>",',
+      '  "summary": "<concise 1-2 sentence Thai/English delegation summary — state what team will do next; NEVER claim code was already edited>",',
+      '  "handoffNotes": "<concise markdown directives referencing the EXACT Latest Owner Request>"',
       '}',
-      `Rules: Never exceed ${this.maxRetries} retries (return "pause" if stuck). Do not write application code.`,
+      `Rules: Never exceed ${this.maxRetries} retries (return "pause" if stuck). Do not write application code. NEVER claim edits are completed unless engineers ran after this request. NEVER route directly to qa_engineer/visual_reviewer/devops_release on a code/UI revision unless explicitly told to skip dev.`,
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.ceo_manager;
@@ -177,16 +205,43 @@ export class CeoManagerAgent implements AgentStepHandler {
     let action = parseCeoAction(rawAction);
 
     const requestedNextNode = parsed !== null ? readNonEmptyString(parsed, 'nextNodeId') : undefined;
-    const validNextNodeId =
+    let validNextNodeId =
       requestedNextNode !== undefined &&
       requestedNextNode !== context.node.id &&
       availableNodeIds.includes(requestedNextNode)
         ? requestedNextNode
         : defaultNextNode;
 
+    // Hard Anti-Skip Guard:
+    // On a fresh run or Revision Request (retry_count=0) that isn't explicitly verify-only,
+    // NEVER allow CEO / Manager to bypass implementation engineers directly to QA / Visual / DevOps.
+    let overrodePrematureRoute = false;
+    if (
+      validNextNodeId !== undefined &&
+      VERIFICATION_OR_RELEASE_NODES.has(validNextNodeId) &&
+      context.project.retry_count === 0 &&
+      !explicitCheckOnly
+    ) {
+      const wantsBackendPlanning = BACKEND_PLANNING_HINT_PATTERN.test(context.project.prompt);
+      const safeEngineeringTarget =
+        hasSpecOrPackage && !wantsBackendPlanning && availableNodeIds.includes('frontend_dev')
+          ? 'frontend_dev'
+          : (defaultNextNode ??
+            (availableNodeIds.includes('frontend_dev') ? 'frontend_dev' : validNextNodeId));
+      if (safeEngineeringTarget !== validNextNodeId) {
+        console.warn(
+          `[ceo-manager] Overrode premature route "${validNextNodeId}" -> "${safeEngineeringTarget}" so engineers implement "${context.project.prompt.slice(0, 60)}".`,
+        );
+        validNextNodeId = safeEngineeringTarget;
+        overrodePrematureRoute = true;
+      }
+    }
+
+    const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
     const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
-      `CEO / Manager routed "${context.project.title}" (${isRevisionMode ? 'revision' : 'new'}) to ${validNextNodeId ?? 'next step'}.`;
+      overrodePrematureRoute || rawSummary === undefined
+        ? `Routing "${context.project.prompt.trim().slice(0, 100)}" to ${validNextNodeId ?? 'next step'} for implementation.`
+        : rawSummary;
 
     const handoffNotes =
       (parsed !== null ? readNonEmptyString(parsed, 'handoffNotes') : undefined) ??

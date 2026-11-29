@@ -9,6 +9,23 @@ export type DerivedWorkspaceToolKey =
 export const SURGICAL_EDIT_PROMPT_GUIDANCE =
   'Surgical Edit Rule: Prefer "patches" (patch_file search-and-replace with 2-3 surrounding lines) when modifying existing files; use "files" (write_file) only when creating new files or rewriting small configs.';
 
+/**
+ * Formats the authoritative current Owner prompt block placed at the very top of agent prompts
+ * so older `BRIEF.md` revision entries or stale QA reports never override the newest command.
+ */
+export function formatLatestOwnerRequestBlock(prompt: string, directive?: string): string {
+  const trimmed = prompt.trim();
+  const lines = [
+    '=== LATEST OWNER REQUEST (HIGHEST PRIORITY — SUPERSEDES OLDER REVISIONS) ===',
+    trimmed.length > 0 ? trimmed : '(empty prompt)',
+  ];
+  if (directive !== undefined && directive.trim().length > 0) {
+    lines.push(`Directive: ${directive.trim()}`);
+  }
+  lines.push('===========================================================================');
+  return lines.join('\n');
+}
+
 export class AgentPermissionError extends Error {
   public readonly roleKey: string;
   public readonly requestedTool: DerivedWorkspaceToolKey;

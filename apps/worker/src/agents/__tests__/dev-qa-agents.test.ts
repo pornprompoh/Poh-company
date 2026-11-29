@@ -593,4 +593,120 @@ describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
     assert.equal(result.decision, 'next');
     assert.equal(result.nextNodeId, 'visual_reviewer');
   });
+
+  it('FrontendDevAgent and BackendDevAgent inject LATEST OWNER REQUEST at highest priority above older BRIEF.md revisions', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'dev-latest-order-priority',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown(
+      'BRIEF.md',
+      [
+        '# Demo App',
+        '',
+        '## Active Owner Order (Current Revision)',
+        'ACTIVE_ORDER_XYZ: Add POH footer badge.',
+        '',
+        '---',
+        '',
+        'Initial brief.',
+        '',
+        '## Revision Request (2026-11-28T00:00:00Z)',
+        '',
+        'HISTORICAL_OLD_ORDER_ABC: Change background to purple.',
+      ].join('\n'),
+    );
+    await sandbox.writeFile('index.html', '<h1>Hi</h1>\n');
+
+    let feCaptured = '';
+    await new FrontendDevAgent().execute({
+      project: {
+        id: 'proj-fe-priority',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'dev-latest-order-priority',
+        title: 'Demo App',
+        prompt: 'ACTIVE_ORDER_XYZ: Add POH footer badge.',
+        status: 'running',
+        current_node_id: 'frontend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Added POH footer badge.',
+          files: [{ path: 'index.html', content: '<h1>Hi</h1><footer>POH</footer>\n' }],
+        }),
+        (body) => {
+          feCaptured = body;
+        },
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const feOrderIdx = feCaptured.indexOf('LATEST OWNER REQUEST');
+    const feOldRevIdx = feCaptured.indexOf('HISTORICAL_OLD_ORDER_ABC');
+    assert.ok(feOrderIdx >= 0);
+    assert.ok(feOldRevIdx > feOrderIdx);
+    assert.ok(feCaptured.includes('ACTIVE_ORDER_XYZ: Add POH footer badge.'));
+
+    let beCaptured = '';
+    await new BackendDevAgent().execute({
+      project: {
+        id: 'proj-be-priority',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'dev-latest-order-priority',
+        title: 'Demo App',
+        prompt: 'ACTIVE_BACKEND_ORDER_XYZ: Expose /api/poh endpoint.',
+        status: 'running',
+        current_node_id: 'backend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[2]!,
+      agent: BACKEND_AGENT,
+      roleKey: 'backend_dev',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Added /api/poh endpoint.',
+          files: [],
+          requiresBackend: false,
+        }),
+        (body) => {
+          beCaptured = body;
+        },
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const beOrderIdx = beCaptured.indexOf('LATEST OWNER REQUEST');
+    const beOldRevIdx = beCaptured.indexOf('HISTORICAL_OLD_ORDER_ABC');
+    assert.ok(beOrderIdx >= 0);
+    assert.ok(beOldRevIdx > beOrderIdx);
+    assert.ok(beCaptured.includes('ACTIVE_BACKEND_ORDER_XYZ: Expose /api/poh endpoint.'));
+  });
 });

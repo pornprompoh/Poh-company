@@ -40,10 +40,18 @@ describe('Grandmaster Role-Mastery Specialist Playbooks', () => {
     assert.ok(composed.startsWith('Custom backend persona.'));
     assert.ok(composed.includes('STAFF BACKEND & API SYSTEMS ENGINEER'));
     assert.ok(composed.includes('createAppServer()'));
+    assert.ok(composed.includes('Output Language Rule:'));
+    assert.ok(composed.includes('NEVER output Chinese'));
+
+    // DB-seeded prompts that already contain GRANDMASTER ROLE DOCTRINE still receive Output Language Rule once
+    const seededWithoutLang = 'Custom.\n\n## GRANDMASTER ROLE DOCTRINE: CEO';
+    const withLang = composeSpecialistSystemPrompt('ceo_manager', seededWithoutLang);
+    assert.ok(withLang.includes('Output Language Rule:'));
 
     // Calling again on already-composed prompt must be idempotent
     const recomposed = composeSpecialistSystemPrompt('backend_dev', composed);
     assert.equal(recomposed, composed);
+    assert.equal(composeSpecialistSystemPrompt('ceo_manager', withLang), withLang);
 
     // Unknown custom role keys pass through unchanged
     assert.equal(

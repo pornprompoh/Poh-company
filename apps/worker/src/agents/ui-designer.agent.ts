@@ -14,6 +14,7 @@ import {
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
 } from './tool-guard.js';
@@ -59,6 +60,11 @@ export class UiDesignerAgent implements AgentStepHandler {
       : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Design or update DESIGN.md and DESIGN_TOKENS.json specifically to fulfill this Latest Owner Request.',
+      ),
+      '',
       `Project: ${context.project.title}`,
       '',
       '### BRIEF.md',

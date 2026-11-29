@@ -12,6 +12,7 @@ import {
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
 } from './tool-guard.js';
@@ -128,7 +129,13 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Summarize ONLY verified work present in Recent Commits, FRONTEND_HANDOFF.md, BACKEND_HANDOFF.md, QA_REPORT.md, and VISUAL_REPORT.md. NEVER claim unimplemented features from the prompt or old reports were added if commits/handoffs show no matching change.',
+      ),
+      '',
       `Project: ${context.project.title} (branch: ${branchName})`,
+      `Final Step Commit: committed=${String(finalCommit.committed)}, filesChanged=${finalCommit.filesChanged}`,
       '',
       'Recent Commits:',
       commitsBlock || '(none)',

@@ -25,6 +25,7 @@ import {
   SURGICAL_EDIT_PROMPT_GUIDANCE,
   assertAgentToolAllowed,
   assertDerivedToolAllowed,
+  formatLatestOwnerRequestBlock,
   isRecord,
   parseStructuredCodePatch,
 } from './tool-guard.js';
@@ -190,6 +191,15 @@ export class BackendDevAgent implements AgentStepHandler {
     const budgetedContext = assembleBudgetedContext({
       taskAndErrors: [
         ...(retryDecision !== undefined ? [retryDecision.focusedRetryPrompt, ''] : []),
+        formatLatestOwnerRequestBlock(
+          context.project.prompt,
+          retryDecision !== undefined
+            ? 'Fix ONLY the blocking errors listed above while preserving this Latest Owner Request.'
+            : isFixOrRevision
+              ? 'Implement this exact Latest Owner Request completely in the backend. Treat older QA PASS reports as historical only.'
+              : 'Implement this Latest Owner Request completely in the backend.',
+        ),
+        '',
         `Project: ${context.project.title}`,
         `Mode: ${
           retryDecision !== undefined

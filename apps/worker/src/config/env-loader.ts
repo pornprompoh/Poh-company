@@ -258,11 +258,11 @@ function parseModelTieringMode(rawValue: string | undefined): ModelTieringMode {
     return DEFAULT_MODEL_TIERING_MODE;
   }
   const normalized = rawValue.trim().toLowerCase();
-  if (normalized === 'auto' || normalized === 'strict_agent_config') {
+  if (normalized === 'auto' || normalized === 'local_first' || normalized === 'strict_agent_config') {
     return normalized;
   }
   throw new Error(
-    `Invalid environment variable MODEL_TIERING_MODE="${rawValue}". Expected "auto" or "strict_agent_config".`,
+    `Invalid environment variable MODEL_TIERING_MODE="${rawValue}". Expected "auto", "local_first", or "strict_agent_config".`,
   );
 }
 

@@ -14,6 +14,7 @@ import {
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
 } from './tool-guard.js';
@@ -57,6 +58,11 @@ export class ArchitectAgent implements AgentStepHandler {
         : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Design or update ARCHITECTURE.md, SQL migrations, and API contracts specifically for this Latest Owner Request.',
+      ),
+      '',
       `Project: ${context.project.title}`,
       '',
       '### BRIEF.md',
