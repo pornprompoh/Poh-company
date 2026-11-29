@@ -11,6 +11,15 @@ import {
 import { normalizeErrorFingerprint } from '../agents/self-heal-helper.js';
 import { buildRepoMap } from '../context/repo-map-builder.js';
 import { buildCompactContractContext } from '../contracts/contract-loader.js';
+import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
+import { retrieveLessonsForRole } from '../memory/memory-retriever.js';
+import { recordLessons, resolveMemoryRootDir } from '../memory/memory-store.js';
+import { selectSkillsForRole } from '../skills/skill-loader.js';
+import {
+  detectWorkspaceStack,
+  extractTriggerKeywords,
+  type StackTag,
+} from '../skills/stack-detector.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -108,6 +117,10 @@ export interface AgentStepContext {
   readonly sandbox: FileSandboxTool;
   readonly repoMap?: string;
   readonly contractContext?: string;
+  readonly roleSkills?: string;
+  readonly lessonsLearned?: string;
+  readonly detectedStacks?: readonly StackTag[];
+  readonly memoryRootDir?: string;
   readonly terminalWhitelist: TerminalWhitelistTool;
   readonly hybridContext: HybridContextService;
   readonly modelRouter: ModelRouter;
@@ -163,6 +176,8 @@ export interface OrchestratorOptions {
   readonly workerId: string;
   readonly workspaceRoot: string;
   readonly workspaceLayout?: WorkspaceLayout;
+  readonly memoryRootDir?: string;
+  readonly skillsDir?: string;
   readonly hybridContext: HybridContextService;
   readonly pauseController: PauseController;
   readonly modelRouter: ModelRouter;
@@ -711,6 +726,8 @@ export class Orchestrator {
   private readonly pollIntervalMs: number;
   private readonly maxRetries: number;
   private readonly defaultStepHandler: AgentStepHandler;
+  private readonly memoryRootDir: string;
+  private readonly skillsDir?: string;
   private readonly agentHandlers = new Map<string, AgentStepHandler>();
 
   private isStarted = false;
@@ -740,6 +757,8 @@ export class Orchestrator {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.maxRetries = clampLoopRetries(options.maxRetries);
     this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
+    this.memoryRootDir = options.memoryRootDir ?? resolveMemoryRootDir(options.workspaceRoot);
+    this.skillsDir = options.skillsDir;
 
     if (options.store !== undefined) {
       this.store = options.store;
@@ -1059,6 +1078,14 @@ export class Orchestrator {
     const retryCountByGateNode = new Map<string, number>();
     const lastRetrySignatureByGateNode = new Map<string, string>();
     const consecutiveSameErrorByGateNode = new Map<string, number>();
+    const pendingRetryFeedbackByRole = new Map<
+      string,
+      {
+        readonly sourceRole: string;
+        readonly feedback: string;
+        readonly stackTags: readonly StackTag[];
+      }
+    >();
     let activeRetryOwnerNodeId: string | null = null;
     let totalRetriesInRun = 0;
 
@@ -1104,6 +1131,44 @@ export class Orchestrator {
       const contractContext = CONTRACT_CONTEXT_ROLES.has(roleKey)
         ? await buildCompactContractContext(sandbox, roleKey)
         : undefined;
+
+      const stackDetection = await detectWorkspaceStack(sandbox);
+      const pendingRetryForRole = pendingRetryFeedbackByRole.get(roleKey);
+      const triggerKeywords = extractTriggerKeywords([
+        project.title,
+        project.prompt,
+        pendingRetryForRole?.feedback,
+      ]);
+      const skillSelection = await selectSkillsForRole({
+        roleKey,
+        detectedStacks: stackDetection.stacks,
+        triggerKeywords,
+        ...(this.skillsDir !== undefined ? { skillsDir: this.skillsDir } : {}),
+      });
+      if (skillSelection.selected.length > 0) {
+        console.info(
+          `[skills] ${roleKey} loaded [${skillSelection.selected.map((s) => s.id).join(', ')}] (stacks: ${stackDetection.stacks.join(', ') || 'none'})`,
+        );
+      }
+
+      let lessonsLearnedMarkdown = '';
+      try {
+        const retrieved = await retrieveLessonsForRole({
+          memoryRootDir: this.memoryRootDir,
+          companySlug: company.slug,
+          roleKey,
+          stackTags: stackDetection.stacks,
+          promptText: project.prompt,
+          ...(pendingRetryForRole !== undefined
+            ? { retryFeedback: pendingRetryForRole.feedback }
+            : {}),
+        });
+        lessonsLearnedMarkdown = retrieved.markdown;
+      } catch (memoryErr: unknown) {
+        const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+        console.warn(`[memory] Non-fatal lesson retrieval warning: ${reason}`);
+      }
+
       let outcome: AgentStepResult;
       try {
         outcome = await handler.execute({
@@ -1118,6 +1183,10 @@ export class Orchestrator {
           ...(contractContext !== undefined && contractContext.length > 0
             ? { contractContext }
             : {}),
+          ...(skillSelection.markdown.length > 0 ? { roleSkills: skillSelection.markdown } : {}),
+          ...(lessonsLearnedMarkdown.length > 0 ? { lessonsLearned: lessonsLearnedMarkdown } : {}),
+          detectedStacks: stackDetection.stacks,
+          memoryRootDir: this.memoryRootDir,
           terminalWhitelist,
           hybridContext: this.hybridContext,
           modelRouter: scopedModelRouter,
@@ -1257,6 +1326,42 @@ export class Orchestrator {
           project = { ...project, retry_count: 0 };
           await this.updateProjectStatus(project.id, { retry_count: 0 });
         }
+
+        // Record resolved retry lessons into Episodic Memory now that the fix passed this gate
+        for (const [recoveredRole, pending] of Array.from(pendingRetryFeedbackByRole.entries())) {
+          if (pending.sourceRole !== roleKey) {
+            continue;
+          }
+          pendingRetryFeedbackByRole.delete(recoveredRole);
+          try {
+            const drafts = extractLessonsDeterministically({
+              roleKey: recoveredRole,
+              stackTags: pending.stackTags,
+              retrySourceRole: pending.sourceRole,
+              retryFeedback: pending.feedback,
+            });
+            if (drafts.length > 0) {
+              const rec = await recordLessons({
+                memoryRootDir: this.memoryRootDir,
+                companySlug: company.slug,
+                drafts,
+              });
+              console.info(
+                `[memory] recorded ${drafts.length} lesson(s) for ${recoveredRole} (recovered from ${roleKey}; total=${rec.totalLessons})`,
+              );
+              await this.hybridContext.writeRawLog(sandbox, {
+                projectId: project.id,
+                nodeId: currentNode.id,
+                roleKey: recoveredRole,
+                event: 'memory_lesson_recorded',
+                note: `Recorded ${drafts.length} lesson(s) after passing ${roleKey} (added=${rec.addedCount}, updated=${rec.updatedCount}).`,
+              });
+            }
+          } catch (memoryErr: unknown) {
+            const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+            console.warn(`[memory] Non-fatal retry-recovery lesson warning: ${reason}`);
+          }
+        }
       }
 
       if (outcome.decision === 'retry') {
@@ -1354,6 +1459,14 @@ export class Orchestrator {
         nextNode !== null && typeof nextNode.data.role_key === 'string'
           ? nextNode.data.role_key
           : nextNode?.id;
+
+      if (outcome.decision === 'retry' && nextRoleKey !== undefined) {
+        pendingRetryFeedbackByRole.set(nextRoleKey, {
+          sourceRole: roleKey,
+          feedback: outcome.summary,
+          stackTags: stackDetection.stacks,
+        });
+      }
       const nextAgent =
         nextNode !== null && typeof nextNode.data.agent_id === 'string'
           ? (agentById.get(nextNode.data.agent_id) ??

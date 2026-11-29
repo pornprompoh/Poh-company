@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { retrieveLessonsForRole } from '../../memory/memory-retriever.js';
+import { resolveMemoryRootDir } from '../../memory/memory-store.js';
 import { FileSandboxTool } from '../../tools/file-sandbox.tool.js';
 import { patchFileInSandbox } from '../../tools/patch-file-tool.js';
 import { runDevSelfCorrectionLoop } from '../dev-self-correction-loop.js';
@@ -135,6 +137,55 @@ test('runDevSelfCorrectionLoop stops immediately when cancelled or paused', asyn
     assert.equal(result.passed, false);
     assert.equal(result.stoppedReason, 'cancelled_or_paused');
     assert.equal(fixCalls, 0);
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('runDevSelfCorrectionLoop records a deterministic episodic memory lesson when initial failure is repaired cleanly', async () => {
+  const { baseDir, sandbox } = await createTempSandbox();
+  const memoryRootDir = resolveMemoryRootDir(baseDir);
+
+  try {
+    await sandbox.writeFile('src/math.mjs', 'export function addNumbers(a, b) { return a + b; }\n');
+    await sandbox.writeFile(
+      'src/app.mjs',
+      "import { wrongExport } from './math.mjs';\nexport const total = wrongExport(1, 2);\n",
+    );
+
+    const result = await runDevSelfCorrectionLoop({
+      sandbox,
+      touchedFiles: ['src/math.mjs', 'src/app.mjs'],
+      roleKey: 'backend_dev',
+      memory: {
+        memoryRootDir,
+        companySlug: 'acme',
+        stackTags: ['node-esm'],
+      },
+      isCancelledOrPaused: () => false,
+      runFixTurn: async () => {
+        await patchFileInSandbox(sandbox, {
+          path: 'src/app.mjs',
+          search: "import { wrongExport } from './math.mjs';\nexport const total = wrongExport(1, 2);",
+          replace: "import { addNumbers } from './math.mjs';\nexport const total = addNumbers(1, 2);",
+        });
+        return ['src/app.mjs'];
+      },
+    });
+
+    assert.equal(result.passed, true);
+    assert.equal(result.stoppedReason, 'passed_after_fix');
+
+    const retrieved = await retrieveLessonsForRole({
+      memoryRootDir,
+      companySlug: 'acme',
+      roleKey: 'backend_dev',
+      stackTags: ['node-esm'],
+      promptText: 'export module math',
+    });
+    assert.equal(retrieved.lessons.length, 1);
+    assert.ok(retrieved.markdown.includes('## Lessons Learned'));
+    assert.ok(retrieved.markdown.includes('wrongExport'));
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }

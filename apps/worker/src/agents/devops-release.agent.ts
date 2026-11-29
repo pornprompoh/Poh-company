@@ -136,6 +136,12 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       'Context Reports:',
       contextBlock || '(none)',
       repoMapSection,
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}\n`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}\n`
+        : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "prTitle": "<concise conventional PR title>",',

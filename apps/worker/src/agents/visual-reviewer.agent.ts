@@ -474,6 +474,12 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '### Playwright DOM & Console Diagnostics',
       diagnosticsText,
       repoMapSection,
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}\n`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}\n`
+        : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "passed": true | false,',

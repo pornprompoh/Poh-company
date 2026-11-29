@@ -1,4 +1,6 @@
 import { buildRepoMap } from '../context/repo-map-builder.js';
+import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
+import { recordLessons } from '../memory/memory-store.js';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import { readFileRangeInSandbox } from '../tools/read-file-range-tool.js';
 import {
@@ -21,10 +23,17 @@ export interface SelfCorrectionFixTurnContext {
   readonly focusedFixPrompt: string;
 }
 
+export interface DevSelfCorrectionMemoryContext {
+  readonly memoryRootDir: string;
+  readonly companySlug: string;
+  readonly stackTags?: readonly string[];
+}
+
 export interface DevSelfCorrectionLoopOptions {
   readonly sandbox: FileSandboxTool;
   readonly touchedFiles: readonly string[];
   readonly roleKey?: string;
+  readonly memory?: DevSelfCorrectionMemoryContext;
   readonly maxAttempts?: number;
   readonly isCancelledOrPaused: () => boolean;
   readonly onStatusUpdate?: (message: string) => Promise<void> | void;
@@ -149,6 +158,7 @@ export async function runDevSelfCorrectionLoop(
     };
   }
 
+  const initialIssues = [...currentCheck.issues];
   const seenSignatures = new Set<string>();
   let attempts = 0;
 
@@ -244,6 +254,41 @@ export async function runDevSelfCorrectionLoop(
         'dev_self_check_passed_after_fix',
         `Self-check passed after ${attempts} auto-fix attempt(s).`,
       );
+
+      // Deterministic 0-LLM episodic memory recording when an initial failure is fixed cleanly
+      if (
+        options.memory !== undefined &&
+        options.roleKey !== undefined &&
+        initialIssues.length > 0
+      ) {
+        try {
+          const drafts = extractLessonsDeterministically({
+            roleKey: options.roleKey,
+            ...(options.memory.stackTags !== undefined
+              ? { stackTags: options.memory.stackTags }
+              : {}),
+            selfCheckIssues: initialIssues,
+          });
+          if (drafts.length > 0) {
+            const rec = await recordLessons({
+              memoryRootDir: options.memory.memoryRootDir,
+              companySlug: options.memory.companySlug,
+              drafts,
+            });
+            console.info(
+              `[memory] recorded ${drafts.length} lesson(s) for ${options.roleKey} (self-check recovery; total=${rec.totalLessons})`,
+            );
+            await options.onLog?.(
+              'memory_lesson_recorded',
+              `Recorded ${drafts.length} lesson(s) for ${options.roleKey} (added=${rec.addedCount}, updated=${rec.updatedCount}).`,
+            );
+          }
+        } catch (memoryErr: unknown) {
+          const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+          console.warn(`[memory] Non-fatal lesson recording warning: ${reason}`);
+        }
+      }
+
       return {
         passed: true,
         attempts,

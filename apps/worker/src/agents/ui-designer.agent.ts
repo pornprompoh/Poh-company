@@ -65,6 +65,12 @@ export class UiDesignerAgent implements AgentStepHandler {
       briefContent,
       specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
       archContent.length > 0 ? `\n### ARCHITECTURE.md\n${archContent}` : '',
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',

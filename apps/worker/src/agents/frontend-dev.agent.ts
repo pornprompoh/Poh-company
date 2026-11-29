@@ -168,6 +168,12 @@ export class FrontendDevAgent implements AgentStepHandler {
       contractContext.length > 0
         ? `\nMachine-Readable Contracts (STRICT COMPLIANCE):\n${contractContext}`
         : '',
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}`
+        : '',
       '',
       'Workspace File Tree:',
       workspaceTree.treeText,
@@ -277,6 +283,17 @@ export class FrontendDevAgent implements AgentStepHandler {
         sandbox: context.sandbox,
         touchedFiles: Array.from(writtenFilesSet),
         roleKey: context.roleKey,
+        ...(context.memoryRootDir !== undefined
+          ? {
+              memory: {
+                memoryRootDir: context.memoryRootDir,
+                companySlug: context.company.slug,
+                ...(context.detectedStacks !== undefined
+                  ? { stackTags: context.detectedStacks }
+                  : {}),
+              },
+            }
+          : {}),
         isCancelledOrPaused: () => context.abortSignal.aborted,
         onStatusUpdate: async (statusMsg) => {
           await context.hybridContext.broadcastAgentEvent({

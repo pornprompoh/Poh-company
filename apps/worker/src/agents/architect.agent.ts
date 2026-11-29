@@ -64,6 +64,12 @@ export class ArchitectAgent implements AgentStepHandler {
       specContent.length > 0 ? `\n### SPEC.md\n${specContent}` : '',
       tasksContent.length > 0 ? `\n### TASKS.md\n${tasksContent}` : '',
       repoMapSection,
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
