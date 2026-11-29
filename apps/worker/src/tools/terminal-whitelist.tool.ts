@@ -89,6 +89,158 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+interface ShellSegment {
+  readonly segment: string;
+  readonly separator: string;
+}
+
+function splitUnquotedShellSegments(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
+  let quoteChar: '"' | "'" | null = null;
+  let segmentStart = 0;
+
+  let index = 0;
+  while (index < command.length) {
+    const ch = command[index];
+    if (ch === undefined) {
+      break;
+    }
+
+    if (quoteChar !== null) {
+      if (ch === quoteChar) {
+        quoteChar = null;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      index += 1;
+      continue;
+    }
+
+    if (command.startsWith('&&', index) || command.startsWith('||', index)) {
+      segments.push({
+        segment: command.slice(segmentStart, index),
+        separator: command.slice(index, index + 2),
+      });
+      index += 2;
+      segmentStart = index;
+      continue;
+    }
+
+    if (ch === ';' || ch === '|' || ch === '&') {
+      segments.push({
+        segment: command.slice(segmentStart, index),
+        separator: ch,
+      });
+      index += 1;
+      segmentStart = index;
+      continue;
+    }
+
+    index += 1;
+  }
+
+  segments.push({
+    segment: command.slice(segmentStart),
+    separator: '',
+  });
+  return segments;
+}
+
+function tokenizeQuoteAwareArgs(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quoteChar: '"' | "'" | null = null;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index];
+    if (ch === undefined) {
+      break;
+    }
+
+    if (quoteChar !== null) {
+      current += ch;
+      if (ch === quoteChar) {
+        quoteChar = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      current += ch;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+
+    current += ch;
+  }
+
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/**
+ * Normalizes shell command snippets for cross-platform safety before execution.
+ * On Windows (`win32`), `cmd.exe`'s built-in `mkdir` creates nested directories automatically
+ * and treats POSIX `-p` / `--parents` as a literal directory name `-p`, and forward slashes as switches.
+ */
+export function sanitizeShellCommandForPlatform(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32' || !/mkdir/i.test(command)) {
+    return command;
+  }
+
+  const segments = splitUnquotedShellSegments(command);
+  let rebuilt = '';
+
+  for (const { segment, separator } of segments) {
+    const wsMatch = /^(\s*)([\s\S]*?)(\s*)$/.exec(segment);
+    if (wsMatch === null) {
+      rebuilt += `${segment}${separator}`;
+      continue;
+    }
+
+    const leadingWs = wsMatch[1] ?? '';
+    const core = wsMatch[2] ?? '';
+    const trailingWs = wsMatch[3] ?? '';
+    const tokens = tokenizeQuoteAwareArgs(core);
+
+    if (tokens.length >= 2 && tokens[0]?.toLowerCase() === 'mkdir') {
+      const sanitizedArgs: string[] = [];
+      for (const token of tokens.slice(1)) {
+        if (token === '-p' || token === '--parents') {
+          continue;
+        }
+        sanitizedArgs.push(token.replace(/\//g, '\\'));
+      }
+
+      if (sanitizedArgs.length > 0) {
+        rebuilt += `${leadingWs}${tokens[0]} ${sanitizedArgs.join(' ')}${trailingWs}${separator}`;
+        continue;
+      }
+    }
+
+    rebuilt += `${segment}${separator}`;
+  }
+
+  return rebuilt;
+}
+
 function matchesBlockedPattern(text: string): string | null {
   for (const pattern of BLOCKED_SHELL_PATTERNS) {
     const startsWithWordChar = /^[a-z0-9]/i.test(pattern);

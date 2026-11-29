@@ -3,7 +3,9 @@ import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js'
 
 export const MAX_INTERNAL_SELF_HEAL_ATTEMPTS = 2;
 
-const IGNORED_TREE_PREFIXES = ['.git/', 'node_modules/'] as const;
+import { AGENTS_ROOT_DIR } from '../workspace/artifact-paths.js';
+
+const IGNORED_TREE_PREFIXES = ['.git/', 'node_modules/', `${AGENTS_ROOT_DIR}/`] as const;
 const IGNORED_TREE_FILES = new Set(['worker-run.log']);
 const MAX_LISTED_FILES = 60;
 const DEFAULT_MAX_FAILURE_CHARS = 1_400;

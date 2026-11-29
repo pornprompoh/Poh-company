@@ -1,4 +1,8 @@
 import { assertSafeGeneratedFilePath } from '../agents/tool-guard.js';
+import {
+  resolveArtifactReadRelativePath,
+  resolveArtifactWriteRelativePath,
+} from '../workspace/artifact-paths.js';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 
 export interface PatchFileInput {
@@ -98,17 +102,22 @@ export async function patchFileInSandbox(
 
   // Enforces both relative path hygiene (.env/.git/node_modules/traversal) and Sandbox root/symlink guards
   const safeRelativePath = assertSafeGeneratedFilePath(input.path);
-  await sandbox.resolveSafePath(safeRelativePath);
+  const effectiveReadPath = await resolveArtifactReadRelativePath(
+    sandbox.projectRoot,
+    safeRelativePath,
+  );
+  const effectiveWritePath = resolveArtifactWriteRelativePath(safeRelativePath);
+  await sandbox.resolveSafePath(effectiveReadPath);
 
-  if (!(await sandbox.exists(safeRelativePath))) {
+  if (!(await sandbox.exists(effectiveReadPath))) {
     return {
       ok: false,
-      path: safeRelativePath,
-      message: `Patch failed: file "${safeRelativePath}" does not exist. Use write_file to create new files.`,
+      path: effectiveReadPath,
+      message: `Patch failed: file "${effectiveReadPath}" does not exist. Use write_file to create new files.`,
     };
   }
 
-  const originalContent = await sandbox.readFile(safeRelativePath);
+  const originalContent = await sandbox.readFile(effectiveReadPath);
   const eol = detectEol(originalContent);
   const normalizedSearch = normalizeEol(input.search, eol);
   const normalizedReplace = normalizeEol(input.replace, eol);
@@ -119,9 +128,9 @@ export async function patchFileInSandbox(
     const lines = exactOffsets.map((offset) => lineNumberAtOffset(originalContent, offset));
     return {
       ok: false,
-      path: safeRelativePath,
+      path: effectiveWritePath,
       ambiguousLines: lines,
-      message: `Ambiguous match in "${safeRelativePath}" at lines ${lines.join(', ')}. Include 2-3 surrounding lines in "search".`,
+      message: `Ambiguous match in "${effectiveWritePath}" at lines ${lines.join(', ')}. Include 2-3 surrounding lines in "search".`,
     };
   }
 
@@ -137,15 +146,15 @@ export async function patchFileInSandbox(
     const endLine = startLine + Math.max(0, replaceLineCount - 1);
     const totalLines = updatedContent.length === 0 ? 0 : updatedContent.split(/\r?\n/).length;
 
-    await sandbox.writeFile(safeRelativePath, updatedContent);
+    await sandbox.writeFile(effectiveWritePath, updatedContent);
     return {
       ok: true,
-      path: safeRelativePath,
+      path: effectiveWritePath,
       strategy: 'exact',
       startLine,
       endLine,
       totalLines,
-      message: `Patched "${safeRelativePath}" lines ${startLine}-${endLine} (exact match; now ${totalLines} lines).`,
+      message: `Patched "${effectiveWritePath}" lines ${startLine}-${endLine} (exact match; now ${totalLines} lines).`,
     };
   }
 
@@ -163,9 +172,9 @@ export async function patchFileInSandbox(
     const lines = fuzzyStarts.map((idx) => idx + 1);
     return {
       ok: false,
-      path: safeRelativePath,
+      path: effectiveWritePath,
       ambiguousLines: lines,
-      message: `Ambiguous whitespace-normalized match in "${safeRelativePath}" at lines ${lines.join(', ')}. Include 2-3 surrounding lines in "search".`,
+      message: `Ambiguous whitespace-normalized match in "${effectiveWritePath}" at lines ${lines.join(', ')}. Include 2-3 surrounding lines in "search".`,
     };
   }
 
@@ -190,21 +199,21 @@ export async function patchFileInSandbox(
     const endLine = startLine + Math.max(0, effectiveReplaceLines.length - 1);
     const totalLines = nextLines.length;
 
-    await sandbox.writeFile(safeRelativePath, updatedContent);
+    await sandbox.writeFile(effectiveWritePath, updatedContent);
     return {
       ok: true,
-      path: safeRelativePath,
+      path: effectiveWritePath,
       strategy: 'normalized_whitespace',
       startLine,
       endLine,
       totalLines,
-      message: `Patched "${safeRelativePath}" lines ${startLine}-${endLine} (whitespace-normalized match; now ${totalLines} lines).`,
+      message: `Patched "${effectiveWritePath}" lines ${startLine}-${endLine} (whitespace-normalized match; now ${totalLines} lines).`,
     };
   }
 
   return {
     ok: false,
-    path: safeRelativePath,
-    message: `Search block not found in "${safeRelativePath}". Call read_file_range to inspect current file contents before patching.`,
+    path: effectiveWritePath,
+    message: `Search block not found in "${effectiveWritePath}". Call read_file_range to inspect current file contents before patching.`,
   };
 }

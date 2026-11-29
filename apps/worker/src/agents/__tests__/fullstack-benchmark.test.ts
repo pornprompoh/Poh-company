@@ -769,23 +769,26 @@ describe('Phase 5 Step 5.2 — Full-Stack 9-Agent Benchmark & Future-Proofing Ex
 
     const projectDir = path.join(tempWorkspaceRoot, 'software-house', 'expense-tracker');
     const expectedFiles = [
-      'SPEC.md',
-      'TASKS.md',
-      'ARCHITECTURE.md',
+      '.poh-agents/02-pm-ba/SPEC.md',
+      '.poh-agents/02-pm-ba/TASKS.md',
+      '.poh-agents/03-system-architect/ARCHITECTURE.md',
       'db/migrations/001_init.sql',
-      'DESIGN.md',
+      '.poh-agents/04-ui-ux-designer/DESIGN.md',
       'public/index.html',
       'server.mjs',
       'server.test.mjs',
-      'QA_REPORT.md',
-      'VISUAL_REPORT.md',
-      'RELEASE_REPORT.md',
+      '.poh-agents/07-qa-engineer/QA_REPORT.md',
+      '.poh-agents/08-visual-reviewer/VISUAL_REPORT.md',
+      '.poh-agents/09-devops-release/RELEASE_REPORT.md',
     ];
     for (const rel of expectedFiles) {
       await access(path.join(projectDir, rel));
     }
 
-    const qaReport = await readFile(path.join(projectDir, 'QA_REPORT.md'), 'utf8');
+    const qaReport = await readFile(
+      path.join(projectDir, '.poh-agents/07-qa-engineer/QA_REPORT.md'),
+      'utf8',
+    );
     assert.match(qaReport, /Overall Status: \*\*PASS\*\*/);
     assert.match(qaReport, /GET \/api\/health -> HTTP 200/);
 

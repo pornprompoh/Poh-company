@@ -14,8 +14,60 @@ import {
   resolveProjectWorkspace,
   type WorkspaceLayout,
 } from '../config/workspace-path.js';
+import {
+  resolveArtifactReadRelativePath,
+  resolveArtifactWriteRelativePath,
+} from '../workspace/artifact-paths.js';
+import { sanitizeShellCommandForPlatform } from './terminal-whitelist.tool.js';
 
 const IGNORED_DIRECTORIES = new Set(['node_modules', '.git']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Sanitizes npm/pnpm `"scripts"` inside a `package.json` payload for the target platform
+ * so commands like `"mkdir -p dist && tsc"` do not create literal `-p` directories on Windows.
+ */
+export function sanitizePackageJsonScriptsForPlatform(
+  content: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32' || !content.includes('mkdir')) {
+    return content;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return content;
+  }
+
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.scripts)) {
+    return content;
+  }
+
+  let changed = false;
+  const nextScripts: Record<string, unknown> = { ...parsed.scripts };
+  for (const [scriptName, scriptCommand] of Object.entries(parsed.scripts)) {
+    if (typeof scriptCommand !== 'string') {
+      continue;
+    }
+    const sanitized = sanitizeShellCommandForPlatform(scriptCommand, platform);
+    if (sanitized !== scriptCommand) {
+      nextScripts[scriptName] = sanitized;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return content;
+  }
+
+  return `${JSON.stringify({ ...parsed, scripts: nextScripts }, null, 2)}\n`;
+}
 
 export class FileSandboxError extends Error {
   public constructor(message: string) {
@@ -139,20 +191,27 @@ export class FileSandboxTool {
   }
 
   public async readFile(relativePath: string): Promise<string> {
-    const safePath = await this.resolveSafePath(relativePath);
+    const resolvedRelativePath = await resolveArtifactReadRelativePath(this.projectRoot, relativePath);
+    const safePath = await this.resolveSafePath(resolvedRelativePath);
     return readFile(safePath, 'utf8');
   }
 
   public async writeFile(relativePath: string, content: string): Promise<WriteFileResult> {
     await this.ensureProjectDir();
-    const safePath = await this.resolveSafePath(relativePath);
+    const resolvedRelativePath = resolveArtifactWriteRelativePath(relativePath);
+    const safePath = await this.resolveSafePath(resolvedRelativePath);
     await mkdir(path.dirname(safePath), { recursive: true });
     await this.assertNoSymlinkEscape(safePath, false);
 
-    await writeFile(safePath, content, 'utf8');
+    const payload =
+      path.basename(safePath).toLowerCase() === 'package.json'
+        ? sanitizePackageJsonScriptsForPlatform(content, process.platform)
+        : content;
+
+    await writeFile(safePath, payload, 'utf8');
     return {
       path: toPosixRelativePath(this.projectRoot, safePath),
-      bytesWritten: Buffer.byteLength(content, 'utf8'),
+      bytesWritten: Buffer.byteLength(payload, 'utf8'),
     };
   }
 
@@ -181,7 +240,8 @@ export class FileSandboxTool {
       );
     }
     await this.ensureProjectDir();
-    const safePath = await this.resolveSafePath(logFileName);
+    const resolvedRelativePath = resolveArtifactWriteRelativePath(logFileName);
+    const safePath = await this.resolveSafePath(resolvedRelativePath);
     await mkdir(path.dirname(safePath), { recursive: true });
     await this.assertNoSymlinkEscape(safePath, false);
 
@@ -191,7 +251,8 @@ export class FileSandboxTool {
   }
 
   public async exists(relativePath: string): Promise<boolean> {
-    const safePath = await this.resolveSafePath(relativePath);
+    const resolvedRelativePath = await resolveArtifactReadRelativePath(this.projectRoot, relativePath);
+    const safePath = await this.resolveSafePath(resolvedRelativePath);
     return pathExists(safePath);
   }
 

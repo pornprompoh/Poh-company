@@ -1,5 +1,9 @@
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import {
+  resolveArtifactReadRelativePath,
+  resolveArtifactWriteRelativePath,
+} from '../workspace/artifact-paths.js';
+import {
   API_CONTRACT_FILENAME,
   DESIGN_TOKENS_FILENAME,
   serializeApiContract,
@@ -15,12 +19,13 @@ import {
 export const DEFAULT_CONTRACT_CONTEXT_MAX_CHARS = 2_000;
 
 export async function loadApiContract(sandbox: FileSandboxTool): Promise<ApiContract | null> {
-  if (!(await sandbox.exists(API_CONTRACT_FILENAME))) {
+  const readPath = await resolveArtifactReadRelativePath(sandbox.projectRoot, API_CONTRACT_FILENAME);
+  if (!(await sandbox.exists(readPath))) {
     return null;
   }
   try {
-    await sandbox.resolveSafePath(API_CONTRACT_FILENAME);
-    const raw = await sandbox.readFile(API_CONTRACT_FILENAME);
+    await sandbox.resolveSafePath(readPath);
+    const raw = await sandbox.readFile(readPath);
     const parsed: unknown = JSON.parse(raw);
     return validateAndNormalizeApiContract(parsed);
   } catch {
@@ -32,19 +37,24 @@ export async function saveApiContract(
   sandbox: FileSandboxTool,
   contract: ApiContract,
 ): Promise<void> {
-  await sandbox.resolveSafePath(API_CONTRACT_FILENAME);
-  await sandbox.writeFile(API_CONTRACT_FILENAME, serializeApiContract(contract));
+  const writePath = resolveArtifactWriteRelativePath(API_CONTRACT_FILENAME);
+  await sandbox.resolveSafePath(writePath);
+  await sandbox.writeFile(writePath, serializeApiContract(contract));
 }
 
 export async function loadDesignTokens(
   sandbox: FileSandboxTool,
 ): Promise<DesignTokensContract | null> {
-  if (!(await sandbox.exists(DESIGN_TOKENS_FILENAME))) {
+  const readPath = await resolveArtifactReadRelativePath(
+    sandbox.projectRoot,
+    DESIGN_TOKENS_FILENAME,
+  );
+  if (!(await sandbox.exists(readPath))) {
     return null;
   }
   try {
-    await sandbox.resolveSafePath(DESIGN_TOKENS_FILENAME);
-    const raw = await sandbox.readFile(DESIGN_TOKENS_FILENAME);
+    await sandbox.resolveSafePath(readPath);
+    const raw = await sandbox.readFile(readPath);
     const parsed: unknown = JSON.parse(raw);
     return validateAndNormalizeDesignTokens(parsed);
   } catch {
@@ -56,8 +66,9 @@ export async function saveDesignTokens(
   sandbox: FileSandboxTool,
   contract: DesignTokensContract,
 ): Promise<void> {
-  await sandbox.resolveSafePath(DESIGN_TOKENS_FILENAME);
-  await sandbox.writeFile(DESIGN_TOKENS_FILENAME, serializeDesignTokens(contract));
+  const writePath = resolveArtifactWriteRelativePath(DESIGN_TOKENS_FILENAME);
+  await sandbox.resolveSafePath(writePath);
+  await sandbox.writeFile(writePath, serializeDesignTokens(contract));
 }
 
 function matchFirstPx(text: string, patterns: readonly RegExp[]): number | undefined {
