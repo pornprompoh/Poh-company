@@ -65,6 +65,7 @@ import {
   useSoundPreferences,
 } from '@/features/sound-fx';
 import {
+  GameMailboxButton,
   MailboxModal,
   deriveDefaultSenderName,
   useVisitorMailbox,
@@ -158,7 +159,8 @@ export function CompanyRoom() {
   const [searchParams] = useSearchParams();
   const requestedProjectId = searchParams.get('project');
   const consumedQueryProjectIdRef = useRef<string | null>(null);
-  const { user, isOwner, isVisitor } = useAuth();
+  const { status: authStatus, user, isOwner, isVisitor } = useAuth();
+  const authReady = authStatus === 'authenticated';
   const {
     settings: showcaseSettings,
     loaded: showcaseLoaded,
@@ -832,7 +834,8 @@ export function CompanyRoom() {
       recentMessages={isVisitor ? [] : projectMessagesResult.messages}
       overlayOpen={isOwner && workflowOverlayOpen}
       agentRefreshToken={agentRefreshToken}
-      isReadOnlyVisitor={isVisitor}
+      authReady={authReady}
+      isReadOnlyVisitor={!isOwner}
       visitorDisplayName={visitorDisplayName}
       visitorSkinKey={localVisitorSkinKey}
       mailboxUnreadCount={isOwner ? mailbox.unreadCount : 0}
@@ -858,6 +861,20 @@ export function CompanyRoom() {
     />
   );
 
+  const officeStageWithMailbox = (
+    <div className="relative h-full w-full overflow-hidden">
+      {officeStageSlot}
+      {!(isOwner && workflowOverlayOpen) && (
+        <GameMailboxButton
+          isOwner={isOwner}
+          unreadCount={isOwner ? mailbox.unreadCount : 0}
+          onClick={handleOpenMailbox}
+          className="absolute right-3 top-14 z-20"
+        />
+      )}
+    </div>
+  );
+
   const workflowOverlaySlot = isOwner ? (
     <NodeEditorOverlay
       companyId={company?.id}
@@ -869,7 +886,7 @@ export function CompanyRoom() {
     />
   ) : null;
 
-  const sidePanelSlot = (
+  const sidePanelSlot = isOwner ? (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-950/95 px-3 py-2 backdrop-blur">
         <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5">
@@ -908,7 +925,7 @@ export function CompanyRoom() {
             companyReady={company !== null}
             companySlug={company?.slug ?? slug}
             hasOnlineWorker={availability.hasOnlineWorker}
-            isReadOnlyVisitor={isVisitor}
+            isReadOnlyVisitor={false}
             projects={projects}
             queuePositionMap={queuePositionMap}
             queuedCount={queuedCount}
@@ -924,11 +941,11 @@ export function CompanyRoom() {
             prefetchedMessages={projectMessagesResult}
           />
         ) : (
-          <PreviewPanel project={selectedProject} isReadOnlyVisitor={isVisitor} />
+          <PreviewPanel project={selectedProject} isReadOnlyVisitor={false} />
         )}
       </div>
     </div>
-  );
+  ) : null;
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950 text-zinc-50">
@@ -951,25 +968,25 @@ export function CompanyRoom() {
         }
       />
 
-      {isVisitor ? (
-        <main
-          aria-label="Office stage"
-          className="relative h-[calc(100dvh-3.5rem)] w-full flex-1 overflow-hidden bg-zinc-950"
-        >
-          {officeStageSlot}
-        </main>
-      ) : (
+      {isOwner ? (
         <SplitScreenShell
-          stageSlot={officeStageSlot}
+          stageSlot={officeStageWithMailbox}
           panelSlot={sidePanelSlot}
           overlaySlot={workflowOverlaySlot}
-          overlayOpen={isOwner && workflowOverlayOpen}
+          overlayOpen={workflowOverlayOpen}
           stageLabel="Office"
           panelLabel={sideTab === 'feed' ? 'Feed' : 'Preview'}
           storageKey="poh-company:room-split-pane"
           toggleCollapseSignal={panelToggleSignal}
           onPanelCollapsedChange={handlePanelCollapsedChange}
         />
+      ) : (
+        <main
+          aria-label="Office stage"
+          className="relative h-[calc(100dvh-3.5rem)] w-full flex-1 overflow-hidden bg-zinc-950"
+        >
+          {officeStageWithMailbox}
+        </main>
       )}
 
       <CommandPalette

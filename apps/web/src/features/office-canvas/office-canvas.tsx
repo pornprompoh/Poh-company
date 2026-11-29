@@ -111,6 +111,7 @@ export interface OfficeCanvasProps {
   readonly recentMessages?: readonly ProjectMessage[];
   readonly overlayOpen?: boolean;
   readonly agentRefreshToken?: number;
+  readonly authReady?: boolean;
   readonly isReadOnlyVisitor?: boolean;
   readonly visitorDisplayName?: string;
   readonly visitorSkinKey?: VisitorSkinKey | null;
@@ -150,7 +151,8 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       recentMessages = [],
       overlayOpen = false,
       agentRefreshToken = 0,
-      isReadOnlyVisitor = false,
+      authReady = true,
+      isReadOnlyVisitor = true,
       visitorDisplayName,
       visitorSkinKey = null,
       mailboxUnreadCount = 0,
@@ -237,7 +239,13 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
     const seenMessageIdsRef = useRef<Set<string>>(new Set());
     const lastMessagesProjectIdRef = useRef<string | null>(null);
 
-    const { entities, loading, error, refetch } = useCompanyAgents(companyId, isReadOnlyVisitor);
+    const { entities, loading, error, refetch } = useCompanyAgents(
+      companyId,
+      isReadOnlyVisitor,
+      authReady,
+    );
+    const entitiesRef = useRef(entities);
+    entitiesRef.current = entities;
     const orderedEntities = useMemo(() => sortEntitiesByPipelineOrder(entities), [entities]);
     const orderedAgents = useMemo(
       () => orderedEntities.map((item) => item.agent),
@@ -401,6 +409,9 @@ export const OfficeCanvas = forwardRef<OfficeCanvasHandle, OfficeCanvasProps>(
       scene.hydrateActiveAgent(hydratedActiveAgentRef.current ?? null);
       void scene.init().then(() => {
         if (sceneRef.current === scene) {
+          if (entitiesRef.current.length > 0) {
+            scene.setEntities(entitiesRef.current);
+          }
           if (remotePeersRef.current.length > 0) {
             scene.syncRemotePeers(remotePeersRef.current);
           }

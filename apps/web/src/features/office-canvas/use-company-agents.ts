@@ -6,7 +6,7 @@ import type {
   DeskPosition,
   PublicOfficeAgent,
 } from '@poh-company/shared';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getSupabaseClient } from '@/core/supabase-client';
 
 export interface OfficeAgentEntity {
@@ -131,6 +131,13 @@ function parsePublicOfficeAgentRow(
     return null;
   }
 
+  const rawOrder =
+    typeof position_order === 'number'
+      ? position_order
+      : typeof position_order === 'string'
+        ? Number.parseInt(position_order, 10)
+        : 0;
+
   const publicAgent: PublicOfficeAgent = {
     id,
     company_agent_id: typeof company_agent_id === 'string' ? company_agent_id : `${companyId}:${id}`,
@@ -138,8 +145,7 @@ function parsePublicOfficeAgentRow(
     role_key,
     sprite_config: parseSpriteConfig(sprite_config),
     desk_position: parseDeskPosition(desk_position),
-    position_order:
-      typeof position_order === 'number' && Number.isFinite(position_order) ? position_order : 0,
+    position_order: Number.isFinite(rawOrder) ? rawOrder : 0,
   };
 
   // Safe public-only projection (no system_prompt, primary_model, fallback_model, or allowed_tools ever fetched)
@@ -170,19 +176,27 @@ function parsePublicOfficeAgentRow(
 
 export function useCompanyAgents(
   companyId: string | undefined,
-  isVisitor = false,
+  isVisitor = true,
+  authReady = true,
 ): UseCompanyAgentsResult {
   const [entities, setEntities] = useState<OfficeAgentEntity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const loadAgents = useCallback(async (): Promise<void> => {
+    if (!authReady) {
+      setLoading(true);
+      return;
+    }
+
     if (companyId === undefined || companyId.length === 0) {
       setEntities([]);
       setLoading(false);
       return;
     }
 
+    const seq = ++requestSeqRef.current;
     const supabase = getSupabaseClient();
 
     if (isVisitor) {
@@ -190,13 +204,19 @@ export function useCompanyAgents(
         p_company_id: companyId,
       });
 
+      if (seq !== requestSeqRef.current) {
+        return;
+      }
+
       if (rpcError) {
+        console.error('[useCompanyAgents] Failed to load public agents via RPC:', rpcError);
         setError(rpcError.message);
         setLoading(false);
         return;
       }
 
-      const parsed = (Array.isArray(data) ? data : [])
+      const rows = Array.isArray(data) ? data : [];
+      const parsed = rows
         .map((row: unknown) => parsePublicOfficeAgentRow(row, companyId))
         .filter(
           (item): item is { readonly entity: OfficeAgentEntity; readonly order: number } =>
@@ -218,7 +238,12 @@ export function useCompanyAgents(
       )
       .eq('company_id', companyId);
 
+    if (seq !== requestSeqRef.current) {
+      return;
+    }
+
     if (queryError) {
+      console.error('[useCompanyAgents] Failed to load company_agents:', queryError);
       setError(queryError.message);
       setLoading(false);
       return;
@@ -235,9 +260,14 @@ export function useCompanyAgents(
     setEntities(parsed);
     setError(null);
     setLoading(false);
-  }, [companyId, isVisitor]);
+  }, [authReady, companyId, isVisitor]);
 
   useEffect(() => {
+    if (!authReady) {
+      setLoading(true);
+      return;
+    }
+
     if (companyId === undefined || companyId.length === 0) {
       setEntities([]);
       setLoading(false);
@@ -283,7 +313,7 @@ export function useCompanyAgents(
     return () => {
       void supabase.removeChannel(channel);
     };
-  }, [companyId, isVisitor, loadAgents]);
+  }, [authReady, companyId, isVisitor, loadAgents]);
 
   return { entities, loading, error, refetch: loadAgents };
 }
