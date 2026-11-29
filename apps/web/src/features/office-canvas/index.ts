@@ -9,6 +9,7 @@ export {
   type ControlModeState,
   type ControlSessionSnapshot,
   type ControllableAgentTarget,
+  type LocalPositionUpdatePayload,
   type SpeedBuffKind,
   type StartControlOptions,
 } from '@/features/office-canvas/agent-player-controller';
@@ -40,6 +41,7 @@ export {
   type ResolvedLightingPeriod,
 } from '@/features/office-canvas/day-night-lighting';
 export { DoorSprite, type DoorFrameState, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+export { EmoteBubbleLayer } from '@/features/office-canvas/emote-bubble-layer';
 export { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
 export {
   IdleBreakScheduler,
@@ -53,11 +55,34 @@ export {
   type LightingModeSwitcherProps,
 } from '@/features/office-canvas/lighting-mode-switcher';
 export {
+  MobileInteractButton,
+  type MobileInteractButtonProps,
+} from '@/features/office-canvas/mobile-interact-button';
+export {
+  HIDDEN_JOYSTICK_STATE,
+  JOYSTICK_ACTIVATION_DRAG_PX,
+  JOYSTICK_DEADZONE_PX,
+  JOYSTICK_KNOB_RADIUS_PX,
+  JOYSTICK_OUTER_RADIUS_PX,
+  MobileTouchJoystick,
+  computeJoystickVector,
+  type ComputedJoystickVector,
+  type FloatingJoystickVisualState,
+  type MobileTouchJoystickProps,
+} from '@/features/office-canvas/mobile-touch-joystick';
+export { useIsTouchDevice } from '@/features/office-canvas/use-is-touch-device';
+export {
   OfficeCanvas,
   type OfficeCanvasHandle,
   type OfficeCanvasProps,
   type OfficeCanvasStateSnapshot,
 } from '@/features/office-canvas/office-canvas';
+export { type LocalPlayerMoveEvent } from '@/features/office-canvas/office-scene';
+export {
+  RemotePeerManager,
+  toRemoteVisitorEntityId,
+  type RemotePeerManagerOptions,
+} from '@/features/office-canvas/remote-peer-manager';
 export {
   PIPELINE_ROLE_ORDER,
   PipelineProgressBar,

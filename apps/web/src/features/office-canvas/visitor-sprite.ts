@@ -26,6 +26,7 @@ export interface VisitorSpriteOptions {
   readonly textures: LoadedVisitorTextures | null;
   readonly fxTextures: LoadedFxAssets | null;
   readonly characterAnchor?: OfficeAnchor;
+  readonly isRemote?: boolean;
 }
 
 const DEFAULT_CHARACTER_ANCHOR: OfficeAnchor = { x: 0.5, y: 0.85 };
@@ -59,6 +60,7 @@ export class VisitorSprite implements ControllableEntity {
 
   private readonly spawnPosition: DeskPosition;
   private readonly accentColor: number;
+  private readonly isRemote: boolean;
   private readonly bodyLayer: Container;
   private readonly ringLayer: Graphics;
   private readonly pixelSprite: Sprite | null;
@@ -79,6 +81,7 @@ export class VisitorSprite implements ControllableEntity {
   public constructor(options: VisitorSpriteOptions) {
     this.id = options.id ?? 'visitor-local';
     this.skinKey = options.skinKey;
+    this.isRemote = options.isRemote === true;
     this.displayName = formatVisitorBadgeName(options.displayName);
     this.accentColorHex = VISITOR_SKIN_ACCENTS[options.skinKey] ?? '#38bdf8';
     this.accentColor = parseCssHexToNumber(this.accentColorHex, 0x38bdf8);
@@ -241,14 +244,15 @@ export class VisitorSprite implements ControllableEntity {
     const totalW = padX * 2 + dotRadius * 2 + gap + labelText.width;
     const totalH = 15;
 
+    const borderCol = this.isRemote ? this.accentColor : 0x38bdf8;
     const pillBg = new Graphics();
     pillBg
       .roundRect(-totalW / 2, -totalH / 2, totalW, totalH, 4)
-      .fill({ color: 0x090e18, alpha: 0.88 })
-      .stroke({ color: 0x38bdf8, width: 1.1, alpha: 0.75 });
+      .fill({ color: 0x090e18, alpha: 0.86 })
+      .stroke({ color: borderCol, width: 1.05, alpha: this.isRemote ? 0.6 : 0.78 });
 
     const dot = new Graphics();
-    dot.circle(-totalW / 2 + padX + dotRadius, 0, dotRadius).fill({ color: 0x38bdf8, alpha: 0.98 });
+    dot.circle(-totalW / 2 + padX + dotRadius, 0, dotRadius).fill({ color: borderCol, alpha: 0.96 });
 
     labelText.position.set(-totalW / 2 + padX + dotRadius * 2 + gap, 0);
     this.labelContainer.addChild(pillBg, dot, labelText);

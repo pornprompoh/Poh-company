@@ -5,7 +5,7 @@ import {
   type ProjectStatus,
 } from '@poh-company/shared';
 import { FolderGit2, FolderPlus, Pause, Play, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ChatMessageItem } from '@/features/chat-feed/chat-message-item';
@@ -91,6 +91,7 @@ export function ChatFeedPanel({
       : (prefetchedMessages ?? fallbackMessages);
   const { messages, loading: messagesLoading, error: messagesError } = resolvedMessages;
 
+  const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
 
@@ -109,18 +110,38 @@ export function ChatFeedPanel({
     pinnedToBottomRef.current = distanceFromBottom < 48;
   };
 
-  useEffect(() => {
+  const keepBottomVisibleIfPinned = useCallback((): void => {
     const el = scrollRef.current;
     if (el === null || !pinnedToBottomRef.current) {
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, activeProject?.id]);
+  }, []);
+
+  useEffect(() => {
+    keepBottomVisibleIfPinned();
+  }, [messages.length, activeProject?.id, keepBottomVisibleIfPinned]);
+
+  // Preserve stick-to-bottom automatically whenever the Feed viewport shrinks (e.g. prompt composer expands)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el === null || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      keepBottomVisibleIfPinned();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [keepBottomVisibleIfPinned]);
 
   const activeError = projectError ?? messagesError;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div ref={feedContainerRef} className="flex h-full min-h-0 flex-col">
       {/* Compact Project Selector + Status + Pause/Resume Header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -315,11 +336,13 @@ export function ChatFeedPanel({
           mode={isDraftingNew ? 'new' : 'revision'}
           selectedProject={activeProject}
           disabled={!companyReady}
+          feedContainerRef={feedContainerRef}
           onCreateProject={async (input) => {
             await onCreateProject(input);
             setPromptMode('revision');
           }}
           onSubmitRevision={onSubmitRevision}
+          onPromptHeightChange={keepBottomVisibleIfPinned}
         />
       )}
 

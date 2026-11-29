@@ -4,6 +4,10 @@ import type {
   AgentVisualState,
   ClientEventType,
   DeskPosition,
+  OfficeEmoteKey,
+  PresenceEmotePayload,
+  PresenceMovePayload,
+  RemotePresencePeer,
 } from '@poh-company/shared';
 import {
   Application,
@@ -32,6 +36,7 @@ import {
   type LightingMode,
 } from '@/features/office-canvas/day-night-lighting';
 import { DoorSprite, type DoorTextureSet } from '@/features/office-canvas/door-sprite';
+import { EmoteBubbleLayer } from '@/features/office-canvas/emote-bubble-layer';
 import { FootstepDustLayer } from '@/features/office-canvas/footstep-dust-layer';
 import { IdleBreakScheduler } from '@/features/office-canvas/idle-break-scheduler';
 import { InteractionPromptLayer } from '@/features/office-canvas/interaction-prompt-layer';
@@ -85,6 +90,10 @@ import {
   type LoadedVisitorTextures,
   type VisitorSkinKey,
 } from '@/features/office-canvas/pixel-asset-loader';
+import {
+  RemotePeerManager,
+  toRemoteVisitorEntityId,
+} from '@/features/office-canvas/remote-peer-manager';
 import { SpeechBubbleLayer } from '@/features/office-canvas/speech-bubble-layer';
 import type { OfficeAgentEntity } from '@/features/office-canvas/use-company-agents';
 import { VisitorSprite } from '@/features/office-canvas/visitor-sprite';
@@ -94,6 +103,14 @@ export interface SelectedAgentInfo {
   readonly agent: Agent;
   readonly state: AgentVisualState;
   readonly lastMessage: string | null;
+}
+
+export interface LocalPlayerMoveEvent {
+  readonly controlledAgentId: string | null;
+  readonly gridX: number;
+  readonly gridY: number;
+  readonly facingSign: 1 | -1;
+  readonly isMoving: boolean;
 }
 
 export interface OfficeSceneOptions {
@@ -111,11 +128,17 @@ export interface OfficeSceneOptions {
   readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
   readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
+  readonly onInteractionTargetChange?: (target: InteractionTarget | null) => void;
+  readonly onPinchStateChange?: (isPinching: boolean) => void;
   readonly isVisitorMode?: boolean;
   readonly visitorDisplayName?: string;
   readonly mailboxUnreadCount?: number;
   readonly onOpenMailbox?: () => void;
   readonly onWarpSound?: (kind: 'in' | 'out') => void;
+  readonly onRemoteWarpSound?: (kind: 'in' | 'out') => void;
+  readonly onLocalPlayerMove?: (state: LocalPlayerMoveEvent) => void;
+  readonly onLocalEmote?: (emote: OfficeEmoteKey, targetEntityId: string | null) => void;
+  readonly onLocalVisitorSkinReady?: (skinKey: VisitorSkinKey) => void;
 }
 
 interface DeskVisual {
@@ -157,8 +180,13 @@ export class OfficeScene {
   private readonly onFootstepSurface?: (surface: FloorSurfaceKind) => void;
   private readonly onInteractSound?: (kind: 'buff' | 'greet') => void;
   private readonly onOpenBoardSummary?: (board: BoardTargetInfo) => void;
+  private readonly onInteractionTargetChange?: (target: InteractionTarget | null) => void;
+  private readonly onPinchStateChange?: (isPinching: boolean) => void;
   private readonly onOpenMailbox?: () => void;
   private readonly onWarpSound?: (kind: 'in' | 'out') => void;
+  private readonly onRemoteWarpSound?: (kind: 'in' | 'out') => void;
+  private readonly onLocalPlayerMove?: (state: LocalPlayerMoveEvent) => void;
+  private readonly onLocalEmote?: (emote: OfficeEmoteKey, targetEntityId: string | null) => void;
   private readonly isVisitorMode: boolean;
   private visitorDisplayName: string;
   private readonly playerController: AgentPlayerController;
@@ -168,13 +196,18 @@ export class OfficeScene {
   private readonly footstepDustLayer: FootstepDustLayer;
   private readonly warpEffectLayer: WarpEffectLayer;
   private readonly speechBubbleLayer: SpeechBubbleLayer;
+  private readonly emoteBubbleLayer: EmoteBubbleLayer;
   private readonly interactionPromptLayer: InteractionPromptLayer;
+  private readonly remotePeerManager: RemotePeerManager;
   private readonly coworkerBumpCooldownById = new Map<string, number>();
   private readonly npcDustTrackById = new Map<
     string,
     { lastX: number; lastY: number; strideAcc: number }
   >();
   private activeInteractionTarget: InteractionTarget | null = null;
+  private lastEmittedInteractionId: string | null = null;
+  private touchPanBlocked = false;
+  private suppressManualTapUntilMs = 0;
 
   private app: Application | null = null;
   private worldContainer: Container | null = null;
@@ -221,6 +254,7 @@ export class OfficeScene {
   private visitorTextures: LoadedVisitorTextures | null = null;
   private visitorSprite: VisitorSprite | null = null;
   private hasPlayedVisitorWarpIn = false;
+  private isLocalWarpAnimating = false;
   private activeWarpOutPromise: Promise<void> | null = null;
   private mailboxUnreadCount = 0;
   private mailboxAnchorWorldPos: IsoPoint | null = null;
@@ -241,13 +275,19 @@ export class OfficeScene {
     this.onFootstepSurface = options.onFootstepSurface;
     this.onInteractSound = options.onInteractSound;
     this.onOpenBoardSummary = options.onOpenBoardSummary;
+    this.onInteractionTargetChange = options.onInteractionTargetChange;
+    this.onPinchStateChange = options.onPinchStateChange;
     this.onOpenMailbox = options.onOpenMailbox;
     this.onWarpSound = options.onWarpSound;
+    this.onRemoteWarpSound = options.onRemoteWarpSound;
+    this.onLocalPlayerMove = options.onLocalPlayerMove;
+    this.onLocalEmote = options.onLocalEmote;
     this.isVisitorMode = options.isVisitorMode === true;
     this.visitorDisplayName = options.visitorDisplayName?.trim() || 'Visitor';
     this.mailboxUnreadCount = Math.max(0, options.mailboxUnreadCount ?? 0);
     if (this.isVisitorMode) {
       this.visitorSkinKey = pickRandomVisitorSkin();
+      options.onLocalVisitorSkinReady?.(this.visitorSkinKey);
     }
     this.walkability = new OfficeWalkability(this.floorplan);
     this.dayNightLighting = new DayNightLighting(
@@ -258,7 +298,23 @@ export class OfficeScene {
     this.footstepDustLayer = new FootstepDustLayer(this.activeThemeId);
     this.warpEffectLayer = new WarpEffectLayer();
     this.speechBubbleLayer = new SpeechBubbleLayer();
+    this.emoteBubbleLayer = new EmoteBubbleLayer();
     this.interactionPromptLayer = new InteractionPromptLayer();
+    this.remotePeerManager = new RemotePeerManager({
+      floorplan: this.floorplan,
+      warpEffectLayer: this.warpEffectLayer,
+      footstepDustLayer: this.footstepDustLayer,
+      getEntityLayer: () => this.entityLayer,
+      getOverlayLabelLayer: () => this.overlayLabelLayer,
+      getThemeId: () => this.activeThemeId,
+      getFxAssets: () => this.loadedAssets?.fx ?? null,
+      getCharacterAnchor: () => this.loadedAssets?.theme.manifest.anchors.character,
+      resolveAgentSprite: (agentId) => this.spritesById.get(agentId),
+      isAgentLocallyControlled: (agentId) => this.playerController.isControlling(agentId),
+      onRemoteWarpSound: (kind) => {
+        this.onRemoteWarpSound?.(kind);
+      },
+    });
     this.idleBreakScheduler = new IdleBreakScheduler({
       floorplan: this.floorplan,
       getWalkability: () => this.walkability,
@@ -286,8 +342,18 @@ export class OfficeScene {
       onControlCompleted: (agentId) => {
         this.activeInteractionTarget = null;
         this.interactionPromptLayer.setTarget(null);
+        this.emitInteractionTargetIfChanged(null);
         this.camera?.clearFollowTarget();
         this.camera?.animateToOverview();
+        if (!this.isVisitorMode) {
+          this.onLocalPlayerMove?.({
+            controlledAgentId: null,
+            gridX: this.floorplan.visitorSpawnGrid.x,
+            gridY: this.floorplan.visitorSpawnGrid.y,
+            facingSign: 1,
+            isMoving: false,
+          });
+        }
         const queuedHandoff = this.pendingControlledHandoff;
         if (queuedHandoff !== null && queuedHandoff.senderAgentId === agentId) {
           this.pendingControlledHandoff = null;
@@ -315,6 +381,25 @@ export class OfficeScene {
       },
       onInteractPressed: () => {
         this.handleInteractPressed();
+      },
+      onLocalPositionUpdate: (state) => {
+        this.onLocalPlayerMove?.({
+          controlledAgentId: state.entityKind === 'agent' ? state.entityId : null,
+          gridX: state.gridX,
+          gridY: state.gridY,
+          facingSign: state.facingSign,
+          isMoving: state.isMoving,
+        });
+      },
+      onQuickEmote: (emote) => {
+        const controlledId = this.playerController.getControlledAgentId();
+        if (controlledId === null) {
+          return;
+        }
+        const entity = this.resolveControllableEntity(controlledId);
+        this.emoteBubbleLayer.showEmote(controlledId, emote);
+        this.onInteractSound?.('greet');
+        this.onLocalEmote?.(emote, entity?.kind === 'agent' ? entity.id : null);
       },
     });
   }
@@ -366,6 +451,7 @@ export class OfficeScene {
       this.warpEffectLayer.container,
       this.overlayLabelLayer,
       this.speechBubbleLayer.container,
+      this.emoteBubbleLayer.container,
       this.interactionPromptLayer.container,
     );
     app.stage.addChild(this.worldContainer);
@@ -393,7 +479,14 @@ export class OfficeScene {
           this.setAutoDirectorEnabled(false);
         }
       },
+      onPinchStateChange: (isPinching) => {
+        if (isPinching) {
+          this.playerController.clearAnalogInput();
+        }
+        this.onPinchStateChange?.(isPinching);
+      },
     });
+    this.camera.setTouchPanBlocked(this.touchPanBlocked);
 
     this.unsubscribeBus = this.eventBus.onAny((event, payload) => {
       this.handleBusEvent(event, payload);
@@ -535,6 +628,70 @@ export class OfficeScene {
     this.playerController.requestManualExit();
   }
 
+  public setTouchAnalogInput(screenDx: number, screenDy: number): void {
+    this.playerController.setAnalogInput(screenDx, screenDy);
+  }
+
+  public clearTouchAnalogInput(): void {
+    this.playerController.clearAnalogInput();
+  }
+
+  public triggerInteract(): void {
+    this.playerController.triggerActiveInteraction();
+  }
+
+  public setTouchPanBlocked(blocked: boolean): void {
+    this.touchPanBlocked = blocked;
+    this.camera?.setTouchPanBlocked(blocked);
+  }
+
+  public suppressManualFloorTap(durationMs = 200): void {
+    this.suppressManualTapUntilMs = Math.max(
+      this.suppressManualTapUntilMs,
+      performance.now() + durationMs,
+    );
+  }
+
+  public getLocalVisitorSkinKey(): VisitorSkinKey | null {
+    return this.visitorSkinKey;
+  }
+
+  public syncRemotePeers(peers: readonly RemotePresencePeer[]): void {
+    this.remotePeerManager.syncPeers(peers);
+  }
+
+  public handleRemotePeerJoin(peer: RemotePresencePeer): void {
+    this.remotePeerManager.handlePeerJoin(peer);
+  }
+
+  public applyRemoteMove(payload: PresenceMovePayload): void {
+    this.remotePeerManager.applyRemoteMove(payload);
+  }
+
+  public triggerRemoteEmote(payload: PresenceEmotePayload): void {
+    const entityId =
+      payload.targetEntityId !== null
+        ? payload.targetEntityId
+        : toRemoteVisitorEntityId(payload.sessionId);
+    const anchor = this.remotePeerManager.resolveHeadAnchorForRemote(
+      payload.sessionId,
+      payload.targetEntityId,
+    );
+    if (anchor === null) {
+      return;
+    }
+    this.emoteBubbleLayer.showEmote(entityId, payload.emote);
+    this.onInteractSound?.('greet');
+  }
+
+  public triggerRemoteWarpOut(sessionId: string): void {
+    this.remotePeerManager.triggerWarpOutAndRemove(sessionId);
+  }
+
+  public triggerLocalEmote(emote: OfficeEmoteKey): boolean {
+    return this.playerController.triggerQuickEmote(emote);
+  }
+
   public setMailboxUnreadCount(count: number): void {
     const normalized = Math.max(0, Math.floor(count));
     if (this.mailboxUnreadCount === normalized) {
@@ -558,10 +715,12 @@ export class OfficeScene {
     }
 
     const visitor = this.visitorSprite;
+    this.isLocalWarpAnimating = true;
     this.playerController.setInputLocked(true);
     this.activeInteractionTarget = null;
     this.interactionPromptLayer.setTarget(null);
     this.playerController.setNearbyInteractionLabel(null);
+    this.emitInteractionTargetIfChanged(null);
 
     this.speechBubbleLayer.showBubble({
       agentId: visitor.id,
@@ -593,6 +752,7 @@ export class OfficeScene {
     });
 
     this.activeWarpOutPromise = Promise.race([warpPromise, safetyTimeout]).then(() => {
+      this.isLocalWarpAnimating = false;
       if (!this.isDestroyed && this.visitorSprite === visitor) {
         visitor.setVisible(false);
       }
@@ -605,12 +765,31 @@ export class OfficeScene {
     this.pendingControlledHandoff = null;
     this.activeInteractionTarget = null;
     this.interactionPromptLayer.setTarget(null);
+    this.emitInteractionTargetIfChanged(null);
     const wasControlling = this.playerController.isControlling();
     this.playerController.forceReset();
     if (wasControlling) {
       this.camera?.clearFollowTarget();
       this.camera?.animateToOverview();
+      if (!this.isVisitorMode) {
+        this.onLocalPlayerMove?.({
+          controlledAgentId: null,
+          gridX: this.floorplan.visitorSpawnGrid.x,
+          gridY: this.floorplan.visitorSpawnGrid.y,
+          facingSign: 1,
+          isMoving: false,
+        });
+      }
     }
+  }
+
+  private emitInteractionTargetIfChanged(target: InteractionTarget | null): void {
+    const nextId = target?.id ?? null;
+    if (nextId === this.lastEmittedInteractionId) {
+      return;
+    }
+    this.lastEmittedInteractionId = nextId;
+    this.onInteractionTargetChange?.(target);
   }
 
   private resolveControllableEntity(entityId: string): ControllableEntity | undefined {
@@ -714,7 +893,12 @@ export class OfficeScene {
   }
 
   private handleManualFloorClick(globalPoint: PointData): void {
-    if (this.worldContainer === null || this.playerController.getMode() !== 'manual') {
+    if (
+      this.worldContainer === null ||
+      this.playerController.getMode() !== 'manual' ||
+      this.playerController.hasActiveAnalogInput() ||
+      performance.now() < this.suppressManualTapUntilMs
+    ) {
       return;
     }
     const worldPt = this.worldContainer.toLocal(globalPoint);
@@ -845,7 +1029,9 @@ export class OfficeScene {
     this.footstepDustLayer.destroy();
     this.warpEffectLayer.destroy();
     this.speechBubbleLayer.destroy();
+    this.emoteBubbleLayer.destroy();
     this.interactionPromptLayer.destroy();
+    this.remotePeerManager.destroy();
     this.coworkerBumpCooldownById.clear();
     this.npcDustTrackById.clear();
     this.camera?.destroy();
@@ -918,6 +1104,7 @@ export class OfficeScene {
       this.visitorSprite.destroy();
       this.visitorSprite = null;
     }
+    this.remotePeerManager.clearVisualSpritesOnly();
     if (this.mailboxBadgeContainer !== null) {
       this.mailboxBadgeContainer.removeFromParent();
       this.mailboxBadgeContainer.destroy(destroyOpts);
@@ -1105,13 +1292,16 @@ export class OfficeScene {
         this.startVisitorWarpInSequence(this.visitorSprite);
       } else {
         this.playerController.syncAfterRebuild(preservedVisitorPos);
-        if (this.warpEffectLayer.isAnimating()) {
+        if (this.isLocalWarpAnimating) {
           this.playerController.setInputLocked(true);
         }
       }
     } else {
       this.playerController.syncAfterRebuild(preservedControlledPos);
     }
+
+    // 9. Re-mount any live multiplayer remote visitors cleanly onto the freshly built layers
+    this.remotePeerManager.remountAfterSceneRebuild();
 
     // Preserve active selection highlight & refresh inspector metadata after entity updates
     if (this.selectedAgentId !== null) {
@@ -1381,6 +1571,7 @@ export class OfficeScene {
 
   private startVisitorWarpInSequence(visitor: VisitorSprite): void {
     this.hasPlayedVisitorWarpIn = true;
+    this.isLocalWarpAnimating = true;
     visitor.setWarpVisual(0, 0.58, 1.35, -18);
 
     this.playerController.startControl(visitor.id, {
@@ -1410,6 +1601,7 @@ export class OfficeScene {
         this.visitorSprite.setWarpVisual(Math.min(1, eased * 1.15), scaleX, scaleY, offsetY);
       })
       .then(() => {
+        this.isLocalWarpAnimating = false;
         if (this.isDestroyed || this.visitorSprite === null) {
           return;
         }
@@ -1895,7 +2087,11 @@ export class OfficeScene {
     this.dayNightLighting.tick(deltaSec);
     this.ambientFxLayer.setNightIntensity(this.dayNightLighting.getNightIntensity());
 
-    const walkingPositions: DeskPosition[] = [...this.idleBreakScheduler.getActiveWalkingPositions()];
+    this.remotePeerManager.tick(deltaSec);
+    const walkingPositions: DeskPosition[] = [
+      ...this.idleBreakScheduler.getActiveWalkingPositions(),
+      ...this.remotePeerManager.getActiveWalkingPositions(),
+    ];
     if (this.visitorSprite !== null) {
       this.visitorSprite.tick(deltaSec);
       walkingPositions.push(this.visitorSprite.getCurrentGridPosition());
@@ -1977,7 +2173,7 @@ export class OfficeScene {
       this.playerController.getMode() === 'manual' &&
       controlledId !== null &&
       controlledEntity !== undefined &&
-      !this.warpEffectLayer.isAnimating()
+      !this.isLocalWarpAnimating
     ) {
       const playerGrid = controlledEntity.getCurrentGridPosition();
       const nearest = findNearestInteractionTarget(
@@ -1989,6 +2185,7 @@ export class OfficeScene {
       this.activeInteractionTarget = nearest;
       this.interactionPromptLayer.setTarget(nearest);
       this.playerController.setNearbyInteractionLabel(nearest?.label ?? null);
+      this.emitInteractionTargetIfChanged(nearest);
 
       const nowMs = Date.now();
       for (const coworker of coworkerCandidates) {
@@ -2009,6 +2206,7 @@ export class OfficeScene {
         this.activeInteractionTarget = null;
         this.interactionPromptLayer.setTarget(null);
         this.playerController.setNearbyInteractionLabel(null);
+        this.emitInteractionTargetIfChanged(null);
       }
     }
 
@@ -2020,7 +2218,7 @@ export class OfficeScene {
     this.footstepDustLayer.tick(deltaSec);
     this.ambientFxLayer.tick(deltaSec, workingDeskPoints);
     this.warpEffectLayer.tick(deltaSec);
-    this.speechBubbleLayer.tick(deltaSec, (entityId) => {
+    const resolveHeadAnchor = (entityId: string): IsoPoint | null => {
       const agentHead = this.spritesById.get(entityId)?.getHeadAnchorWorldPos();
       if (agentHead !== undefined) {
         return agentHead;
@@ -2028,8 +2226,10 @@ export class OfficeScene {
       if (this.visitorSprite !== null && this.visitorSprite.id === entityId) {
         return this.visitorSprite.getHeadAnchorWorldPos();
       }
-      return null;
-    });
+      return this.remotePeerManager.resolveHeadAnchorByEntityId(entityId);
+    };
+    this.speechBubbleLayer.tick(deltaSec, resolveHeadAnchor);
+    this.emoteBubbleLayer.tick(deltaSec, resolveHeadAnchor);
     this.interactionPromptLayer.tick(deltaSec);
     this.renderFxLayer(deltaSec);
     this.emitVisualStatesIfChanged();

@@ -1,7 +1,11 @@
 import type {
   Agent,
   Company,
+  OfficeEmoteKey,
+  PresenceEmotePayload,
+  PresenceMovePayload,
   Project,
+  RemotePresencePeer,
   WorkflowEdge,
   WorkflowGraph,
   WorkflowNode,
@@ -40,10 +44,12 @@ import {
   OfficeCanvas,
   type FloorSurfaceKind,
   type LightingMode,
+  type LocalPlayerMoveEvent,
   type OfficeCanvasHandle,
   type OfficeCanvasStateSnapshot,
   type OfficeThemeId,
 } from '@/features/office-canvas';
+import { useOfficePresence } from '@/features/presence';
 import { PreviewPanel } from '@/features/preview-panel';
 import { useShowcaseSettings } from '@/features/showcase';
 import {
@@ -175,12 +181,52 @@ export function CompanyRoom() {
   });
   const officeCanvasRef = useRef<OfficeCanvasHandle | null>(null);
   const isVisitorExitingRef = useRef(false);
+  const [localVisitorSkinKey, setLocalVisitorSkinKey] = useState<string | null>(null);
   const soundPrefs = useSoundPreferences();
 
   const visitorDisplayName = useMemo(
     () => deriveDefaultSenderName(user?.email),
     [user?.email],
   );
+
+  const handlePresencePeersSync = useCallback((peers: readonly RemotePresencePeer[]): void => {
+    officeCanvasRef.current?.syncRemotePeers(peers);
+  }, []);
+
+  const handlePresencePeerJoin = useCallback((peer: RemotePresencePeer): void => {
+    officeCanvasRef.current?.handleRemotePeerJoin(peer);
+  }, []);
+
+  const handlePresencePeerLeave = useCallback((peerSessionId: string): void => {
+    officeCanvasRef.current?.triggerRemoteWarpOut(peerSessionId);
+  }, []);
+
+  const handlePresenceRemoteMove = useCallback((payload: PresenceMovePayload): void => {
+    officeCanvasRef.current?.applyRemoteMove(payload);
+  }, []);
+
+  const handlePresenceRemoteEmote = useCallback((payload: PresenceEmotePayload): void => {
+    officeCanvasRef.current?.triggerRemoteEmote(payload);
+  }, []);
+
+  const handlePresenceRemoteWarpOut = useCallback((peerSessionId: string): void => {
+    officeCanvasRef.current?.triggerRemoteWarpOut(peerSessionId);
+  }, []);
+
+  const presence = useOfficePresence({
+    companyId: company?.id,
+    userId: user?.id,
+    role: isOwner ? 'owner' : 'visitor',
+    displayName: visitorDisplayName,
+    skinKey: isVisitor ? localVisitorSkinKey : null,
+    onPeersSync: handlePresencePeersSync,
+    onPeerJoin: handlePresencePeerJoin,
+    onPeerLeave: handlePresencePeerLeave,
+    onRemoteMove: handlePresenceRemoteMove,
+    onRemoteEmote: handlePresenceRemoteEmote,
+    onRemoteWarpOut: handlePresenceRemoteWarpOut,
+  });
+
   const mailbox = useVisitorMailbox({
     companyId: company?.id,
     userEmail: user?.email,
@@ -425,6 +471,28 @@ export function CompanyRoom() {
     });
   }, []);
 
+  const handleRemoteWarpSound = useCallback((kind: 'in' | 'out'): void => {
+    void soundFxController.play(kind === 'in' ? 'warp:in' : 'warp:out');
+  }, []);
+
+  const handleLocalPlayerMove = useCallback(
+    (state: LocalPlayerMoveEvent): void => {
+      presence.publishLocalMove(state);
+    },
+    [presence.publishLocalMove],
+  );
+
+  const handleLocalEmote = useCallback(
+    (emote: OfficeEmoteKey, targetEntityId: string | null): void => {
+      presence.broadcastEmote(emote, targetEntityId);
+    },
+    [presence.broadcastEmote],
+  );
+
+  const handleLocalVisitorSkinReady = useCallback((skinKey: string): void => {
+    setLocalVisitorSkinKey(skinKey);
+  }, []);
+
   const handleMailboxSentSound = useCallback((): void => {
     void soundFxController.play('mailbox:send', { bypassCooldown: true });
   }, []);
@@ -445,6 +513,7 @@ export function CompanyRoom() {
       isVisitorExitingRef.current = true;
       setMailboxOpen(false);
       setCommandPaletteOpen(false);
+      presence.broadcastWarpOut();
 
       const warpPromise = officeCanvasRef.current?.triggerVisitorWarpOut() ?? Promise.resolve();
       const hardCapPromise = new Promise<void>((resolve) => {
@@ -455,7 +524,7 @@ export function CompanyRoom() {
         proceed();
       });
     },
-    [isVisitor],
+    [isVisitor, presence.broadcastWarpOut],
   );
 
   const handleRequestVisitorExit = useCallback((): void => {
@@ -724,6 +793,8 @@ export function CompanyRoom() {
       isReadOnlyVisitor={isVisitor}
       visitorDisplayName={visitorDisplayName}
       mailboxUnreadCount={isOwner ? mailbox.unreadCount : 0}
+      onlineCount={presence.onlineCount}
+      remotePeers={presence.remotePeers}
       syncedThemeId={syncedShowcaseThemeId}
       syncedLightingMode={syncedShowcaseLightingMode}
       onEditAgent={isOwner ? handleEditAgentFromInspector : undefined}
@@ -735,8 +806,12 @@ export function CompanyRoom() {
       onFootstepSurface={handleOfficeFootstepSurface}
       onInteractSound={handleOfficeInteractSound}
       onWarpSound={handleOfficeWarpSound}
+      onRemoteWarpSound={handleRemoteWarpSound}
       onOpenMailbox={handleOpenMailbox}
       onRequestVisitorExit={isVisitor ? handleRequestVisitorExit : undefined}
+      onLocalPlayerMove={handleLocalPlayerMove}
+      onLocalEmote={handleLocalEmote}
+      onLocalVisitorSkinReady={handleLocalVisitorSkinReady}
       onStateSnapshot={setOfficeSnapshot}
     />
   );

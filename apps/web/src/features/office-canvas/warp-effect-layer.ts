@@ -65,7 +65,7 @@ export class WarpEffectLayer {
   public readonly container: Container;
   private readonly beamGraphics: Graphics;
   private readonly particleGraphics: Graphics;
-  private activeWarp: ActiveWarpAnimation | null = null;
+  private readonly activeWarps: ActiveWarpAnimation[] = [];
   private readonly sparkles: WarpSparkle[] = [];
 
   public constructor() {
@@ -96,15 +96,18 @@ export class WarpEffectLayer {
   }
 
   public isAnimating(): boolean {
-    return this.activeWarp !== null;
+    return this.activeWarps.length > 0;
   }
 
   public tick(deltaSec: number): void {
     this.beamGraphics.clear();
     this.particleGraphics.clear();
 
-    if (this.activeWarp !== null) {
-      const anim = this.activeWarp;
+    for (let i = this.activeWarps.length - 1; i >= 0; i -= 1) {
+      const anim = this.activeWarps[i];
+      if (anim === undefined) {
+        continue;
+      }
       anim.ageSec += deltaSec;
       const rawProgress = Math.min(1, anim.ageSec / anim.durationSec);
       anim.onProgress?.(rawProgress);
@@ -120,10 +123,8 @@ export class WarpEffectLayer {
       }
 
       if (rawProgress >= 1) {
-        const done = anim.resolve;
-        this.activeWarp = null;
-        this.beamGraphics.clear();
-        done();
+        this.activeWarps.splice(i, 1);
+        anim.resolve();
       }
     }
 
@@ -150,10 +151,9 @@ export class WarpEffectLayer {
   }
 
   public clear(): void {
-    if (this.activeWarp !== null) {
-      const resolvePrev = this.activeWarp.resolve;
-      this.activeWarp = null;
-      resolvePrev();
+    const pending = this.activeWarps.splice(0, this.activeWarps.length);
+    for (const anim of pending) {
+      anim.resolve();
     }
     this.sparkles.length = 0;
     this.beamGraphics.clear();
@@ -174,12 +174,6 @@ export class WarpEffectLayer {
     durationSec: number,
     onProgress?: (progress: number) => void,
   ): Promise<void> {
-    if (this.activeWarp !== null) {
-      const prevResolve = this.activeWarp.resolve;
-      this.activeWarp = null;
-      prevResolve();
-    }
-
     const colors = resolveWarpColors(themeId);
     // Initial burst of crisp pixel sparkles
     for (let i = 0; i < 8; i += 1) {
@@ -197,7 +191,7 @@ export class WarpEffectLayer {
     }
 
     return new Promise<void>((resolve) => {
-      this.activeWarp = {
+      this.activeWarps.push({
         mode,
         worldX,
         worldY,
@@ -207,7 +201,7 @@ export class WarpEffectLayer {
         resolve,
         ageSec: 0,
         spawnAccumulator: 0,
-      };
+      });
     });
   }
 

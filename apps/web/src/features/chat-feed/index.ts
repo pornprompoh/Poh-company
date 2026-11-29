@@ -24,6 +24,20 @@ export {
   type PromptBarMode,
 } from '@/features/chat-feed/project-prompt-bar';
 export {
+  PromptResizeHandle,
+  type PromptResizeHandleProps,
+} from '@/features/chat-feed/prompt-resize-handle';
+export {
+  DEFAULT_PROMPT_HEIGHT_PX,
+  MAX_FEED_RATIO,
+  MIN_PROMPT_HEIGHT_PX,
+  PROMPT_HEIGHT_STORAGE_KEY,
+  computeMaxPromptHeightPx,
+  useResizablePrompt,
+  type UseResizablePromptOptions,
+  type UseResizablePromptResult,
+} from '@/features/chat-feed/use-resizable-prompt';
+export {
   QueueStatusPill,
   type QueueStatusPillProps,
 } from '@/features/chat-feed/queue-status-pill';
