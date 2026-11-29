@@ -33,7 +33,10 @@ import {
 } from '../../tools/storage-cleaner.tool.js';
 import { TerminalWhitelistTool } from '../../tools/terminal-whitelist.tool.js';
 import { AgentPermissionError, assertAgentToolAllowed } from '../tool-guard.js';
-import { VisualReviewerAgent } from '../visual-reviewer.agent.js';
+import {
+  VisualReviewerAgent,
+  startEphemeralStaticServer,
+} from '../visual-reviewer.agent.js';
 
 const VISUAL_COMPANY: Company = {
   id: 'comp-visual',
@@ -962,5 +965,32 @@ describe('Phase 3 Step 3.3 — Visual QA, WebP Storage Cleaner & Visual Reviewer
     assert.ok(result.summary.includes('h1=48px'));
     const report = await sandbox.readFile('VISUAL_REPORT.md');
     assert.ok(report.includes('**PASS**'));
+  });
+
+  it('startEphemeralStaticServer returns JSON 404 on /api/* and 404 on missing assets instead of serving index.html (<!DOCTYPE)', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'visual-static-404-safety',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile('public/index.html', '<!DOCTYPE html><html><body><h1>Hi</h1></body></html>\n');
+
+    const staticServer = await startEphemeralStaticServer(sandbox.projectRoot, 'public/index.html');
+    try {
+      const rootRes = await fetch(`${staticServer.url}/`);
+      assert.equal(rootRes.status, 200);
+      assert.ok((await rootRes.text()).includes('<h1>Hi</h1>'));
+
+      const apiRes = await fetch(`${staticServer.url}/api/notes`);
+      assert.equal(apiRes.status, 404);
+      const apiJson = (await apiRes.json()) as { error?: string };
+      assert.ok(typeof apiJson.error === 'string' && apiJson.error.includes('/api/notes'));
+
+      const missingAssetRes = await fetch(`${staticServer.url}/styles.css`);
+      assert.equal(missingAssetRes.status, 404);
+    } finally {
+      await staticServer.close();
+    }
   });
 });

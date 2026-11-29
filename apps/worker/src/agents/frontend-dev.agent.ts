@@ -141,6 +141,55 @@ async function runFrontendBuildSafely(
   }
 }
 
+async function preserveExistingBackendScripts(
+  context: AgentStepContext,
+  nextPackageJsonRaw: string,
+): Promise<string> {
+  if (!(await context.sandbox.exists('package.json'))) {
+    return nextPackageJsonRaw;
+  }
+  try {
+    const existingParsed: unknown = JSON.parse(await context.sandbox.readFile('package.json'));
+    const nextParsed: unknown = JSON.parse(nextPackageJsonRaw);
+    if (!isRecord(existingParsed) || !isRecord(nextParsed)) {
+      return nextPackageJsonRaw;
+    }
+
+    const existingScripts = isRecord(existingParsed.scripts) ? existingParsed.scripts : {};
+    const nextScripts: Record<string, unknown> = isRecord(nextParsed.scripts)
+      ? { ...nextParsed.scripts }
+      : {};
+    let changed = false;
+
+    for (const key of ['start', 'dev', 'test'] as const) {
+      const existingVal = existingScripts[key];
+      const nextVal = nextScripts[key];
+      if (
+        typeof existingVal === 'string' &&
+        existingVal.trim().length > 0 &&
+        (typeof nextVal !== 'string' || nextVal.trim().length === 0)
+      ) {
+        nextScripts[key] = existingVal;
+        changed = true;
+      }
+    }
+
+    const merged: Record<string, unknown> = { ...nextParsed, scripts: nextScripts };
+    if (
+      typeof existingParsed.type === 'string' &&
+      existingParsed.type.trim().length > 0 &&
+      typeof nextParsed.type !== 'string'
+    ) {
+      merged.type = existingParsed.type;
+      changed = true;
+    }
+
+    return changed ? `${JSON.stringify(merged, null, 2)}\n` : nextPackageJsonRaw;
+  } catch {
+    return nextPackageJsonRaw;
+  }
+}
+
 export class FrontendDevAgent implements AgentStepHandler {
   public async execute(context: AgentStepContext): Promise<AgentStepResult> {
     assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
@@ -254,14 +303,14 @@ export class FrontendDevAgent implements AgentStepHandler {
       '{',
       '  "summary": "<concise 1-2 sentence English or Thai summary of UI changes (NEVER Chinese)>",',
       '  "patches": [{ "path": "relative/existing-file.js", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
-      '  "files": [{ "path": "relative/path.tsx", "content": "<full file contents>" }],',
+      '  "files": [{ "path": "public/index.html", "content": "<full file contents>" }],',
       '  "buildCommand": { "command": "pnpm", "args": ["run", "build"] },',
       '  "notes": "<short implementation notes for QA>"',
       '}',
       'Rules:',
       '1. Follow DESIGN.md tokens and responsive rules for BOTH 1440px and 390px (zero horizontal overflow on 390px, include loading/empty/error states). Keep 1 file = 1 responsibility. No any.',
       '2. STRICT API CONTRACT RULE: Match the exact Route Path, HTTP Method, and JSON field names specified in ARCHITECTURE.md and BACKEND_HANDOFF.md. Always call relative API URLs ("/api/...") when served from the same server.',
-      '3. ZERO-DEPENDENCY RULE: Do NOT require uninstalled npm packages, bundlers, or fragile external CDNs. Place the entry HTML at `public/index.html` (with clean semantic HTML/CSS/vanilla JS in `public/`) and cross-platform Node.js scripts in package.json (never use Unix-only cp -r, mkdir -p, or rm -rf).',
+      '3. ZERO-DEPENDENCY RULE: Use Pure HTML5, CSS3, and Vanilla JS in `public/` (`public/index.html`, `public/styles.css`, `public/app.js`). NEVER create `.jsx`/`.tsx` React files, Vite configs, or browser ES `import` statements for React/third-party packages unless `package.json` actually declares `react` in dependencies, and NEVER wipe existing `start`/`test` scripts from `package.json` (never use Unix-only cp -r, mkdir -p, or rm -rf).',
       editStrategyRule,
     ].join('\n');
 
@@ -336,7 +385,11 @@ export class FrontendDevAgent implements AgentStepHandler {
       if (patchToApply.files.length > 0) {
         assertAgentToolAllowed(context.agent, 'write_file', context.roleKey);
         for (const file of patchToApply.files) {
-          const result = await context.sandbox.writeFile(file.path, file.content);
+          let contentToWrite = file.content;
+          if (file.path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === 'package.json') {
+            contentToWrite = await preserveExistingBackendScripts(context, file.content);
+          }
+          const result = await context.sandbox.writeFile(file.path, contentToWrite);
           writtenFilesSet.add(result.path);
           touchedThisPass.push(result.path);
         }

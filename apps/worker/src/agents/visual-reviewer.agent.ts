@@ -100,41 +100,42 @@ function parseSimpleNodeScript(scriptBody: string): ParsedStartCommand | null {
 async function resolvePreviewStartCommand(
   context: AgentStepContext,
 ): Promise<ParsedStartCommand | null> {
-  if (!(await context.sandbox.exists('package.json'))) {
-    return null;
+  if (await context.sandbox.exists('package.json')) {
+    try {
+      const raw = await context.sandbox.readFile('package.json');
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed) && isRecord(parsed.scripts)) {
+        const scripts = parsed.scripts;
+        const preferredKey =
+          typeof scripts.start === 'string' && scripts.start.trim().length > 0
+            ? 'start'
+            : typeof scripts.dev === 'string' && scripts.dev.trim().length > 0
+              ? 'dev'
+              : typeof scripts.preview === 'string' && scripts.preview.trim().length > 0
+                ? 'preview'
+                : null;
+
+        if (preferredKey !== null) {
+          const scriptBody = String(scripts[preferredKey]);
+          const directNode = parseSimpleNodeScript(scriptBody);
+          if (directNode !== null) {
+            return directNode;
+          }
+          return { command: 'pnpm', args: ['run', preferredKey] };
+        }
+      }
+    } catch {
+      // Ignore malformed package.json and check server entry fallback below
+    }
   }
 
-  try {
-    const raw = await context.sandbox.readFile('package.json');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !isRecord(parsed.scripts)) {
-      return null;
+  for (const fallbackServerFile of ['server.mjs', 'src/server.mjs', 'server.js']) {
+    if (await context.sandbox.exists(fallbackServerFile)) {
+      return { command: 'node', args: [fallbackServerFile] };
     }
-
-    const scripts = parsed.scripts;
-    const preferredKey =
-      typeof scripts.start === 'string' && scripts.start.trim().length > 0
-        ? 'start'
-        : typeof scripts.dev === 'string' && scripts.dev.trim().length > 0
-          ? 'dev'
-          : typeof scripts.preview === 'string' && scripts.preview.trim().length > 0
-            ? 'preview'
-            : null;
-
-    if (preferredKey === null) {
-      return null;
-    }
-
-    const scriptBody = String(scripts[preferredKey]);
-    const directNode = parseSimpleNodeScript(scriptBody);
-    if (directNode !== null) {
-      return directNode;
-    }
-
-    return { command: 'pnpm', args: ['run', preferredKey] };
-  } catch {
-    return null;
   }
+
+  return null;
 }
 
 function parseVisionIssues(raw: unknown): VisualIssueItem[] {
@@ -227,7 +228,7 @@ function pickPreferredStaticEntry(htmlFiles: readonly string[]): string | null {
   return htmlFiles[0] ?? null;
 }
 
-async function startEphemeralStaticServer(
+export async function startEphemeralStaticServer(
   projectRoot: string,
   entryHtmlRelPath: string,
 ): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
@@ -240,6 +241,15 @@ async function startEphemeralStaticServer(
     void (async () => {
       try {
         const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (reqUrl.pathname.startsWith('/api/')) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              error: `API route "${reqUrl.pathname}" unavailable in static fallback server (ensure package.json defines scripts.start).`,
+            }),
+          );
+          return;
+        }
         const relPath =
           reqUrl.pathname === '/' ? defaultFileName : reqUrl.pathname.replace(/^\/+/, '');
         const candidate = path.resolve(serveRoot, relPath);
@@ -248,6 +258,13 @@ async function startEphemeralStaticServer(
         const targetFile = insideServeRoot ? candidate : entryAbs;
 
         const info = await stat(targetFile).catch(() => null);
+        if (reqUrl.pathname !== '/' && (info === null || !info.isFile())) {
+          if (path.extname(reqUrl.pathname).length > 0 || !insideServeRoot) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not Found');
+            return;
+          }
+        }
         const fileToRead = info !== null && info.isFile() ? targetFile : entryAbs;
         const ext = path.extname(fileToRead).toLowerCase();
         const body = await readFile(fileToRead);

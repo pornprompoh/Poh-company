@@ -160,3 +160,14 @@ test('smart-error-parser detects HTTP 404 local asset references (including mark
   assert.equal(evaluator404.diagnostics[0]?.assetPath, 'assets/app.css');
   assert.equal(evaluator404.targetRole, 'frontend_dev');
 });
+
+test('smart-error-parser routes HTML-for-JSON (<!DOCTYPE) API errors in visual audit to backend_dev', () => {
+  const htmlJsonReport = parseSmartErrorsSync({
+    rawOutput:
+      'Visual Reviewer Deterministic Audit failed: [1440px] runtime: Uncaught pageerror: Unexpected token \'<\', "<!DOCTYPE "... is not valid JSON',
+    workspaceDir: 'D:/poh-company/software-house/pocket-ledger',
+    failedStage: 'visual',
+  });
+  assert.equal(htmlJsonReport.primaryCategory, 'http_endpoint');
+  assert.equal(htmlJsonReport.targetRole, 'backend_dev');
+});

@@ -815,4 +815,134 @@ describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
     assert.equal(/[\u4e00-\u9fff]/.test(result.summary), false);
     assert.ok(result.summary.includes('Love-Mook'));
   });
+
+  it('BackendDevAgent ensures package.json start/test/type scripts and QaEngineerAgent never silently skips fullstack server/test gates', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fullstack-scripts-guard',
+    });
+    await sandbox.ensureProjectDir();
+    // Simulate FrontendDev having written package.json with only "build"
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'fullstack-scripts-guard', scripts: { build: 'node -e "process.exit(0)"' } }, null, 2),
+    );
+    await sandbox.writeFile('public/index.html', '<h1>Notes</h1>\n');
+
+    await new BackendDevAgent().execute({
+      project: {
+        id: 'proj-be-scripts',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fullstack-scripts-guard',
+        title: 'Fullstack Scripts Guard',
+        prompt: 'Build REST API server and tests',
+        status: 'running',
+        current_node_id: 'backend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[2]!,
+      agent: BACKEND_AGENT,
+      roleKey: 'backend_dev',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Created server.mjs and server.test.mjs.',
+          requiresBackend: true,
+          healthPath: '/api/health',
+          files: [
+            {
+              path: 'server.mjs',
+              content: [
+                "import http from 'node:http';",
+                "import path from 'node:path';",
+                "import { fileURLToPath } from 'node:url';",
+                'export function createAppServer() {',
+                '  return http.createServer((req, res) => {',
+                "    if (req.url === '/api/health') { res.writeHead(200, {'Content-Type':'application/json'}); return res.end('{\"ok\":true}'); }",
+                "    res.writeHead(200, {'Content-Type':'text/html'}); res.end('<h1>Notes</h1>');",
+                '  });',
+                '}',
+                "if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {",
+                "  createAppServer().listen(Number(process.env.PORT) || 4100, '127.0.0.1');",
+                '}',
+              ].join('\n'),
+            },
+            {
+              path: 'server.test.mjs',
+              content: [
+                "import assert from 'node:assert/strict';",
+                "import { test } from 'node:test';",
+                "import { createAppServer } from './server.mjs';",
+                "test('health ok', async () => {",
+                '  const srv = createAppServer();',
+                "  await new Promise((r) => srv.listen(0, '127.0.0.1', r));",
+                '  const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/health`);',
+                '  assert.equal(res.status, 200);',
+                '  srv.close();',
+                '});',
+              ].join('\n'),
+            },
+          ],
+        }),
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const pkgParsed = JSON.parse(await sandbox.readFile('package.json')) as {
+      type?: string;
+      scripts?: Record<string, string>;
+    };
+    assert.equal(pkgParsed.type, 'module');
+    assert.equal(pkgParsed.scripts?.start, 'node server.mjs');
+    assert.equal(pkgParsed.scripts?.test, 'node --test server.test.mjs');
+    assert.equal(pkgParsed.scripts?.build, 'node -e "process.exit(0)"');
+
+    // Now strip start & test from package.json and verify QaEngineerAgent still runs fallback test & server.mjs!
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'fullstack-scripts-guard', type: 'module', scripts: { build: 'node -e "process.exit(0)"' } }),
+    );
+    const qaFallbackPass = await new QaEngineerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project: {
+        id: 'proj-qa-fallback',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fullstack-scripts-guard',
+        title: 'Fullstack Scripts Guard',
+        prompt: 'Verify fallback QA',
+        status: 'running',
+        current_node_id: 'qa_engineer',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[3]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 4,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter('{}'),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+    assert.equal(qaFallbackPass.decision, 'next');
+    assert.ok(qaFallbackPass.summary.includes('Test:pass'));
+    assert.ok(qaFallbackPass.summary.includes('Dev Server:pass'));
+  });
 });

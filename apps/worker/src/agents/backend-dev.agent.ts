@@ -148,6 +148,96 @@ async function runBackendTestSafely(
   }
 }
 
+async function ensureRunnableBackendPackageJson(
+  context: AgentStepContext,
+  writtenFilesSet: Set<string>,
+): Promise<void> {
+  const serverCandidates = ['server.mjs', 'src/server.mjs', 'server.js', 'index.mjs'];
+  let detectedServer: string | null = null;
+  for (const candidate of serverCandidates) {
+    if (await context.sandbox.exists(candidate)) {
+      detectedServer = candidate;
+      break;
+    }
+  }
+
+  const testCandidates = ['server.test.mjs', 'src/server.test.mjs', 'server.test.js'];
+  let detectedTest: string | null = null;
+  for (const candidate of testCandidates) {
+    if (await context.sandbox.exists(candidate)) {
+      detectedTest = candidate;
+      break;
+    }
+  }
+
+  if (detectedServer === null && detectedTest === null) {
+    return;
+  }
+
+  let pkgRecord: Record<string, unknown> = {
+    name: context.project.slug || 'app',
+    version: '1.0.0',
+    private: true,
+    type: 'module',
+    scripts: {},
+  };
+  let originalRaw = '';
+
+  if (await context.sandbox.exists('package.json')) {
+    originalRaw = await context.sandbox.readFile('package.json');
+    try {
+      const parsed: unknown = JSON.parse(originalRaw);
+      if (isRecord(parsed)) {
+        pkgRecord = { ...parsed };
+      }
+    } catch {
+      // Preserve clean base package.json if malformed JSON existed
+    }
+  }
+
+  const scripts: Record<string, unknown> = isRecord(pkgRecord.scripts)
+    ? { ...pkgRecord.scripts }
+    : {};
+  let changed = originalRaw.length === 0;
+
+  if (
+    typeof pkgRecord.type !== 'string' &&
+    ((detectedServer !== null && detectedServer.endsWith('.mjs')) ||
+      (detectedTest !== null && detectedTest.endsWith('.mjs')))
+  ) {
+    pkgRecord.type = 'module';
+    changed = true;
+  }
+
+  const hasStartScript =
+    (typeof scripts.start === 'string' && scripts.start.trim().length > 0) ||
+    (typeof scripts.dev === 'string' && scripts.dev.trim().length > 0);
+  if (!hasStartScript && detectedServer !== null) {
+    scripts.start = `node ${detectedServer}`;
+    changed = true;
+  }
+
+  const hasTestScript =
+    typeof scripts.test === 'string' &&
+    scripts.test.trim().length > 0 &&
+    !scripts.test.includes('no test specified');
+  if (!hasTestScript && detectedTest !== null) {
+    scripts.test = `node --test ${detectedTest}`;
+    changed = true;
+  }
+
+  if (!changed) {
+    return;
+  }
+
+  pkgRecord.scripts = scripts;
+  const formatted = `${JSON.stringify(pkgRecord, null, 2)}\n`;
+  if (formatted !== originalRaw) {
+    await context.sandbox.writeFile('package.json', formatted);
+    writtenFilesSet.add('package.json');
+  }
+}
+
 export class BackendDevAgent implements AgentStepHandler {
   public async execute(context: AgentStepContext): Promise<AgentStepResult> {
     assertAgentToolAllowed(context.agent, 'read_file', context.roleKey);
@@ -414,6 +504,8 @@ export class BackendDevAgent implements AgentStepHandler {
         await applyPatchFiles(recoveryPatch);
       }
     }
+
+    await ensureRunnableBackendPackageJson(context, writtenFilesSet);
 
     // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
     let selfCheckAttempts = 0;

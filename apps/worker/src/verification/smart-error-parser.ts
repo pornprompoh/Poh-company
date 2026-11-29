@@ -323,7 +323,21 @@ function extractRawDiagnostics(
       continue;
     }
 
-    // 5. HTTP / API Contract endpoint failures
+    // 5. HTTP / API Contract endpoint failures & HTML-returned-instead-of-JSON API errors
+    if (
+      /Unexpected token\s*['"]?<['"].*(?:not valid JSON|JSON)|not valid JSON.*<!DOCTYPE/i.test(
+        line,
+      )
+    ) {
+      diagnostics.push({
+        category: 'http_endpoint',
+        symbol: '/api/*',
+        message:
+          'Frontend received HTML (<!DOCTYPE>) instead of JSON from /api/*: ensure package.json has "start": "node server.mjs" and server.mjs serves /api/* JSON routes before static HTML.',
+      });
+      continue;
+    }
+
     const httpFailMatch =
       /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/\S*)\s+(?:returned\s+HTTP\s+(\d{3})|->\s+HTTP\s+([45]\d\d)|JSON response missing key|probe failed)/i.exec(
         line,
@@ -477,19 +491,19 @@ export function determineTargetRole(params: {
     };
   }
 
-  // 1. Visual / CSS / DOM issues always belong to frontend_dev
+  // 1. Contract HTTP / API endpoint failures always belong to backend_dev (even if triggered in browser Visual audit)
+  if (failedStage === 'contract_http' || primaryCategory === 'http_endpoint') {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: 'HTTP API endpoint, server startup, or JSON route failure detected.',
+    };
+  }
+
+  // 2. Visual / CSS / DOM issues belong to frontend_dev
   if (failedStage === 'visual' || primaryCategory === 'css_or_dom') {
     return {
       targetRole: 'frontend_dev',
       targetReason: 'Visual/CSS/DOM layout issue detected.',
-    };
-  }
-
-  // 2. Contract HTTP / API endpoint failures always belong to backend_dev
-  if (failedStage === 'contract_http' || primaryCategory === 'http_endpoint') {
-    return {
-      targetRole: 'backend_dev',
-      targetReason: 'HTTP API endpoint or server binding failure detected.',
     };
   }
 

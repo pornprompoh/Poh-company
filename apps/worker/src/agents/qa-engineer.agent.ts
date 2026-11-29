@@ -204,9 +204,19 @@ export class QaEngineerAgent implements AgentStepHandler {
     // ------------------------------------------------------------------------
     // Gate 2: Unit / API Test Verification (terminal_whitelist)
     // ------------------------------------------------------------------------
-    if (scripts.test !== undefined) {
+    let effectiveTestScript = scripts.test;
+    if (effectiveTestScript === undefined) {
+      for (const fallbackTestFile of ['server.test.mjs', 'src/server.test.mjs', 'server.test.js']) {
+        if (await context.sandbox.exists(fallbackTestFile)) {
+          effectiveTestScript = `node --test ${fallbackTestFile}`;
+          break;
+        }
+      }
+    }
+
+    if (effectiveTestScript !== undefined) {
       try {
-        const res = await runScriptViaWhitelist(context, 'test', scripts.test);
+        const res = await runScriptViaWhitelist(context, 'test', effectiveTestScript);
         rawLogs.push(
           `[GATE 2: TEST] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
         );
@@ -237,7 +247,15 @@ export class QaEngineerAgent implements AgentStepHandler {
     // ------------------------------------------------------------------------
     // Gate 3: Managed Dev Server & HTTP Probe (process_manager + Auto-Kill)
     // ------------------------------------------------------------------------
-    const startCommand = resolveStartCommand(scripts);
+    let startCommand = resolveStartCommand(scripts);
+    if (startCommand === null) {
+      for (const fallbackServerFile of ['server.mjs', 'src/server.mjs', 'server.js']) {
+        if (await context.sandbox.exists(fallbackServerFile)) {
+          startCommand = { command: 'node', args: [fallbackServerFile] };
+          break;
+        }
+      }
+    }
     if (startCommand !== null) {
       try {
         const proc = await context.processManager.start({
@@ -322,11 +340,28 @@ export class QaEngineerAgent implements AgentStepHandler {
         await context.updateProjectPort(null);
       }
     } else {
-      gates.push({
-        name: 'Dev Server',
-        status: 'skipped',
-        detail: 'No start/dev/preview script in package.json',
-      });
+      const apiContract = await loadApiContract(context.sandbox);
+      loadedApiContract = apiContract;
+      const requiresBackendServer = (apiContract?.endpoints.length ?? 0) > 0;
+      if (requiresBackendServer) {
+        devServerFailed = true;
+        contractHttpFailed = true;
+        const missingStartMsg =
+          'API_CONTRACT.json defines backend endpoints, but package.json has no start/dev script and no server.mjs entry was found.';
+        failureExcerpts.push(`### Missing Backend Server Entry\n${missingStartMsg}`);
+        rawLogs.push(`[GATE 3: DEV SERVER] FAIL — ${missingStartMsg}`);
+        gates.push({
+          name: 'Dev Server',
+          status: 'fail',
+          detail: missingStartMsg,
+        });
+      } else {
+        gates.push({
+          name: 'Dev Server',
+          status: 'skipped',
+          detail: 'No start/dev/preview script in package.json',
+        });
+      }
     }
 
     const testOrServerFailed = testFailed || devServerFailed;
