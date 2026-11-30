@@ -25,6 +25,7 @@ const DEFAULT_WORKER_MAX_CONCURRENCY = 1;
 const MIN_WORKER_MAX_CONCURRENCY = 1;
 const MAX_WORKER_MAX_CONCURRENCY = 3;
 const DEFAULT_CLOUDFLARE_TUNNEL_ENABLED = false;
+const DEFAULT_DATASET_COLLECTION_ENABLED = true;
 const DEFAULT_MODEL_TIERING_MODE: ModelTieringMode = 'auto';
 
 export type GitHubRepoMode = 'auto_create' | 'single_repo';
@@ -79,6 +80,7 @@ export interface WorkerEnvConfig {
   readonly discordWebhookUrl?: string;
   readonly maxConcurrency: number;
   readonly cloudflareTunnelEnabled: boolean;
+  readonly datasetCollectionEnabled: boolean;
 }
 
 function sanitizeHostname(hostname: string): string {
@@ -258,11 +260,11 @@ function parseModelTieringMode(rawValue: string | undefined): ModelTieringMode {
     return DEFAULT_MODEL_TIERING_MODE;
   }
   const normalized = rawValue.trim().toLowerCase();
-  if (normalized === 'auto' || normalized === 'strict_agent_config') {
+  if (normalized === 'auto' || normalized === 'local_first' || normalized === 'strict_agent_config') {
     return normalized;
   }
   throw new Error(
-    `Invalid environment variable MODEL_TIERING_MODE="${rawValue}". Expected "auto" or "strict_agent_config".`,
+    `Invalid environment variable MODEL_TIERING_MODE="${rawValue}". Expected "auto", "local_first", or "strict_agent_config".`,
   );
 }
 
@@ -385,6 +387,11 @@ export function loadEnv(): WorkerEnvConfig {
     readTrimmedEnv('CLOUDFLARE_TUNNEL_ENABLED'),
     DEFAULT_CLOUDFLARE_TUNNEL_ENABLED,
   );
+  const datasetCollectionEnabled = parseBooleanEnv(
+    'DATASET_COLLECTION_ENABLED',
+    readTrimmedEnv('DATASET_COLLECTION_ENABLED'),
+    DEFAULT_DATASET_COLLECTION_ENABLED,
+  );
 
   return {
     supabaseUrl,
@@ -404,5 +411,6 @@ export function loadEnv(): WorkerEnvConfig {
     ...(discordWebhookUrl !== undefined ? { discordWebhookUrl } : {}),
     maxConcurrency,
     cloudflareTunnelEnabled,
+    datasetCollectionEnabled,
   };
 }

@@ -48,6 +48,12 @@ test('detectWorkspaceStack detects Static HTML, Node ESM, and React+Vite+TypeScr
     assert.ok(detected.stacks.includes('node-test'));
     assert.equal(detected.stacks.includes('react'), false);
     assert.equal(detected.stacks.includes('vite'), false);
+
+    // Even if an orphaned .jsx file exists without react/vite in package.json, Vanilla HTML stays static-html
+    await staticCase.sandbox.writeFile('src/components/Unused.jsx', 'export default function Unused() {}');
+    const detectedWithOrphanJsx = await detectWorkspaceStack(staticCase.sandbox);
+    assert.equal(detectedWithOrphanJsx.stacks.includes('react'), false);
+    assert.ok(detectedWithOrphanJsx.stacks.includes('static-html'));
   } finally {
     await rm(staticCase.baseDir, { recursive: true, force: true });
   }

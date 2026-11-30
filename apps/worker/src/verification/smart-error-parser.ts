@@ -7,6 +7,7 @@ export type ErrorCategory =
   | 'syntax'
   | 'missing_module'
   | 'missing_export'
+  | 'missing_asset'
   | 'type_error'
   | 'test_assertion'
   | 'http_endpoint'
@@ -32,6 +33,7 @@ export interface ParsedDiagnostic {
   readonly line?: number;
   readonly column?: number;
   readonly symbol?: string;
+  readonly assetPath?: string;
   readonly message: string;
   readonly excerpt?: string;
 }
@@ -79,10 +81,16 @@ function normalizeWorkspaceFile(rawPath: string | undefined, workspaceDir: strin
     cleaned = cleaned.slice(1);
   }
 
+  const rawWorkspace = toPosix(workspaceDir).replace(/\/+$/, '');
   const normalizedWorkspace = toPosix(path.resolve(workspaceDir)).replace(/\/+$/, '');
   const normalizedCandidate = toPosix(cleaned);
 
   if (
+    rawWorkspace.length > 0 &&
+    normalizedCandidate.toLowerCase().startsWith(`${rawWorkspace.toLowerCase()}/`)
+  ) {
+    cleaned = normalizedCandidate.slice(rawWorkspace.length + 1);
+  } else if (
     normalizedWorkspace.length > 0 &&
     normalizedCandidate.toLowerCase().startsWith(`${normalizedWorkspace.toLowerCase()}/`)
   ) {
@@ -140,6 +148,9 @@ function isServerLikePath(filePath: string, apiContract?: ApiContract | null): b
   if (apiContract?.serverEntry !== undefined && lower === apiContract.serverEntry.toLowerCase()) {
     return true;
   }
+  if (lower.endsWith('.py') || lower.endsWith('.go')) {
+    return true;
+  }
   if (
     /(?:^|\/)(?:server|api|routes|route|backend|db|database|controller|middleware)(?:\/|\.)/i.test(
       lower,
@@ -147,7 +158,7 @@ function isServerLikePath(filePath: string, apiContract?: ApiContract | null): b
   ) {
     return true;
   }
-  if (/\.test\.(?:mjs|cjs|js)$/i.test(lower) && !lower.includes('public/') && !lower.includes('src/components/')) {
+  if (/\.test\.(?:mjs|cjs|js|py)$/i.test(lower) && !lower.includes('public/') && !lower.includes('src/components/')) {
     return true;
   }
   return false;
@@ -162,6 +173,78 @@ function isFrontendLikePath(filePath: string): boolean {
     return true;
   }
   return false;
+}
+
+function normalizeAssetPath(rawAsset: string): string {
+  const withoutMarkdown = rawAsset.replace(/^\[([^\]]+)\]\([^)]+\)$/, '$1');
+  const withoutQueryHash = withoutMarkdown.split(/[?#]/)[0] ?? '';
+  return withoutQueryHash.trim().replace(/^\/+/, '').replace(/^(?:\.\/)+/, '');
+}
+
+function extractMissingAssetDiagnostic(
+  line: string,
+  workspaceDir: string,
+): ParsedDiagnostic | null {
+  const brokenHtmlRefMatch =
+    /Broken local asset reference ["']([^"']+)["'] in ([^:\s]+):(\d+)/i.exec(line);
+  if (
+    brokenHtmlRefMatch !== null &&
+    brokenHtmlRefMatch[1] !== undefined &&
+    brokenHtmlRefMatch[2] !== undefined
+  ) {
+    const assetPath = normalizeAssetPath(brokenHtmlRefMatch[1]);
+    const file = normalizeWorkspaceFile(brokenHtmlRefMatch[2], workspaceDir);
+    const lineNum = Number.parseInt(brokenHtmlRefMatch[3] ?? '', 10);
+    if (assetPath.length > 0) {
+      return {
+        category: 'missing_asset',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        symbol: assetPath,
+        assetPath,
+        message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      };
+    }
+  }
+
+  // Handle markdown-linked URLs cleanly before regex matching (e.g. [http://127.0.0.1:4100/index.js](...))
+  const unwrappedLine = line.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  const is404Signal =
+    /(?:HTTP\s*404|status(?:\s+of)?\s+404|Failed to load resource.*404|\b404\b(?:\s*\(Not Found\))?)/i.test(
+      unwrappedLine,
+    );
+  if (!is404Signal) {
+    return null;
+  }
+
+  const localUrlMatch =
+    /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(\/[^\s"'`<>)\]]*)/i.exec(
+      unwrappedLine,
+    );
+  let rawPathCandidate = localUrlMatch?.[1];
+  if (rawPathCandidate === undefined) {
+    const relPathMatch =
+      /(?:404[^\n]*?\s)(\/[A-Za-z0-9._/@~-]+\.[A-Za-z0-9]{1,8}(?:\?[^\s"'`<>)\]]*)?)/i.exec(
+        unwrappedLine,
+      );
+    rawPathCandidate = relPathMatch?.[1];
+  }
+
+  if (rawPathCandidate === undefined) {
+    return null;
+  }
+
+  const assetPath = normalizeAssetPath(rawPathCandidate);
+  if (assetPath.length === 0 || /^api(?:\/|$)/i.test(assetPath)) {
+    return null;
+  }
+
+  return {
+    category: 'missing_asset',
+    symbol: assetPath,
+    assetPath,
+    message: unwrappedLine.replace(/^[-*]\s*/, '').slice(0, 220),
+  };
 }
 
 function extractRawDiagnostics(
@@ -249,7 +332,21 @@ function extractRawDiagnostics(
       continue;
     }
 
-    // 5. HTTP / API Contract endpoint failures
+    // 5. HTTP / API Contract endpoint failures & HTML-returned-instead-of-JSON API errors
+    if (
+      /Unexpected token\s*['"]?<['"].*(?:not valid JSON|JSON)|not valid JSON.*<!DOCTYPE/i.test(
+        line,
+      )
+    ) {
+      diagnostics.push({
+        category: 'http_endpoint',
+        symbol: '/api/*',
+        message:
+          'Frontend received HTML (<!DOCTYPE>) instead of JSON from /api/*: ensure package.json has "start": "node server.mjs" and server.mjs serves /api/* JSON routes before static HTML.',
+      });
+      continue;
+    }
+
     const httpFailMatch =
       /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/\S*)\s+(?:returned\s+HTTP\s+(\d{3})|->\s+HTTP\s+([45]\d\d)|JSON response missing key|probe failed)/i.exec(
         line,
@@ -259,6 +356,104 @@ function extractRawDiagnostics(
         category: 'http_endpoint',
         symbol: `${httpFailMatch[1]} ${httpFailMatch[2]}`,
         message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5b. HTTP 404 Local Static Asset / HTML broken asset reference
+    const missingAssetDiag = extractMissingAssetDiagnostic(line, workspaceDir);
+    if (missingAssetDiag !== null) {
+      diagnostics.push(missingAssetDiag);
+      continue;
+    }
+
+    // 5c. Multi-Stack Drift error
+    if (/STACK_DRIFT:/i.test(line)) {
+      diagnostics.push({
+        category: 'build_script',
+        message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5d. Browser Uncaught pageerror with file:line stack location
+    const pageErrLocMatch =
+      /Uncaught pageerror(?:\s*\(\d+px\))?\s+at\s+(?:https?:\/\/[^/\s]+\/)?([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?:\s*(.+)$/i.exec(
+        line,
+      );
+    if (
+      pageErrLocMatch !== null &&
+      pageErrLocMatch[1] !== undefined &&
+      pageErrLocMatch[2] !== undefined &&
+      pageErrLocMatch[4] !== undefined
+    ) {
+      const file = normalizeWorkspaceFile(pageErrLocMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(pageErrLocMatch[2], 10);
+      const colNum =
+        pageErrLocMatch[3] !== undefined ? Number.parseInt(pageErrLocMatch[3], 10) : Number.NaN;
+      const errMsg = pageErrLocMatch[4].trim();
+      diagnostics.push({
+        category: /TypeError|ReferenceError|Cannot read properties|is null/i.test(errMsg)
+          ? 'type_error'
+          : 'runtime',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: `Uncaught pageerror: ${errMsg}`.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5e. Python Traceback frame: File "path/file.py", line 42, in func
+    const pyTraceMatch =
+      /File\s+["']([^"']+\.py)["']\s*,\s*line\s+(\d+)(?:,\s*in\s+([^\s]+))?/i.exec(line);
+    if (pyTraceMatch !== null && pyTraceMatch[1] !== undefined && pyTraceMatch[2] !== undefined) {
+      const file = normalizeWorkspaceFile(pyTraceMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(pyTraceMatch[2], 10);
+      const lookahead = [lines[i + 1] ?? '', lines[i + 2] ?? '', lines[i + 3] ?? '']
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      const pyErrorLine =
+        lookahead.find((l) =>
+          /^(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError|TypeError|ValueError|KeyError|AttributeError|AssertionError|RuntimeError|OSError):/i.test(
+            l,
+          ),
+        ) ??
+        lookahead[lookahead.length - 1] ??
+        `Python runtime failure at line ${pyTraceMatch[2]}`;
+      const category: ErrorCategory =
+        /^(?:SyntaxError|IndentationError|TabError):/i.test(pyErrorLine)
+          ? 'syntax'
+          : /^(?:ImportError|ModuleNotFoundError):/i.test(pyErrorLine)
+            ? 'missing_module'
+            : /^AssertionError:/i.test(pyErrorLine)
+              ? 'test_assertion'
+              : /^TypeError:/i.test(pyErrorLine)
+                ? 'type_error'
+                : 'runtime';
+      diagnostics.push({
+        category,
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(pyTraceMatch[3] !== undefined ? { symbol: pyTraceMatch[3] } : {}),
+        message: pyErrorLine.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5f. Go compiler / runtime errors: ./main.go:14:5: undefined: foo
+    const goErrMatch =
+      /^\.?\/?([A-Za-z0-9_./-]+\.go):(\d+)(?::(\d+))?:\s*(.+)$/.exec(line);
+    if (goErrMatch !== null && goErrMatch[1] !== undefined && goErrMatch[2] !== undefined && goErrMatch[4] !== undefined) {
+      const file = normalizeWorkspaceFile(goErrMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(goErrMatch[2], 10);
+      const colNum = goErrMatch[3] !== undefined ? Number.parseInt(goErrMatch[3], 10) : Number.NaN;
+      diagnostics.push({
+        category: /syntax error/i.test(goErrMatch[4]) ? 'syntax' : 'type_error',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: goErrMatch[4].trim().slice(0, 220),
       });
       continue;
     }
@@ -279,16 +474,22 @@ function extractRawDiagnostics(
       }
     }
 
-    // 7. Node SyntaxError / ReferenceError / TypeError + lookback for file:line
-    const jsErrMatch = /^(SyntaxError|TypeError|ReferenceError|RangeError|Error):\s*(.+)$/.exec(line);
+    // 7. Node / Browser SyntaxError / ReferenceError / TypeError + multi-frame stack trace lookahead
+    const jsErrMatch =
+      /^(?:Uncaught\s+)?(SyntaxError|TypeError|ReferenceError|RangeError|Error):\s*(.+)$/.exec(line);
     if (jsErrMatch !== null && jsErrMatch[1] !== undefined && jsErrMatch[2] !== undefined) {
       const errType = jsErrMatch[1];
-      const prevLine = lines[i - 1]?.trim() ?? '';
-      const prevLine2 = lines[i - 2]?.trim() ?? '';
-      const nextLine = lines[i + 1]?.trim() ?? '';
+      const lookWindow = [
+        lines[i - 1]?.trim() ?? '',
+        lines[i - 2]?.trim() ?? '',
+        lines[i + 1]?.trim() ?? '',
+        lines[i + 2]?.trim() ?? '',
+        lines[i + 3]?.trim() ?? '',
+        lines[i + 4]?.trim() ?? '',
+      ].join('\n');
       const locMatch =
-        /([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/.exec(
-          `${prevLine}\n${prevLine2}\n${nextLine}`,
+        /(?:https?:\/\/[^/\s]+\/)?([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/.exec(
+          lookWindow,
         );
       const file = normalizeWorkspaceFile(locMatch?.[1], workspaceDir);
       const lineNum = locMatch?.[2] !== undefined ? Number.parseInt(locMatch[2], 10) : Number.NaN;
@@ -384,19 +585,38 @@ export function determineTargetRole(params: {
   const { failedStage, diagnostics, apiContract, cleanedText } = params;
   const primaryCategory = diagnostics[0]?.category ?? 'unknown';
 
-  // 1. Visual / CSS / DOM issues always belong to frontend_dev
+  // 0. Broken / 404 local static asset references default to frontend_dev first (RetryLoopGuard can re-route if served from wrong dir)
+  if (primaryCategory === 'missing_asset') {
+    const assetName = diagnostics[0]?.assetPath;
+    return {
+      targetRole: 'frontend_dev',
+      targetReason:
+        assetName !== undefined
+          ? `Local static asset "${assetName}" returned 404 or is missing from workspace (missing_asset).`
+          : 'Local static asset 404 or missing file reference detected (missing_asset).',
+    };
+  }
+
+  if (/STACK_DRIFT:/i.test(cleanedText)) {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: 'Requested backend stack/language mismatch (STACK_DRIFT); routed to backend_dev.',
+    };
+  }
+
+  // 1. Contract HTTP / API endpoint failures always belong to backend_dev (even if triggered in browser Visual audit)
+  if (failedStage === 'contract_http' || primaryCategory === 'http_endpoint') {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: 'HTTP API endpoint, server startup, or JSON route failure detected.',
+    };
+  }
+
+  // 2. Visual / CSS / DOM issues belong to frontend_dev
   if (failedStage === 'visual' || primaryCategory === 'css_or_dom') {
     return {
       targetRole: 'frontend_dev',
       targetReason: 'Visual/CSS/DOM layout issue detected.',
-    };
-  }
-
-  // 2. Contract HTTP / API endpoint failures always belong to backend_dev
-  if (failedStage === 'contract_http' || primaryCategory === 'http_endpoint') {
-    return {
-      targetRole: 'backend_dev',
-      targetReason: 'HTTP API endpoint or server binding failure detected.',
     };
   }
 
@@ -544,26 +764,33 @@ export async function parseSmartErrors(input: SmartErrorInput): Promise<SmartErr
   let excerptCount = 0;
 
   for (const diag of base.diagnostics) {
-    if (
-      excerptCount < 2 &&
-      diag.file !== undefined &&
-      diag.line !== undefined &&
-      (await input.sandbox.exists(diag.file))
-    ) {
-      try {
-        const range = await readFileRangeInSandbox(input.sandbox, {
-          path: diag.file,
-          startLine: Math.max(1, diag.line - EXCERPT_RADIUS_LINES),
-          endLine: diag.line + EXCERPT_RADIUS_LINES,
-        });
-        enriched.push({
-          ...diag,
-          excerpt: range.content.slice(0, 320),
-        });
-        excerptCount += 1;
-        continue;
-      } catch {
-        // Ignore unreadable file excerpt
+    if (excerptCount < 2 && diag.file !== undefined && diag.line !== undefined) {
+      let resolvedFile: string | undefined;
+      if (await input.sandbox.exists(diag.file)) {
+        resolvedFile = diag.file;
+      } else if (
+        !diag.file.startsWith('public/') &&
+        (await input.sandbox.exists(`public/${diag.file}`))
+      ) {
+        resolvedFile = `public/${diag.file}`;
+      }
+      if (resolvedFile !== undefined) {
+        try {
+          const range = await readFileRangeInSandbox(input.sandbox, {
+            path: resolvedFile,
+            startLine: Math.max(1, diag.line - EXCERPT_RADIUS_LINES),
+            endLine: diag.line + EXCERPT_RADIUS_LINES,
+          });
+          enriched.push({
+            ...diag,
+            file: resolvedFile,
+            excerpt: range.content.slice(0, 320),
+          });
+          excerptCount += 1;
+          continue;
+        } catch {
+          // Ignore unreadable file excerpt
+        }
       }
     }
     enriched.push(diag);

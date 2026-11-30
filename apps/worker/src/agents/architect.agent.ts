@@ -3,19 +3,27 @@ import {
   saveApiContract,
 } from '../contracts/contract-loader.js';
 import { validateAndNormalizeApiContract } from '../contracts/contract-schemas.js';
+import { detectRequestedStack } from '../verification/stack-adapter.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
+  stripThinkingTags,
 } from './tool-guard.js';
 
 const DEFAULT_SQL_FILE_PATH = 'db/migrations/001_init.sql';
@@ -56,8 +64,22 @@ export class ArchitectAgent implements AgentStepHandler {
         ? `\n### Compact Repo Map (Existing Workspace)\n${context.repoMap}`
         : '';
 
+    const stackProfile = detectRequestedStack({
+      prompt: context.project.prompt,
+      briefMd: briefContent,
+      specMd: specContent,
+    });
+    const isPythonArch = stackProfile.requestedStack === 'python';
+    const isGoArch = stackProfile.requestedStack === 'go';
+
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Design or update ARCHITECTURE.md, SQL migrations, and API contracts specifically for this Latest Owner Request.',
+      ),
+      '',
       `Project: ${context.project.title}`,
+      `Target Runtime Stack: ${stackProfile.requestedStack.toUpperCase()} (${stackProfile.evidence})`,
       '',
       '### BRIEF.md',
       briefContent,
@@ -70,17 +92,30 @@ export class ArchitectAgent implements AgentStepHandler {
       context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
         ? `\n${context.lessonsLearned}`
         : '',
+      context.goldenExample !== undefined &&
+      context.goldenExample.length > 0 &&
+      context.retryDecision === undefined
+        ? `\n${context.goldenExample}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility directory structure, Single Source of Truth REST API Contract (exact path, HTTP method GET/POST/PATCH/DELETE, request/response JSON shapes, status codes, GET /api/health), single-port Node.js built-in static + API serving reading process.env.PORT, and database strategy>",',
+      isPythonArch
+        ? '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility Python structure (server.py/app.py, test_server.py, public/), REST API Contract, single-port Python http.server + SQLite reading os.environ.get(\\"PORT\\"), and database strategy>",'
+        : isGoArch
+          ? '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility Go structure (main.go, main_test.go, go.mod, public/), REST API Contract, single-port Go net/http reading PORT env var, and database strategy>",'
+          : '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility directory structure, Single Source of Truth REST API Contract (exact path, HTTP method GET/POST/PATCH/DELETE, request/response JSON shapes, status codes, GET /api/health), single-port Node.js built-in static + API serving reading process.env.PORT, and database strategy>",',
       '  "requiresDatabase": true | false,',
       '  "sqlFilePath": "db/migrations/001_init.sql",',
       '  "sqlContent": "<valid SQLite/PostgreSQL CREATE TABLE migration when requiresDatabase is true, otherwise empty string>",',
-      '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
+      isPythonArch
+        ? '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.py", "requiredExports": [], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },'
+        : isGoArch
+          ? '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "main.go", "requiredExports": [], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },'
+          : '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
       '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
       '}',
-      'Do not write application source code files.',
+      'Do not write application source code files. If SPEC.md is missing/empty, output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.architect;
@@ -119,6 +154,10 @@ export class ArchitectAgent implements AgentStepHandler {
     });
 
     const parsed = parseStructuredLlmJson(completion.content);
+    const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+    if (blockedStatus !== null) {
+      return resolveBlockedGateStepResult(context, blockedStatus);
+    }
 
     const requiresDatabase =
       parsed !== null && typeof parsed.requiresDatabase === 'boolean'
@@ -142,7 +181,7 @@ export class ArchitectAgent implements AgentStepHandler {
         `# System Architecture — ${context.project.title}`,
         '',
         '## Architecture Overview',
-        completion.content.trim() || 'Modular single-responsibility architecture.',
+        stripThinkingTags(completion.content) || 'Modular single-responsibility architecture.',
         '',
       ].join('\n');
 
@@ -167,8 +206,11 @@ export class ArchitectAgent implements AgentStepHandler {
         ? `System Architect created ARCHITECTURE.md and ${writtenSqlPath} and handed off to UI/UX Designer.`
         : `System Architect created ARCHITECTURE.md (no DB migration required) and handed off to UI/UX Designer.`;
 
-    const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ?? defaultSummary;
+    const summary = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined,
+      defaultSummary,
+      context.project.prompt,
+    );
 
     const hasUiDesignerNode = context.company.workflow_graph.nodes.some(
       (node) => node.id === 'ui_designer',

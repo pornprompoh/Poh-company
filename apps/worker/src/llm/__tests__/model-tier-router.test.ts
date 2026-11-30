@@ -8,6 +8,7 @@ import {
   PROVIDER_SAFE_INPUT_TOKENS,
   ProviderHealthRegistry,
   estimateTokenCount,
+  inferFailureCooldownMs,
 } from '../provider-health.js';
 import { RateLimiter, type LlmProvider } from '../rate-limiter.js';
 
@@ -146,4 +147,111 @@ test('model-tier-router skips cooled-down provider, demotes Groq above 6,200 TPM
     tieringMode: 'auto',
   });
   assert.equal(visionOnly.candidates.length, 0);
+});
+
+test('model-tier-router escalates repeat retries (escalate_retry) to healthy Cloud above local Ollama 7B and fast-tracks ceo_manager past cooldowns', () => {
+  const health = new ProviderHealthRegistry();
+  const configured = new Set<LlmProvider>(['gemini', 'groq', 'ollama']);
+
+  // 1. Even if agent primary is local ollama/coder, escalate_retry puts healthy Cloud models first
+  const escalated = resolveModelCandidates({
+    roleKey: 'frontend_dev',
+    executionPurpose: 'escalate_retry',
+    primaryCandidate: DEFAULTS.ollama!,
+    fallbackCandidate: DEFAULTS.groq!,
+    providerDefaults: DEFAULTS,
+    configuredProviders: configured,
+    health,
+    estimatedTokens: 2_000,
+    tieringMode: 'auto',
+  });
+  assert.notEqual(escalated.candidates[0]?.provider, 'ollama');
+  assert.ok(
+    escalated.candidates[0]?.provider === 'gemini' || escalated.candidates[0]?.provider === 'groq',
+  );
+
+  // 2. Single-provider fallback safety (Ollama-only machine): escalate_retry still succeeds cleanly
+  const singleProvider = resolveModelCandidates({
+    roleKey: 'frontend_dev',
+    executionPurpose: 'escalate_retry',
+    primaryCandidate: DEFAULTS.ollama!,
+    providerDefaults: DEFAULTS,
+    configuredProviders: new Set<LlmProvider>(['ollama']),
+    health,
+    estimatedTokens: 2_000,
+    tieringMode: 'auto',
+  });
+  assert.equal(singleProvider.candidates.length, 1);
+  assert.equal(singleProvider.candidates[0]?.provider, 'ollama');
+
+  // 3. ceo_manager fast-track skips cooled-down primary provider immediately for healthy alternative
+  health.recordRateLimit('gemini', { retryAfterMs: 45_000 });
+  const ceoFast = resolveModelCandidates({
+    roleKey: 'ceo_manager',
+    executionPurpose: 'planning',
+    primaryCandidate: DEFAULTS.gemini!,
+    fallbackCandidate: DEFAULTS.groq!,
+    providerDefaults: DEFAULTS,
+    configuredProviders: configured,
+    health,
+    estimatedTokens: 700,
+    tieringMode: 'auto',
+  });
+  assert.equal(ceoFast.candidates[0]?.provider, 'groq');
+  assert.ok(ceoFast.candidates[0]?.reason.includes('ceo_fast_track_healthy_provider'));
+});
+
+test('model-tier-router supports local_first mode and inferFailureCooldownMs differentiates daily vs transient cloud failures', () => {
+  const health = new ProviderHealthRegistry();
+  const configured = new Set<LlmProvider>(['gemini', 'groq', 'ollama']);
+
+  for (const purpose of ['planning', 'coding', 'review', 'escalate_retry'] as const) {
+    const res = resolveModelCandidates({
+      roleKey: purpose === 'planning' ? 'ceo_manager' : 'frontend_dev',
+      executionPurpose: purpose,
+      primaryCandidate: DEFAULTS.gemini!,
+      fallbackCandidate: DEFAULTS.groq!,
+      providerDefaults: DEFAULTS,
+      configuredProviders: configured,
+      health,
+      estimatedTokens: 2_000,
+      tieringMode: 'local_first',
+    });
+    assert.equal(res.candidates[0]?.provider, 'ollama');
+    assert.equal(res.candidates[0]?.reason, 'local_first_ollama');
+  }
+
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 429,
+      isRateLimit: true,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: false,
+      message: 'Quota exceeded for metric: GenerateRequestsPerDay free tier',
+    }),
+    600_000,
+  );
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 502,
+      isRateLimit: false,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: false,
+      message: 'Bad Gateway',
+    }),
+    45_000,
+  );
+  assert.equal(
+    inferFailureCooldownMs({
+      statusCode: 403,
+      isRateLimit: false,
+      isTimeout: false,
+      isNetworkError: false,
+      isAuthError: true,
+      message: 'Forbidden',
+    }),
+    300_000,
+  );
 });

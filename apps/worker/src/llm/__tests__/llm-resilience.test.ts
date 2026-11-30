@@ -87,8 +87,34 @@ describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
       assert.equal(capturedBody.stream, false);
       assert.equal(res.provider, 'ollama');
       assert.equal(res.model, 'qwen2.5-coder:14b');
+      assert.equal(capturedBody.reasoning_effort, undefined);
       assert.equal(res.content, 'local ollama reply');
       assert.equal(res.usage?.totalTokens, 30);
+    });
+
+    it('sets reasoning_effort="none" automatically when qwen3 is invoked with jsonMode: true so Ollama JSON mode never returns empty {}', async () => {
+      let capturedBody: Record<string, unknown> = {};
+      const mockFetch: typeof fetch = async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return createJsonResponse(createOpenAiBody('{"action":"route_next","nextNodeId":"pm_ba"}'));
+      };
+
+      const client = new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen3:8b', 'qwen2.5-coder:7b'],
+      });
+
+      const res = await client.chat({
+        model: 'qwen3:8b',
+        messages: [{ role: 'user', content: 'route task' }],
+        jsonMode: true,
+      });
+
+      assert.equal(capturedBody.model, 'qwen3:8b');
+      assert.equal(capturedBody.reasoning_effort, 'none');
+      assert.deepEqual(capturedBody.response_format, { type: 'json_object' });
+      assert.ok(res.content.includes('route_next'));
     });
   });
 
@@ -335,6 +361,109 @@ describe('Phase 2 Step 2.2 — LLM Free-Tier Resilience', () => {
       assert.equal(result.usedFallback, true);
       assert.equal(result.content, 'groq cross-cloud ok');
       assert.ok(calledUrls.some((u) => u.includes('api.groq.com')));
+    });
+
+    it('shifts seamlessly to Local Ollama when Gemini (503) and Groq (413 TPM) fail, and keeps routing locally on subsequent calls', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        calledUrls.push(url);
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return createJsonResponse(
+            { error: { code: 503, message: 'This model is currently experiencing high demand.' } },
+            503,
+          );
+        }
+        if (url.includes('api.groq.com')) {
+          return createJsonResponse(
+            { error: { message: 'Request too large for model: Limit 8000, Requested 8500 (TPM)' } },
+            413,
+          );
+        }
+        return createJsonResponse(createOpenAiBody('local ollama seamless takeover'));
+      };
+
+      const limiter = createFastLimiter();
+      const router = new ModelRouter({
+        rateLimiter: limiter,
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => ['qwen2.5:7b', 'qwen2.5-coder:7b'],
+        }),
+        geminiApiKey: 'test-gemini-key',
+        groqApiKey: 'test-groq-key',
+        fetchFn: mockFetch,
+      });
+
+      const first = await router.complete({
+        roleKey: 'frontend_dev',
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'build UI' }],
+      });
+      assert.equal(first.provider, 'ollama');
+      assert.equal(first.actualModel, 'qwen2.5-coder:7b');
+      assert.equal(first.usedFallback, true);
+      assert.equal(first.content, 'local ollama seamless takeover');
+      assert.equal(limiter.isInCooldown('gemini'), true);
+      assert.equal(limiter.isInCooldown('groq'), true);
+
+      // Next request immediately skips BOTH failing Cloud providers and hits Local Ollama directly (1 request only)
+      calledUrls.length = 0;
+      const second = await router.complete({
+        roleKey: 'backend_dev',
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'build server' }],
+      });
+      assert.equal(second.provider, 'ollama');
+      assert.equal(calledUrls.length, 1);
+      assert.ok(calledUrls[0]?.includes('127.0.0.1:11434'));
+    });
+
+    it('local_first mode prefers Local Ollama with zero Cloud calls and uses dom_check_queue cleanly for Visual Reviewer', async () => {
+      const calledUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        calledUrls.push(url);
+        return createJsonResponse(createOpenAiBody('local-first reply'));
+      };
+
+      const router = new ModelRouter({
+        rateLimiter: createFastLimiter(),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          fetchFn: mockFetch,
+          listLocalModels: async () => ['qwen2.5:7b', 'qwen2.5-coder:7b'],
+        }),
+        geminiApiKey: 'test-gemini-key',
+        groqApiKey: 'test-groq-key',
+        tieringMode: 'local_first',
+        fetchFn: mockFetch,
+      });
+
+      const textResult = await router.complete({
+        roleKey: 'ceo_manager',
+        primaryModel: 'gemini-flash',
+        fallbackModel: 'groq',
+        messages: [{ role: 'user', content: 'route task locally' }],
+      });
+      assert.equal(textResult.provider, 'ollama');
+      assert.equal(calledUrls.length, 1);
+      assert.ok(calledUrls[0]?.includes('127.0.0.1:11434'));
+
+      calledUrls.length = 0;
+      const visionResult = await router.complete({
+        roleKey: 'visual_reviewer',
+        primaryModel: 'gemini-vision',
+        fallbackModel: 'dom_check_queue',
+        messages: [{ role: 'user', content: 'check layout' }],
+        imagesBase64Webp: ['UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA='],
+      });
+      assert.equal(visionResult.mode, 'dom_check_queue');
+      assert.equal(calledUrls.length, 0);
+      assert.ok(visionResult.fallbackReason?.includes('Local-first mode'));
     });
   });
 });

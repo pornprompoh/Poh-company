@@ -13,6 +13,7 @@ export interface PauseControllerSubscriptionHandlers {
 export interface PauseControllerStore {
   markProjectPaused(projectId: string): Promise<void>;
   subscribe(handlers: PauseControllerSubscriptionHandlers): Promise<() => Promise<void>>;
+  isProjectQueued?(projectId: string): Promise<boolean>;
 }
 
 export interface PauseControllerOptions {
@@ -86,6 +87,20 @@ export function createSupabasePauseControllerStore(
       }
     },
 
+    async isProjectQueued(projectId: string): Promise<boolean> {
+      const { data, error } = await supabase
+        .from('projects')
+        .select('status')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      if (error || !isRecord(data)) {
+        return false;
+      }
+
+      return data.status === 'queued';
+    },
+
     async subscribe(handlers: PauseControllerSubscriptionHandlers): Promise<() => Promise<void>> {
       const dbChannel = supabase
         .channel('worker-projects-pause-watch')
@@ -125,6 +140,11 @@ export function createSupabasePauseControllerStore(
   };
 }
 
+interface ActiveRunEntry {
+  readonly controller: AbortController;
+  readonly claimEpoch: number;
+}
+
 export class PauseController {
   private readonly workerId: string;
   private readonly processManager: Pick<ProcessManagerTool, 'stop'>;
@@ -132,8 +152,10 @@ export class PauseController {
   private readonly onPauseRequested?: (projectId: string, reason: string) => void;
   private readonly onResumeRequested?: (projectId: string) => void;
 
-  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeAbortControllers = new Map<string, ActiveRunEntry>();
   private readonly pausedProjects = new Set<string>();
+  private readonly verifyingSupersedeKeys = new Set<string>();
+  private nextClaimEpoch = 0;
   private unsubscribeFn: (() => Promise<void>) | null = null;
 
   public constructor(options: PauseControllerOptions) {
@@ -173,9 +195,9 @@ export class PauseController {
       await unsub();
     }
 
-    for (const [projectId, controller] of this.activeAbortControllers.entries()) {
-      if (!controller.signal.aborted) {
-        controller.abort('WORKER_SHUTTING_DOWN');
+    for (const [projectId, entry] of this.activeAbortControllers.entries()) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort('WORKER_SHUTTING_DOWN');
       }
       await this.processManager.stop(projectId);
     }
@@ -184,8 +206,12 @@ export class PauseController {
 
   public registerActiveProject(projectId: string): AbortSignal {
     this.pausedProjects.delete(projectId);
+    this.nextClaimEpoch += 1;
     const controller = new AbortController();
-    this.activeAbortControllers.set(projectId, controller);
+    this.activeAbortControllers.set(projectId, {
+      controller,
+      claimEpoch: this.nextClaimEpoch,
+    });
     return controller.signal;
   }
 
@@ -198,15 +224,15 @@ export class PauseController {
   }
 
   public getAbortSignal(projectId: string): AbortSignal | undefined {
-    return this.activeAbortControllers.get(projectId)?.signal;
+    return this.activeAbortControllers.get(projectId)?.controller.signal;
   }
 
   public async requestPause(projectId: string, reason = 'PAUSED_BY_USER'): Promise<void> {
     this.pausedProjects.add(projectId);
 
-    const controller = this.activeAbortControllers.get(projectId);
-    if (controller !== undefined && !controller.signal.aborted) {
-      controller.abort(reason);
+    const entry = this.activeAbortControllers.get(projectId);
+    if (entry !== undefined && !entry.controller.signal.aborted) {
+      entry.controller.abort(reason);
     }
 
     await this.processManager.stop(projectId);
@@ -216,12 +242,65 @@ export class PauseController {
     this.onPauseRequested?.(projectId, reason);
   }
 
+  private async verifyQueuedAndSupersede(
+    projectId: string,
+    expectedEntry: ActiveRunEntry,
+  ): Promise<void> {
+    if (this.store.isProjectQueued === undefined) {
+      return;
+    }
+
+    const dedupeKey = `${projectId}:${expectedEntry.claimEpoch}`;
+    if (this.verifyingSupersedeKeys.has(dedupeKey)) {
+      return;
+    }
+
+    this.verifyingSupersedeKeys.add(dedupeKey);
+    try {
+      let stillQueued = false;
+      try {
+        stillQueued = await this.store.isProjectQueued(projectId);
+      } catch {
+        return;
+      }
+
+      const currentEntry = this.activeAbortControllers.get(projectId);
+
+      // CRITICAL RACE GUARD:
+      // If a brand-new run already claimed DB status 'queued' -> 'running' BEFORE a delayed
+      // realtime DB update or 'resume' broadcast arrived, DB status is no longer 'queued'.
+      // Never abort the newly claimed run with 'SUPERSEDED_BY_NEW_RUN'!
+      if (
+        !stillQueued ||
+        currentEntry === undefined ||
+        currentEntry.claimEpoch !== expectedEntry.claimEpoch ||
+        currentEntry.controller.signal.aborted
+      ) {
+        return;
+      }
+
+      currentEntry.controller.abort('SUPERSEDED_BY_NEW_RUN');
+      console.info(
+        `[pause-controller] Superseding active run for queued project "${projectId}".`,
+      );
+      this.onResumeRequested?.(projectId);
+    } finally {
+      this.verifyingSupersedeKeys.delete(dedupeKey);
+    }
+  }
+
   public handleResume(projectId: string): void {
     this.pausedProjects.delete(projectId);
-    const activeController = this.activeAbortControllers.get(projectId);
-    if (activeController !== undefined && !activeController.signal.aborted) {
-      activeController.abort('SUPERSEDED_BY_NEW_RUN');
+    const activeEntry = this.activeAbortControllers.get(projectId);
+
+    if (activeEntry !== undefined && !activeEntry.controller.signal.aborted) {
+      if (this.store.isProjectQueued !== undefined) {
+        void this.verifyQueuedAndSupersede(projectId, activeEntry);
+        return;
+      }
+      activeEntry.controller.abort('SUPERSEDED_BY_NEW_RUN');
     }
+
     console.info(`[pause-controller] Resume requested for project "${projectId}".`);
     this.onResumeRequested?.(projectId);
   }

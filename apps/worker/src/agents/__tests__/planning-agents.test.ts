@@ -29,7 +29,12 @@ import type { ProcessManagerTool } from '../../tools/process-manager.tool.js';
 import { ArchitectAgent } from '../architect.agent.js';
 import { CeoManagerAgent } from '../ceo-manager.agent.js';
 import { PmBaAgent } from '../pm-ba.agent.js';
-import { AgentPermissionError, assertAgentToolAllowed } from '../tool-guard.js';
+import {
+  AgentPermissionError,
+  assertAgentToolAllowed,
+  parseStructuredLlmJson,
+  stripThinkingTags,
+} from '../tool-guard.js';
 import { UiDesignerAgent } from '../ui-designer.agent.js';
 
 function createOpenAiResponse(content: string): Response {
@@ -517,7 +522,393 @@ describe('Phase 3 Step 3.1 — Planning & Design Agents', () => {
 
     const briefContent = await sandbox.readFile('BRIEF.md');
     assert.ok(briefContent.includes('Initial version prompt.'));
+    assert.ok(briefContent.includes('## Active Owner Order (Current Revision)'));
     assert.ok(briefContent.includes('## Revision Request'));
     assert.ok(briefContent.includes('Add dark mode toggle and mobile bottom bar.'));
+  });
+
+  it('CeoManagerAgent anti-skip guard overrides premature visual_reviewer routing to frontend_dev and clears stale PASS reports & hallucinated summary', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: PLANNING_COMPANY.slug,
+      projectSlug: 'ceo-anti-skip-guard',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('SPEC.md', '# SPEC\nOriginal v1 spec.');
+    await sandbox.writeMarkdown('QA_REPORT.md', '# QA Report\n- Status: PASS (old run)\n');
+    await sandbox.writeMarkdown('VISUAL_REPORT.md', '# Visual Report\n- Status: PASS (old run)\n');
+    await sandbox.writeMarkdown(
+      'BRIEF.md',
+      '# Love Mook\n\n## Active Owner Order (Current Revision)\nเพิ่มกล่องข้อความ POH และแก้ไขข้อความหน้าเว็บ\n\n---\n\nInitial version.\n',
+    );
+
+    const fullCompany: Company = {
+      ...PLANNING_COMPANY,
+      workflow_graph: {
+        nodes: [
+          ...PLANNING_COMPANY.workflow_graph.nodes,
+          { id: 'frontend_dev', position: { x: 400, y: 0 }, data: { role_key: 'frontend_dev', label: 'Frontend' } },
+          { id: 'backend_dev', position: { x: 500, y: 0 }, data: { role_key: 'backend_dev', label: 'Backend' } },
+          { id: 'qa_engineer', position: { x: 600, y: 0 }, data: { role_key: 'qa_engineer', label: 'QA' } },
+          { id: 'visual_reviewer', position: { x: 700, y: 0 }, data: { role_key: 'visual_reviewer', label: 'Visual' } },
+          { id: 'devops_release', position: { x: 800, y: 0 }, data: { role_key: 'devops_release', label: 'DevOps' } },
+        ],
+        edges: PLANNING_COMPANY.workflow_graph.edges,
+      },
+    };
+
+    const capturedRequests: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedRequests.push(typeof init?.body === 'string' ? init.body : '');
+      return createOpenAiResponse(
+        JSON.stringify({
+          action: 'route_next',
+          nextNodeId: 'visual_reviewer',
+          summary: 'แก้ไขข้อความและเพิ่มกล่อง POH สำเร็จ ให้ผู้ตรวจสอบภาพหน้าจอตรวจต่อไป',
+          handoffNotes: 'Done editing.',
+        }),
+      );
+    };
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen2.5:7b'],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      groqApiKey: 'mock-groq-key',
+      fetchFn: mockFetch,
+    });
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+
+    const ceoProject: Project = {
+      id: 'proj-ceo-guard',
+      company_id: fullCompany.id,
+      worker_id: 'worker-plan',
+      slug: 'ceo-anti-skip-guard',
+      title: 'Love Mook',
+      prompt: 'เพิ่มกล่องข้อความ POH และแก้ไขข้อความหน้าเว็บ',
+      status: 'running',
+      current_node_id: 'ceo_manager',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const result = await new CeoManagerAgent().execute({
+      project: ceoProject,
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[0]!,
+      agent: SEEDED_PLANNING_AGENTS[0]!,
+      roleKey: 'ceo_manager',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext,
+      modelRouter,
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'frontend_dev');
+    assert.ok(!result.summary.includes('สำเร็จ'));
+    assert.ok(result.summary.includes('frontend_dev'));
+
+    const sentPayload = capturedRequests[0] ?? '';
+    assert.ok(sentPayload.includes('LATEST OWNER REQUEST'));
+    assert.ok(sentPayload.includes('เพิ่มกล่องข้อความ POH'));
+    assert.ok(!sentPayload.includes('Status: PASS (old run)'));
+    assert.ok(sentPayload.includes('Allowed nextNodeId targets: pm_ba, architect, ui_designer, frontend_dev, backend_dev'));
+  });
+
+  it('CeoManagerAgent permits visual_reviewer when Owner explicitly asks check/audit only, and planning agents receive LATEST OWNER REQUEST first', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: PLANNING_COMPANY.slug,
+      projectSlug: 'ceo-check-only-and-planning-order',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('SPEC.md', '# SPEC\nV1 spec.');
+    await sandbox.writeMarkdown('TASKS.md', '# TASKS\n- Old task');
+    await sandbox.writeMarkdown('ARCHITECTURE.md', '# ARCH\nV1');
+    await sandbox.writeMarkdown('BRIEF.md', '# Demo\n\nOld prompt.\n');
+
+    const fullCompany: Company = {
+      ...PLANNING_COMPANY,
+      workflow_graph: {
+        nodes: [
+          ...PLANNING_COMPANY.workflow_graph.nodes,
+          { id: 'frontend_dev', position: { x: 400, y: 0 }, data: { role_key: 'frontend_dev', label: 'Frontend' } },
+          { id: 'visual_reviewer', position: { x: 500, y: 0 }, data: { role_key: 'visual_reviewer', label: 'Visual' } },
+        ],
+        edges: PLANNING_COMPANY.workflow_graph.edges,
+      },
+    };
+
+    const capturedPayloads: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedPayloads.push(typeof init?.body === 'string' ? init.body : '');
+      const idx = capturedPayloads.length;
+      if (idx === 1) {
+        return createOpenAiResponse(
+          JSON.stringify({
+            action: 'route_next',
+            nextNodeId: 'visual_reviewer',
+            summary: 'Routing check-only request to Visual Reviewer.',
+          }),
+        );
+      }
+      if (idx === 2) {
+        return createOpenAiResponse(
+          JSON.stringify({ specMarkdown: '# SPEC V2', tasksMarkdown: '# TASKS V2', summary: 'PM done' }),
+        );
+      }
+      if (idx === 3) {
+        return createOpenAiResponse(
+          JSON.stringify({ architectureMarkdown: '# ARCH V2', requiresDatabase: false, summary: 'Arch done' }),
+        );
+      }
+      return createOpenAiResponse(
+        JSON.stringify({ designMarkdown: '# DESIGN V2 1440px 390px', summary: 'UI done' }),
+      );
+    };
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen2.5:7b'],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      groqApiKey: 'mock-groq-key',
+      fetchFn: mockFetch,
+    });
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+
+    const baseProject: Project = {
+      id: 'proj-check-only',
+      company_id: fullCompany.id,
+      worker_id: 'worker-plan',
+      slug: 'ceo-check-only-and-planning-order',
+      title: 'Check Only Demo',
+      prompt: 'ช่วย audit หน้าจออย่างเดียว (verify only)',
+      status: 'running',
+      current_node_id: 'ceo_manager',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const ceoResult = await new CeoManagerAgent().execute({
+      project: baseProject,
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[0]!,
+      agent: SEEDED_PLANNING_AGENTS[0]!,
+      roleKey: 'ceo_manager',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext,
+      modelRouter,
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+    assert.equal(ceoResult.nextNodeId, 'visual_reviewer');
+
+    const pmProject = { ...baseProject, prompt: 'FRESH_PM_ORDER: Update footer copyright to 2026' };
+    await new PmBaAgent().execute({
+      project: pmProject,
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[1]!,
+      agent: SEEDED_PLANNING_AGENTS[1]!,
+      roleKey: 'pm_ba',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext,
+      modelRouter,
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    await new ArchitectAgent().execute({
+      project: { ...baseProject, prompt: 'FRESH_ARCH_ORDER: Add health endpoint' },
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[2]!,
+      agent: SEEDED_PLANNING_AGENTS[2]!,
+      roleKey: 'architect',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext,
+      modelRouter,
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    await new UiDesignerAgent().execute({
+      project: { ...baseProject, prompt: 'FRESH_UI_ORDER: Add pink POH card' },
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[3]!,
+      agent: SEEDED_PLANNING_AGENTS[3]!,
+      roleKey: 'ui_designer',
+      stepIndex: 4,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext,
+      modelRouter,
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.ok(capturedPayloads[1]!.includes('LATEST OWNER REQUEST'));
+    assert.ok(capturedPayloads[1]!.includes('FRESH_PM_ORDER'));
+    assert.ok(capturedPayloads[2]!.includes('LATEST OWNER REQUEST'));
+    assert.ok(capturedPayloads[2]!.includes('FRESH_ARCH_ORDER'));
+    assert.ok(capturedPayloads[3]!.includes('LATEST OWNER REQUEST'));
+    assert.ok(capturedPayloads[3]!.includes('FRESH_UI_ORDER'));
+  });
+
+  it('CeoManagerAgent sanitizes unexpected Chinese summary and handoffNotes from local models when Owner prompt is Thai/English', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: PLANNING_COMPANY.slug,
+      projectSlug: 'ceo-cjk-sanitize',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown('BRIEF.md', '# Love Mook\n\nCute Pastel design.\n');
+
+    const fullCompany: Company = {
+      ...PLANNING_COMPANY,
+      workflow_graph: {
+        nodes: [
+          ...PLANNING_COMPANY.workflow_graph.nodes,
+          { id: 'frontend_dev', position: { x: 400, y: 0 }, data: { role_key: 'frontend_dev', label: 'Frontend' } },
+        ],
+        edges: PLANNING_COMPANY.workflow_graph.edges,
+      },
+    };
+
+    const ceoResult = await new CeoManagerAgent().execute({
+      project: {
+        id: 'proj-ceo-cjk',
+        company_id: fullCompany.id,
+        worker_id: 'worker-plan',
+        slug: 'ceo-cjk-sanitize',
+        title: 'Love Mook',
+        prompt: 'ออกแบบหน้าเว็บ Love Mook โทนชมพูพาสเทล',
+        status: 'running',
+        current_node_id: 'ceo_manager',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: fullCompany,
+      node: fullCompany.workflow_graph.nodes[0]!,
+      agent: SEEDED_PLANNING_AGENTS[0]!,
+      roleKey: 'ceo_manager',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: {} as never,
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter: createRouterWithScriptedReplies([
+        JSON.stringify({
+          action: 'route_next',
+          nextNodeId: 'frontend_dev',
+          summary: '前端开发人员将根据最新要求调整代码并重新进行QA和视觉审查。',
+          handoffNotes: '根据最新要求恢复原始设计。',
+        }),
+      ]),
+      processManager: createMockProcessManager([]),
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(ceoResult.decision, 'next');
+    assert.equal(ceoResult.nextNodeId, 'frontend_dev');
+    assert.equal(/[\u4e00-\u9fff]/.test(ceoResult.summary), false);
+    assert.ok(ceoResult.summary.includes('frontend_dev'));
+
+    const handoffMd = ceoResult.markdownOutputs?.['HANDOFF.md'] ?? '';
+    assert.ok(handoffMd.length > 0);
+    assert.equal(/[\u4e00-\u9fff]/.test(handoffMd), false);
+  });
+
+  it('parseStructuredLlmJson and stripThinkingTags handle qwen3 <think> blocks containing braces cleanly', () => {
+    const qwen3Reply = [
+      '<think>',
+      'Wait, maybe {"action": "wrong"} or check {example} first.',
+      '</think>',
+      '',
+      '{"action":"route_next","nextNodeId":"frontend_dev","summary":"Routing Pocket Notes to frontend_dev."}',
+    ].join('\n');
+
+    assert.equal(
+      stripThinkingTags(qwen3Reply),
+      '{"action":"route_next","nextNodeId":"frontend_dev","summary":"Routing Pocket Notes to frontend_dev."}',
+    );
+    const parsed = parseStructuredLlmJson(qwen3Reply);
+    assert.ok(parsed !== null);
+    assert.equal(parsed.action, 'route_next');
+    assert.equal(parsed.nextNodeId, 'frontend_dev');
+
+    // Multiple JSON-like snippets in prose before real object
+    const noisyReply = 'Note: {not json}. Final output: ```json\n{"action":"complete","summary":"All good"}\n```';
+    const parsedFence = parseStructuredLlmJson(noisyReply);
+    assert.ok(parsedFence !== null);
+    assert.equal(parsedFence.action, 'complete');
   });
 });

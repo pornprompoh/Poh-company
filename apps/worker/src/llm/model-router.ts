@@ -21,6 +21,7 @@ import {
   PROVIDER_SAFE_INPUT_CHARS,
   ProviderHealthRegistry,
   estimateMessagesTokens,
+  inferFailureCooldownMs,
 } from './provider-health.js';
 import {
   LlmProviderError,
@@ -34,6 +35,7 @@ const GEMINI_OPENAI_ENDPOINT =
   'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const GROQ_OPENAI_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const LOCAL_OLLAMA_MIN_TIMEOUT_MS = 180_000;
 
 export type ModelAliasTarget =
   | {
@@ -189,7 +191,12 @@ function isFallbackEligibleError(error: LlmProviderError): boolean {
   if (error.isRateLimit || error.isTimeout || error.isNetworkError || error.isAuthError) {
     return true;
   }
-  if (error.statusCode === 404) {
+  if (
+    error.statusCode === 400 ||
+    error.statusCode === 404 ||
+    error.statusCode === 408 ||
+    error.statusCode === 413
+  ) {
     return true;
   }
   return error.statusCode !== undefined && error.statusCode >= 500;
@@ -363,10 +370,17 @@ export class ModelRouter {
         isVisionCapable: false,
       },
       ollama: {
-        alias: executionPurpose === 'inner_fix' || executionPurpose === 'coding' ? 'ollama/coder' : 'ollama/qwen',
+        alias:
+          executionPurpose === 'inner_fix' ||
+          executionPurpose === 'coding' ||
+          executionPurpose === 'escalate_retry'
+            ? 'ollama/coder'
+            : 'ollama/qwen',
         provider: 'ollama',
         modelId:
-          executionPurpose === 'inner_fix' || executionPurpose === 'coding'
+          executionPurpose === 'inner_fix' ||
+          executionPurpose === 'coding' ||
+          executionPurpose === 'escalate_retry'
             ? this.models.ollamaCoder
             : this.models.ollamaQwen,
         isVisionCapable: false,
@@ -387,6 +401,25 @@ export class ModelRouter {
 
     if (request.roleKey !== undefined || request.executionPurpose !== undefined) {
       console.info(tierResolution.summaryLog);
+    }
+
+    if (
+      this.tieringMode === 'local_first' &&
+      executionPurpose === 'vision' &&
+      fallbackTarget !== null &&
+      fallbackTarget.kind === 'dom_check_queue' &&
+      !tierResolution.candidates.some((c) => c.provider === 'ollama' && c.isVisionCapable)
+    ) {
+      return {
+        mode: 'dom_check_queue',
+        content: '',
+        provider: 'dom_check_queue',
+        requestedModel: request.primaryModel,
+        actualModel: 'dom_check_queue',
+        usedFallback: true,
+        fallbackReason: 'Local-first mode: Deterministic Playwright Audit (no local vision model)',
+        durationMs: Date.now() - startTime,
+      };
     }
 
     const failureReasons: string[] = [];
@@ -451,15 +484,33 @@ export class ModelRouter {
         const providerError = this.normalizeProviderError(candidate.provider, error);
         lastError = providerError;
 
-        if (providerError.isRateLimit) {
-          this.healthRegistry.recordRateLimit(candidate.provider, {
+        if (candidate.provider !== 'ollama') {
+          const inferredCooldownMs = inferFailureCooldownMs(providerError);
+          if (providerError.isRateLimit || inferredCooldownMs !== undefined) {
+            this.healthRegistry.recordRateLimit(candidate.provider, {
+              ...(inferredCooldownMs !== undefined ? { retryAfterMs: inferredCooldownMs } : {}),
+              errorMessage: providerError.message,
+            });
+            const effectiveCooldownSec = Math.round(
+              this.healthRegistry.getRemainingCooldownMs(candidate.provider) / 1_000,
+            );
+            console.warn(
+              `[llm-fallback] ${candidate.provider}/${candidate.modelId} unavailable (` +
+                `${providerError.statusCode ?? (providerError.isTimeout ? 'timeout' : 'error')}); ` +
+                `cooling down ${effectiveCooldownSec}s -> shifting to next healthy provider (Local Ollama if ready).`,
+            );
+          } else {
+            this.healthRegistry.recordError(candidate.provider, providerError.message);
+          }
+        } else if (providerError.isRateLimit) {
+          this.healthRegistry.recordRateLimit('ollama', {
             ...(providerError.retryAfterMs !== undefined
               ? { retryAfterMs: providerError.retryAfterMs }
               : {}),
             errorMessage: providerError.message,
           });
         } else {
-          this.healthRegistry.recordError(candidate.provider, providerError.message);
+          this.healthRegistry.recordError('ollama', providerError.message);
         }
 
         failureReasons.push(`${candidate.provider}/${candidate.modelId}: ${providerError.message}`);
@@ -549,7 +600,11 @@ export class ModelRouter {
     messages: readonly LlmMessage[],
     request: LlmCompletionRequest,
   ): Promise<{ readonly content: string; readonly actualModel: string; readonly usage?: LlmTokenUsage }> {
-    const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
+    const timeoutMs =
+      request.timeoutMs ??
+      (target.provider === 'ollama' && this.defaultTimeoutMs >= 10_000
+        ? Math.max(this.defaultTimeoutMs, LOCAL_OLLAMA_MIN_TIMEOUT_MS)
+        : this.defaultTimeoutMs);
 
     if (target.provider === 'ollama') {
       const response = await this.rateLimiter.schedule('ollama', () =>

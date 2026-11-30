@@ -9,6 +9,86 @@ export type DerivedWorkspaceToolKey =
 export const SURGICAL_EDIT_PROMPT_GUIDANCE =
   'Surgical Edit Rule: Prefer "patches" (patch_file search-and-replace with 2-3 surrounding lines) when modifying existing files; use "files" (write_file) only when creating new files or rewriting small configs.';
 
+const UNEXPECTED_CJK_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf]/;
+
+/**
+ * Detects unexpected Chinese (CJK Ideograph) characters in agent output when the Owner's prompt
+ * did not request or use Chinese — preventing local Qwen models from replying in Chinese.
+ */
+export function containsUnexpectedCjk(text: string, ownerPrompt: string): boolean {
+  if (UNEXPECTED_CJK_PATTERN.test(ownerPrompt)) {
+    return false;
+  }
+  return UNEXPECTED_CJK_PATTERN.test(text);
+}
+
+/**
+ * Replaces empty or unexpected Chinese LLM summary/handoff text with a deterministic English/Thai fallback.
+ */
+export function sanitizeAgentTextAgainstChinese(
+  rawText: string | undefined,
+  fallbackText: string,
+  ownerPrompt: string,
+): string {
+  if (rawText === undefined || rawText.trim().length === 0) {
+    return fallbackText;
+  }
+  return containsUnexpectedCjk(rawText, ownerPrompt) ? fallbackText : rawText;
+}
+
+/**
+ * Builds a deterministic follow-up prompt when patch-based edits fail to match or produce 0 file writes,
+ * forcing the model to emit complete updated file contents in `"files"`.
+ */
+export function buildZeroWriteRecoveryPrompt(options: {
+  readonly prompt: string;
+  readonly patchFailures: readonly string[];
+  readonly existingBlock: string;
+}): string {
+  const reasonBlock =
+    options.patchFailures.length > 0
+      ? `Previous Patch Failures:\n${options.patchFailures.map((m) => `- ${m}`).join('\n')}`
+      : 'Reason: Your previous response modified ZERO files for a required code revision.';
+
+  return [
+    formatLatestOwnerRequestBlock(
+      options.prompt,
+      'Your previous response wrote ZERO files. Rewrite COMPLETE updated files directly in "files" (leave "patches": [] empty).',
+    ),
+    '',
+    reasonBlock,
+    '',
+    options.existingBlock.length > 0 ? `Existing Workspace Files:\n${options.existingBlock}` : '',
+    '',
+    'Respond with ONLY a valid JSON object matching:',
+    '{',
+    '  "summary": "<concise 1-2 sentence English or Thai summary (NEVER Chinese)>",',
+    '  "patches": [],',
+    '  "files": [{ "path": "relative/path", "content": "<COMPLETE valid file contents>" }],',
+    '  "notes": "<short notes>"',
+    '}',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+}
+
+/**
+ * Formats the authoritative current Owner prompt block placed at the very top of agent prompts
+ * so older `BRIEF.md` revision entries or stale QA reports never override the newest command.
+ */
+export function formatLatestOwnerRequestBlock(prompt: string, directive?: string): string {
+  const trimmed = prompt.trim();
+  const lines = [
+    '=== LATEST OWNER REQUEST (HIGHEST PRIORITY — SUPERSEDES OLDER REVISIONS) ===',
+    trimmed.length > 0 ? trimmed : '(empty prompt)',
+  ];
+  if (directive !== undefined && directive.trim().length > 0) {
+    lines.push(`Directive: ${directive.trim()}`);
+  }
+  lines.push('===========================================================================');
+  return lines.join('\n');
+}
+
 export class AgentPermissionError extends Error {
   public readonly roleKey: string;
   public readonly requestedTool: DerivedWorkspaceToolKey;
@@ -96,6 +176,10 @@ export function readNonEmptyString(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function stripThinkingTags(rawContent: string): string {
+  return rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
 function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(candidate);
@@ -105,38 +189,76 @@ function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
   }
 }
 
-export function parseStructuredLlmJson(rawContent: string): Record<string, unknown> | null {
-  const trimmed = rawContent.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
-
-  // 1. Direct JSON object
-  const direct = tryParseJsonObject(trimmed);
-  if (direct !== null) {
-    return direct;
-  }
-
-  // 2. Markdown fenced JSON block (```json ... ``` or ``` ... ```)
-  const fenceRegex = /```(?:json)?\s*\r?\n([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fenceRegex)) {
-    const inner = match[1]?.trim();
-    if (inner !== undefined && inner.length > 0) {
-      const parsed = tryParseJsonObject(inner);
-      if (parsed !== null) {
-        return parsed;
+function extractBalancedJsonObject(text: string): Record<string, unknown> | null {
+  for (let start = 0; start < text.length; start += 1) {
+    if (text[start] !== '{') {
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let end = start; end < text.length; end += 1) {
+      const ch = text[end];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          const parsed = tryParseJsonObject(text.slice(start, end + 1));
+          if (parsed !== null) {
+            return parsed;
+          }
+          break;
+        }
       }
     }
   }
+  return null;
+}
 
-  // 3. First balanced outer JSON object inside surrounding prose
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    const slice = trimmed.slice(firstBrace, lastBrace + 1);
-    const parsed = tryParseJsonObject(slice);
-    if (parsed !== null) {
-      return parsed;
+export function parseStructuredLlmJson(rawContent: string): Record<string, unknown> | null {
+  const withoutThink = stripThinkingTags(rawContent);
+  const candidates = withoutThink === rawContent.trim() ? [withoutThink] : [withoutThink, rawContent.trim()];
+
+  for (const trimmed of candidates) {
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    // 1. Direct JSON object
+    const direct = tryParseJsonObject(trimmed);
+    if (direct !== null) {
+      return direct;
+    }
+
+    // 2. Markdown fenced JSON block (```json ... ``` or ``` ... ```)
+    const fenceRegex = /```(?:json)?\s*\r?\n([\s\S]*?)```/gi;
+    for (const match of trimmed.matchAll(fenceRegex)) {
+      const inner = match[1]?.trim();
+      if (inner !== undefined && inner.length > 0) {
+        const parsed = tryParseJsonObject(inner);
+        if (parsed !== null) {
+          return parsed;
+        }
+      }
+    }
+
+    // 3. Balanced outer JSON object inside surrounding prose
+    const balanced = extractBalancedJsonObject(trimmed);
+    if (balanced !== null) {
+      return balanced;
     }
   }
 

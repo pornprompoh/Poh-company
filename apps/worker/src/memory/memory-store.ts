@@ -2,14 +2,26 @@ import crypto from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  archiveCompanyLessons,
+  findArchivedByFingerprint,
+  removeArchivedByFingerprints,
+} from './memory-archive.js';
 import type {
   LessonCategory,
   LessonDraft,
   LessonEntry,
   LessonStoreFile,
   RecordLessonsResult,
+  RuleGovernanceStats,
   SkillPromotionResult,
 } from './memory-types.js';
+import {
+  MAX_ACTIVE_LESSONS_PER_ROLE,
+  applyCleanProjectRunDecay,
+  formatRuleGovernorSummaryLog,
+  governCompanyLessons,
+} from './rule-governor.js';
 import {
   MAX_PROMOTED_RULES_PER_ROLE,
   PROMOTION_THRESHOLD,
@@ -17,7 +29,7 @@ import {
 } from './skill-promoter.js';
 
 export const MEMORY_FOLDER_NAME = '.poh-memory';
-export const MAX_LESSONS_PER_ROLE = 30;
+export const MAX_LESSONS_PER_ROLE = MAX_ACTIVE_LESSONS_PER_ROLE;
 export const DEDUPE_JACCARD_THRESHOLD = 0.72;
 const MAX_RULE_CHARS = 180;
 
@@ -25,6 +37,9 @@ const VALID_CATEGORIES = new Set<LessonCategory>([
   'syntax',
   'export',
   'import',
+  'missing_asset',
+  'dom_sync',
+  'runtime',
   'typography',
   'layout',
   'api',
@@ -154,6 +169,13 @@ function normalizeStoredEntry(raw: unknown): LessonEntry | null {
     typeof raw.promotedAt === 'string' && raw.promotedAt.trim().length > 0
       ? raw.promotedAt.trim()
       : undefined;
+  const cleanRunsSinceLastHit =
+    typeof raw.cleanRunsSinceLastHit === 'number' &&
+    Number.isFinite(raw.cleanRunsSinceLastHit) &&
+    raw.cleanRunsSinceLastHit >= 0
+      ? Math.floor(raw.cleanRunsSinceLastHit)
+      : undefined;
+  const supersededByGuardrail = raw.supersededByGuardrail === true ? true : undefined;
 
   return {
     id,
@@ -167,6 +189,8 @@ function normalizeStoredEntry(raw: unknown): LessonEntry | null {
     createdAt,
     lastSeenAt,
     ...(promotedAt !== undefined ? { promotedAt } : {}),
+    ...(cleanRunsSinceLastHit !== undefined ? { cleanRunsSinceLastHit } : {}),
+    ...(supersededByGuardrail !== undefined ? { supersededByGuardrail } : {}),
   };
 }
 
@@ -225,42 +249,6 @@ export async function loadCompanyLessons(options: {
   }
 }
 
-function computeRetentionScore(entry: LessonEntry, nowMs: number): number {
-  const lastSeenMs = Date.parse(entry.lastSeenAt);
-  const ageDays = Number.isFinite(lastSeenMs)
-    ? Math.max(0, (nowMs - lastSeenMs) / (1000 * 60 * 60 * 24))
-    : 30;
-  const recencyWeight = Math.max(0, 5 - ageDays / 7);
-  return entry.hitCount * 3 + recencyWeight;
-}
-
-function evictExcessLessonsPerRole(
-  entries: readonly LessonEntry[],
-  nowMs: number,
-  maxPerRole: number = MAX_LESSONS_PER_ROLE,
-): LessonEntry[] {
-  const byRole = new Map<string, LessonEntry[]>();
-  for (const entry of entries) {
-    const list = byRole.get(entry.roleKey) ?? [];
-    list.push(entry);
-    byRole.set(entry.roleKey, list);
-  }
-
-  const kept: LessonEntry[] = [];
-  for (const list of byRole.values()) {
-    if (list.length <= maxPerRole) {
-      kept.push(...list);
-      continue;
-    }
-    const sorted = [...list].sort(
-      (a, b) => computeRetentionScore(b, nowMs) - computeRetentionScore(a, nowMs),
-    );
-    kept.push(...sorted.slice(0, maxPerRole));
-  }
-
-  return kept;
-}
-
 async function writeStoreAtomically(filePath: string, store: LessonStoreFile): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -286,12 +274,54 @@ function mergeUniqueStrings(
   return Array.from(merged).slice(0, maxItems);
 }
 
+async function syncPromotedSkillsForRoles(params: {
+  readonly memoryRootDir: string;
+  readonly companySlug: string;
+  readonly roleKeys: ReadonlySet<string>;
+  readonly initialLessons: readonly LessonEntry[];
+  readonly nowIso: string;
+  readonly nowMs: number;
+}): Promise<{
+  readonly lessons: readonly LessonEntry[];
+  readonly promotions: readonly SkillPromotionResult[];
+}> {
+  let boundedLessons = params.initialLessons;
+  const promotions: SkillPromotionResult[] = [];
+
+  for (const roleKey of params.roleKeys) {
+    try {
+      const synced = await syncPromotedSkillsForRole({
+        memoryRootDir: params.memoryRootDir,
+        companySlug: params.companySlug,
+        roleKey,
+        lessons: boundedLessons,
+        nowIso: params.nowIso,
+        nowMs: params.nowMs,
+      });
+      boundedLessons = synced.updatedLessons;
+      if (synced.result.totalRulesInFile > 0) {
+        promotions.push(synced.result);
+        if (synced.result.newlyPromotedCount > 0) {
+          console.info(
+            `[skill-promoter] promoted ${synced.result.newlyPromotedCount} rule(s) for ${roleKey} (total: ${synced.result.totalRulesInFile}/${MAX_PROMOTED_RULES_PER_ROLE})`,
+          );
+        }
+      }
+    } catch (promoErr: unknown) {
+      const reason = promoErr instanceof Error ? promoErr.message : String(promoErr);
+      console.warn(`[skill-promoter] Non-fatal promotion warning for ${roleKey}: ${reason}`);
+    }
+  }
+
+  return { lessons: boundedLessons, promotions };
+}
+
 /**
  * Records new lesson drafts into `<memoryRootDir>/<companySlug>-lessons.json` with:
- * - Deterministic deduplication (exact fingerprint OR Jaccard similarity >= 0.72)
- * - `hitCount` increment & `lastSeenAt` update on duplicate hit
- * - Per-role retention cap (`MAX_LESSONS_PER_ROLE = 30`)
- * - Atomic `.tmp` -> `rename` persistence
+ * - Deterministic deduplication (exact fingerprint OR Jaccard similarity >= 0.72) & auto-revival from archive
+ * - `hitCount` increment & `cleanRunsSinceLastHit = 0` reset on duplicate hit
+ * - Anti-Bloat Rule Governance: consolidation (4/category), guardrail supersede, decay & 25/role cap
+ * - Atomic `.tmp` -> `rename` persistence + archive/promoted skill sync
  */
 export async function recordLessons(options: {
   readonly memoryRootDir: string;
@@ -318,14 +348,18 @@ export async function recordLessons(options: {
   const nowIso = options.nowIso ?? new Date().toISOString();
   const nowMs = Date.parse(nowIso) || Date.now();
   const entries: LessonEntry[] = [...store.lessons];
+  const touchedRoles = new Set<string>();
+  const revivedKeys: Array<{ readonly roleKey: string; readonly fingerprint: string }> = [];
   let addedCount = 0;
   let updatedCount = 0;
+  let revivedCount = 0;
 
   for (const draft of options.drafts) {
     const cleanRule = draft.rule.trim().slice(0, MAX_RULE_CHARS);
     if (cleanRule.length === 0) {
       continue;
     }
+    touchedRoles.add(draft.roleKey.trim().toLowerCase());
 
     const matchIdx = entries.findIndex(
       (existing) =>
@@ -340,69 +374,117 @@ export async function recordLessons(options: {
         ...current,
         hitCount: current.hitCount + 1,
         lastSeenAt: nowIso,
+        cleanRunsSinceLastHit: 0,
         stackTags: mergeUniqueStrings(current.stackTags, draft.stackTags, 12),
         keywords: mergeUniqueStrings(current.keywords, draft.keywords, 20),
       };
       updatedCount += 1;
-    } else {
+      continue;
+    }
+
+    const archivedMatch = await findArchivedByFingerprint({
+      memoryRootDir: options.memoryRootDir,
+      companySlug: store.companySlug,
+      roleKey: draft.roleKey,
+      fingerprint: draft.fingerprint,
+    });
+
+    if (archivedMatch !== null) {
       entries.push({
-        id: `les_${crypto.createHash('sha1').update(`${draft.roleKey}:${draft.fingerprint}:${nowIso}`).digest('hex').slice(0, 12)}`,
+        id: archivedMatch.id,
         roleKey: draft.roleKey,
         category: draft.category,
         rule: cleanRule,
         fingerprint: draft.fingerprint,
-        stackTags: mergeUniqueStrings([], draft.stackTags, 12),
-        keywords: mergeUniqueStrings([], draft.keywords, 20),
-        hitCount: 1,
-        createdAt: nowIso,
+        stackTags: mergeUniqueStrings(archivedMatch.stackTags, draft.stackTags, 12),
+        keywords: mergeUniqueStrings(archivedMatch.keywords, draft.keywords, 20),
+        hitCount: archivedMatch.hitCount + 1,
+        createdAt: archivedMatch.createdAt,
         lastSeenAt: nowIso,
+        cleanRunsSinceLastHit: 0,
       });
+      revivedKeys.push({ roleKey: draft.roleKey, fingerprint: draft.fingerprint });
+      revivedCount += 1;
       addedCount += 1;
-    }
-  }
-
-  let boundedLessons: readonly LessonEntry[] = evictExcessLessonsPerRole(
-    entries,
-    nowMs,
-    options.maxPerRole ?? MAX_LESSONS_PER_ROLE,
-  );
-
-  // Automatic 0-LLM Skill Promotion for any touched role with lessons reaching hitCount >= 3
-  const touchedRoles = new Set<string>(options.drafts.map((d) => d.roleKey));
-  const promotions: SkillPromotionResult[] = [];
-
-  for (const roleKey of touchedRoles) {
-    const hasPromotionCandidate = boundedLessons.some(
-      (entry) =>
-        entry.roleKey === roleKey &&
-        (entry.hitCount >= PROMOTION_THRESHOLD || entry.promotedAt !== undefined),
-    );
-    if (!hasPromotionCandidate) {
       continue;
     }
 
-    try {
-      const synced = await syncPromotedSkillsForRole({
-        memoryRootDir: options.memoryRootDir,
-        companySlug: store.companySlug,
-        roleKey,
-        lessons: boundedLessons,
-        nowIso,
-      });
-      boundedLessons = synced.updatedLessons;
-      if (synced.result.totalRulesInFile > 0) {
-        promotions.push(synced.result);
-        if (synced.result.newlyPromotedCount > 0) {
-          console.info(
-            `[skill-promoter] promoted ${synced.result.newlyPromotedCount} rule(s) for ${roleKey} (total: ${synced.result.totalRulesInFile}/${MAX_PROMOTED_RULES_PER_ROLE})`,
-          );
-        }
-      }
-    } catch (promoErr: unknown) {
-      const reason = promoErr instanceof Error ? promoErr.message : String(promoErr);
-      console.warn(`[skill-promoter] Non-fatal promotion warning for ${roleKey}: ${reason}`);
+    entries.push({
+      id: `les_${crypto.createHash('sha1').update(`${draft.roleKey}:${draft.fingerprint}:${nowIso}`).digest('hex').slice(0, 12)}`,
+      roleKey: draft.roleKey,
+      category: draft.category,
+      rule: cleanRule,
+      fingerprint: draft.fingerprint,
+      stackTags: mergeUniqueStrings([], draft.stackTags, 12),
+      keywords: mergeUniqueStrings([], draft.keywords, 20),
+      hitCount: 1,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+      cleanRunsSinceLastHit: 0,
+    });
+    addedCount += 1;
+  }
+
+  if (revivedKeys.length > 0) {
+    await removeArchivedByFingerprints({
+      memoryRootDir: options.memoryRootDir,
+      companySlug: store.companySlug,
+      keys: revivedKeys,
+      nowIso,
+    });
+  }
+
+  const governed = governCompanyLessons(
+    {
+      ...store,
+      lessons: entries,
+    },
+    {
+      nowIso,
+      nowMs,
+      ...(options.maxPerRole !== undefined ? { maxActivePerRole: options.maxPerRole } : {}),
+    },
+  );
+
+  if (governed.toArchive.length > 0) {
+    await archiveCompanyLessons({
+      memoryRootDir: options.memoryRootDir,
+      companySlug: store.companySlug,
+      entries: governed.toArchive,
+      nowIso,
+    });
+    for (const archivedItem of governed.toArchive) {
+      touchedRoles.add(archivedItem.roleKey.trim().toLowerCase());
     }
   }
+
+  const rolesNeedingPromotionSync = new Set<string>();
+  for (const role of touchedRoles) {
+    const hasCandidate =
+      governed.activeLessons.some(
+        (entry) =>
+          entry.roleKey.trim().toLowerCase() === role &&
+          (entry.hitCount >= PROMOTION_THRESHOLD || entry.promotedAt !== undefined),
+      ) ||
+      governed.toArchive.some(
+        (entry) =>
+          entry.roleKey.trim().toLowerCase() === role && entry.promotedAt !== undefined,
+      );
+    if (hasCandidate) {
+      rolesNeedingPromotionSync.add(role);
+    }
+  }
+
+  const promoSync = await syncPromotedSkillsForRoles({
+    memoryRootDir: options.memoryRootDir,
+    companySlug: store.companySlug,
+    roleKeys: rolesNeedingPromotionSync,
+    initialLessons: governed.activeLessons,
+    nowIso,
+    nowMs,
+  });
+  const boundedLessons = promoSync.lessons;
+  const promotions = promoSync.promotions;
 
   const nextStore: LessonStoreFile = {
     version: 1,
@@ -413,11 +495,138 @@ export async function recordLessons(options: {
 
   await writeStoreAtomically(filePath, nextStore);
 
+  const promotedCount = boundedLessons.filter((entry) => entry.promotedAt !== undefined).length;
+  const governance: RuleGovernanceStats = {
+    ...governed.stats,
+    promotedCount,
+    revivedCount,
+  };
+
+  if (
+    governance.consolidatedCount > 0 ||
+    governance.archivedCount > 0 ||
+    governance.revivedCount > 0 ||
+    promotions.length > 0
+  ) {
+    console.info(formatRuleGovernorSummaryLog(store.companySlug, governance));
+  }
+
   return {
     addedCount,
     updatedCount,
     totalLessons: boundedLessons.length,
     filePath,
     ...(promotions.length > 0 ? { promotions } : {}),
+    governance,
+  };
+}
+
+function toHitFingerprintMap(
+  input: ReadonlyMap<string, ReadonlySet<string>> | Readonly<Record<string, readonly string[]>>,
+): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  if (input instanceof Map) {
+    for (const [role, fps] of input.entries()) {
+      out.set(role.trim().toLowerCase(), new Set(fps));
+    }
+    return out;
+  }
+  for (const [role, fps] of Object.entries(input)) {
+    out.set(role.trim().toLowerCase(), new Set(fps));
+  }
+  return out;
+}
+
+/**
+ * Updates `cleanRunsSinceLastHit` across all active lessons after a project finishes cleanly (`completed`),
+ * triggers clean-run auto-archive (>= 12 clean runs) + guardrail/capacity governance, updates archive
+ * and promoted skills, and logs compact health telemetry.
+ */
+export async function recordCleanProjectRun(
+  companySlug: string,
+  hitFingerprintsByRole:
+    | ReadonlyMap<string, ReadonlySet<string>>
+    | Readonly<Record<string, readonly string[]>>,
+  memoryRootDir: string = resolveMemoryRootDir(process.cwd()),
+  options: { readonly nowIso?: string; readonly nowMs?: number } = {},
+): Promise<{
+  readonly totalLessons: number;
+  readonly governance: RuleGovernanceStats;
+}> {
+  const filePath = resolveCompanyLessonsFilePath(memoryRootDir, companySlug);
+  const store = await loadCompanyLessons({ memoryRootDir, companySlug });
+  if (store.lessons.length === 0) {
+    return {
+      totalLessons: 0,
+      governance: {
+        consolidatedCount: 0,
+        archivedCount: 0,
+        activeCount: 0,
+        promotedCount: 0,
+        supersededCount: 0,
+        decayedCount: 0,
+        capacityEvictedCount: 0,
+        revivedCount: 0,
+      },
+    };
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const nowMs = options.nowMs ?? (Date.parse(nowIso) || Date.now());
+  const hitMap = toHitFingerprintMap(hitFingerprintsByRole);
+
+  const decayedStore = applyCleanProjectRunDecay(store, hitMap, { nowIso });
+  const governed = governCompanyLessons(decayedStore, { nowIso, nowMs });
+
+  if (governed.toArchive.length > 0) {
+    await archiveCompanyLessons({
+      memoryRootDir,
+      companySlug: store.companySlug,
+      entries: governed.toArchive,
+      nowIso,
+    });
+  }
+
+  const rolesWithPromotedImpact = new Set<string>();
+  for (const entry of store.lessons) {
+    if (entry.hitCount >= PROMOTION_THRESHOLD || entry.promotedAt !== undefined) {
+      rolesWithPromotedImpact.add(entry.roleKey.trim().toLowerCase());
+    }
+  }
+  for (const entry of governed.activeLessons) {
+    if (entry.hitCount >= PROMOTION_THRESHOLD || entry.promotedAt !== undefined) {
+      rolesWithPromotedImpact.add(entry.roleKey.trim().toLowerCase());
+    }
+  }
+
+  const promoSync = await syncPromotedSkillsForRoles({
+    memoryRootDir,
+    companySlug: store.companySlug,
+    roleKeys: rolesWithPromotedImpact,
+    initialLessons: governed.activeLessons,
+    nowIso,
+    nowMs,
+  });
+  const finalLessons = promoSync.lessons;
+
+  await writeStoreAtomically(filePath, {
+    version: 1,
+    companySlug: store.companySlug,
+    updatedAt: nowIso,
+    lessons: finalLessons,
+  });
+
+  const promotedCount = finalLessons.filter((entry) => entry.promotedAt !== undefined).length;
+  const governance: RuleGovernanceStats = {
+    ...governed.stats,
+    promotedCount,
+    revivedCount: 0,
+  };
+
+  console.info(formatRuleGovernorSummaryLog(store.companySlug, governance));
+
+  return {
+    totalLessons: finalLessons.length,
+    governance,
   };
 }

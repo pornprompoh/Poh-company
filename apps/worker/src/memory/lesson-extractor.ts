@@ -17,8 +17,12 @@ const MAX_LESSONS_PER_EXTRACTION = 4;
  */
 export function sanitizeLessonRule(rawRule: string): string {
   const cleaned = rawRule
-    .replace(/[A-Za-z]:\\[^\s"'`)]+/g, '<path>')
-    .replace(/\/(?:Users|home|var|tmp|mnt)\/[^\s"'`)]+/g, '<path>')
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/[^\s"'`<>)\]]*)?/gi, '')
+    .replace(/\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0):\d+\b/gi, '')
+    .replace(/[A-Za-z]:\\[^\s"'`)\]]+/g, '<path>')
+    .replace(/\/(?:Users|home|var|tmp|mnt|opt|etc)\/[^\s"'`)\]]+/g, '<path>')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -26,6 +30,167 @@ export function sanitizeLessonRule(rawRule: string): string {
     return cleaned;
   }
   return `${cleaned.slice(0, MAX_RULE_CHARS - 3).trimEnd()}...`;
+}
+
+const GENERIC_STOPWORDS = new Set<string>([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'onto', 'only',
+  'must', 'always', 'never', 'avoid', 'prevent', 'recurring', 'runtime', 'failure',
+  'error', 'verify', 'inputs', 'state', 'handling', 'before', 'after', 'handoff',
+  'path', 'at', 'in', 'on', 'to', 'of', 'by', 'as', 'is', 'are', 'was', 'be',
+  'failed', 'blocking', 'blocked', 'detected', 'check', 'all', 'not', 'using',
+]);
+
+function generalizeErrorSummary(rawErrorText: string): {
+  readonly normalizedErrorType: string;
+  readonly summary: string;
+  readonly meaningfulTokens: readonly string[];
+} | null {
+  const withoutNoise = rawErrorText
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/[^\s"'`<>)\]]*)?/gi, ' ')
+    .replace(/\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0):\d+\b/gi, ' ')
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, ' ')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ')
+    .replace(/[A-Za-z]:\\[^\s"'`)\]]+/g, ' ')
+    .replace(/\/(?:Users|home|var|tmp|mnt|opt|etc)\/[^\s"'`)\]]+/g, ' ')
+    .replace(/:\d+(?::\d+)?\b/g, ' ');
+
+  const candidateLines = withoutNoise
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*[-*]\s*/, '')
+        .replace(/\s+at\s+(?:<path>|[^\s]+)?\s*$/i, '')
+        .replace(/\s+(?:from|at|in)\s*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter(
+      (line) =>
+        line.length >= 12 &&
+        !/^at\s+/i.test(line) &&
+        !/^\(node:\d+\)/i.test(line) &&
+        !/^node\.js v\d+/i.test(line),
+    );
+
+  if (candidateLines.length === 0) {
+    return null;
+  }
+
+  const prioritizedLine =
+    candidateLines.find((line) =>
+      /\b(?:RangeError|TypeError|ReferenceError|SyntaxError|URIError|EvalError|AggregateError|ERR_[A-Z0-9_]+|HTTP\s*5\d{2}|CORS|JSON\.parse|EADDRINUSE|ECONNREFUSED|ENOENT|EPERM|[A-Z][a-z]+Error:)\b/i.test(
+        line,
+      ),
+    ) ?? candidateLines[0]!;
+
+  const typeMatch =
+    /\b(RangeError|TypeError|ReferenceError|SyntaxError|URIError|EvalError|AggregateError|ERR_[A-Z0-9_]+|HTTP\s*5\d{2}|CORS|JSON\.parse|EADDRINUSE|ECONNREFUSED|ENOENT|EPERM)\b/i.exec(
+      prioritizedLine,
+    ) ?? /\b([A-Z][A-Za-z0-9]+Error)\b/.exec(prioritizedLine);
+
+  const normalizedErrorType =
+    typeMatch?.[1] !== undefined
+      ? typeMatch[1].toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+      : 'runtime';
+
+  const summary = prioritizedLine
+    .replace(/^[^a-zA-Z0-9]+/, '')
+    .replace(/[.:\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (summary.length < 12) {
+    return null;
+  }
+
+  const typeParts = new Set(normalizedErrorType.split('_').filter(Boolean));
+  const meaningfulTokens = summary
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter(
+      (token) =>
+        token.length >= 3 &&
+        !GENERIC_STOPWORDS.has(token) &&
+        !typeParts.has(token) &&
+        !/^\d+$/.test(token),
+    )
+    .slice(0, 4);
+
+  return {
+    normalizedErrorType,
+    summary,
+    meaningfulTokens,
+  };
+}
+
+/**
+ * Deterministic 0-LLM fallback extractor for previously unseen runtime/build errors.
+ * Produces a stable `generic:<errorType>:<top4Tokens>` fingerprint and <= 180-char rule without leaking paths/ports.
+ */
+export function extractGenericUnknownErrorLesson(params: {
+  readonly roleKey: string;
+  readonly rawErrorText: string;
+  readonly stackTags?: readonly string[];
+  readonly retrySourceRole?: string;
+}): LessonDraft | null {
+  const generalized = generalizeErrorSummary(params.rawErrorText);
+  if (generalized === null) {
+    return null;
+  }
+
+  const prefix = 'Avoid recurring runtime failure: ';
+  const suffix = '. Verify inputs, state, and error handling before handoff.';
+  const maxSummaryLen = MAX_RULE_CHARS - prefix.length - suffix.length;
+  const clippedSummary =
+    generalized.summary.length <= maxSummaryLen
+      ? generalized.summary
+      : `${generalized.summary.slice(0, Math.max(12, maxSummaryLen - 3)).trimEnd()}...`;
+  const rule = sanitizeLessonRule(`${prefix}${clippedSummary}${suffix}`);
+
+  const tokenSuffix =
+    generalized.meaningfulTokens.length > 0
+      ? generalized.meaningfulTokens.join('_')
+      : 'general';
+  const fingerprint = `generic:${generalized.normalizedErrorType}:${tokenSuffix}`;
+  const keywords = extractTriggerKeywords(
+    [
+      generalized.normalizedErrorType,
+      ...generalized.meaningfulTokens,
+      ...(params.retrySourceRole !== undefined ? [params.retrySourceRole] : []),
+    ],
+    16,
+  );
+
+  return {
+    roleKey: params.roleKey,
+    category: 'runtime',
+    rule,
+    fingerprint,
+    stackTags: params.stackTags ?? [],
+    keywords,
+  };
+}
+
+function createMissingAssetDraft(
+  roleKey: string,
+  stackTags: readonly string[],
+  extraKeywords: readonly string[] = [],
+): LessonDraft {
+  const isBackendOwner = roleKey.trim().toLowerCase() === 'backend_dev';
+  const rule = isBackendOwner
+    ? 'Ensure static file routes in the server serve all referenced local assets without returning HTTP 404.'
+    : 'Verify every local <script src> and <link href> in HTML matches an existing file; never reference missing assets that cause HTTP 404.';
+
+  return createDraft({
+    roleKey,
+    category: 'missing_asset',
+    rule,
+    stackTags,
+    extraKeywords: ['404', 'asset', 'html', 'script', 'link', ...extraKeywords],
+  });
 }
 
 function buildFingerprint(category: LessonCategory, rule: string): string {
@@ -80,6 +245,46 @@ function extractFromSelfCheckIssue(
       rule,
       stackTags,
       extraKeywords: [safeFile, symbol ?? 'export', 'contract'],
+    });
+  }
+
+  if (issue.category === 'missing_asset') {
+    return createMissingAssetDraft(roleKey, stackTags, [safeFile]);
+  }
+
+  if (issue.category === 'dom_sync') {
+    const isNullChain = /unguarded|cannot\s+set\s+properties\s+of\s+null|onsubmit|innerhtml|addEventListener/i.test(
+      issue.message,
+    );
+    const rule = isNullChain
+      ? `Guard DOM lookups with null checks (if (el) or ?.) before mutating .onsubmit/.innerHTML in '${safeFile}'.`
+      : `Keep HTML id="..." attributes and JS getElementById/querySelector selectors synchronized between index.html and '${safeFile}'.`;
+    return createDraft({
+      roleKey,
+      category: 'dom_sync',
+      rule,
+      stackTags,
+      extraKeywords: [safeFile, 'dom', 'selector', 'null'],
+    });
+  }
+
+  if (issue.category === 'css') {
+    return createDraft({
+      roleKey,
+      category: 'layout',
+      rule: `Keep linked stylesheet '${safeFile}' intact (>= 40 chars); never overwrite or wipe CSS rules.`,
+      stackTags,
+      extraKeywords: [safeFile, 'css', 'styles'],
+    });
+  }
+
+  if (issue.category === 'build_script') {
+    return createDraft({
+      roleKey,
+      category: 'build',
+      rule: `Keep package.json "build" script finite and non-blocking (never start a persistent server or watcher in build).`,
+      stackTags,
+      extraKeywords: ['package', 'build', 'script', 'non-blocking'],
     });
   }
 
@@ -189,6 +394,15 @@ function extractFromLayoutViolation(
     });
   }
 
+  if (
+    violation.category === 'runtime' &&
+    /(?:HTTP\s*404|failed to load resource.*404|broken local asset|127\.0\.0\.1:\d+\/)/i.test(
+      violation.message,
+    )
+  ) {
+    return createMissingAssetDraft(roleKey, stackTags);
+  }
+
   const rule = `Ensure the initial page renders visible content with zero browser console/page errors or broken local assets.`;
   return createDraft({
     roleKey,
@@ -199,11 +413,33 @@ function extractFromLayoutViolation(
   });
 }
 
+function isMissingLocalAssetText(rawText: string): boolean {
+  const unwrapped = rawText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  if (/Broken local asset reference/i.test(unwrapped)) {
+    return true;
+  }
+  const has404 =
+    /(?:HTTP\s*404|status(?:\s+of)?\s+404|Failed to load resource.*404|\b404\b)/i.test(unwrapped);
+  if (!has404) {
+    return false;
+  }
+  // Ignore /api/* contract failures (owned by API pattern), focus on local asset 404s
+  const hasLocalNonApiUrl =
+    /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?\/(?!api(?:\/|\b|\?))[^\s"'`<>)\]]+/i.test(
+      unwrapped,
+    );
+  const hasStaticExtRef = /\.(?:js|mjs|css|png|jpg|jpeg|webp|svg|ico|woff2?)(?:[?#\s"'`<>)\]]|$)/i.test(
+    unwrapped,
+  );
+  return hasLocalNonApiUrl || hasStaticExtRef;
+}
+
 function extractFromRetryFeedback(
   roleKey: string,
   feedback: string,
   retrySourceRole: string | undefined,
   stackTags: readonly string[],
+  allowGenericFallback = true,
 ): LessonDraft[] {
   const text = feedback.trim();
   if (text.length === 0) {
@@ -212,6 +448,12 @@ function extractFromRetryFeedback(
 
   const lower = text.toLowerCase();
   const drafts: LessonDraft[] = [];
+
+  // 0. Missing local static asset / HTTP 404 pattern (must run BEFORE API HTTP 4xx rule)
+  const matchedMissingAsset = isMissingLocalAssetText(text);
+  if (matchedMissingAsset) {
+    drafts.push(createMissingAssetDraft(roleKey, stackTags));
+  }
 
   // 1. Export mismatch pattern
   const exportMatch =
@@ -256,8 +498,11 @@ function extractFromRetryFeedback(
     );
   }
 
-  // 4. API Contract / HTTP endpoint status or keys failure
-  if (/(?:api\s+contract|\/api\/|http\s+[45]\d\d|missing\s+key|expected\s+status)/i.test(text)) {
+  // 4. API Contract / HTTP endpoint status or keys failure (skip if error was exclusively local static asset 404)
+  if (
+    (!matchedMissingAsset || /\/api\//i.test(text)) &&
+    /(?:api\s+contract|\/api\/|http\s+[45]\d\d|missing\s+key|expected\s+status)/i.test(text)
+  ) {
     drafts.push(
       createDraft({
         roleKey,
@@ -270,31 +515,61 @@ function extractFromRetryFeedback(
   }
 
   // 5. Build / package.json / test script failure
-  if (/(?:package\.json|build\s+failed|test\s+failed|scripts\.build|exit\s+[1-9])/i.test(lower)) {
+  if (/(?:package\.json|build\s+failed|test\s+failed|scripts\.build|blocking\s+"build"\s+script|exit\s+[1-9])/i.test(lower)) {
+    const isBlockingBuild = /(?:blocking\s+"build"\s+script|scripts\.build.*(?:server|watcher))/i.test(lower);
     drafts.push(
       createDraft({
         roleKey,
         category: 'build',
-        rule: `Keep package.json build/test/start scripts aligned with real cross-platform files and verify tests pass on ephemeral port 0.`,
+        rule: isBlockingBuild
+          ? `Keep package.json "build" script finite and non-blocking; move server startup commands to "scripts.start".`
+          : `Keep package.json build/test/start scripts aligned with real cross-platform files and verify tests pass on ephemeral port 0.`,
         stackTags,
         extraKeywords: ['package', 'build', 'test', 'scripts'],
       }),
     );
   }
 
-  // 6. Generic concise fallback if none of the specific patterns matched
-  if (drafts.length === 0) {
-    const sourceLabel = retrySourceRole ?? 'verification';
-    const compactSnippet = sanitizeLessonRule(text.split(/\r?\n/)[0] ?? text).slice(0, 110);
+  // 6. DOM sync / unguarded null-chain TypeError pattern
+  if (
+    /(?:cannot\s+set\s+properties\s+of\s+null|cannot\s+read\s+properties\s+of\s+null|dom_sync|dom\s+selector|getelementbyid.*null|queryselector.*null)/i.test(
+      text,
+    )
+  ) {
     drafts.push(
       createDraft({
         roleKey,
-        category: sourceLabel === 'visual_reviewer' ? 'layout' : 'qa',
-        rule: `Prevent ${sourceLabel} failure: ${compactSnippet}`,
+        category: 'dom_sync',
+        rule: `Guard DOM lookups with null checks (if (el) or ?.) and synchronize all HTML id attributes with JS selectors.`,
         stackTags,
-        extraKeywords: [sourceLabel, 'retry'],
+        extraKeywords: ['dom', 'selector', 'null', 'getelementbyid'],
       }),
     );
+  }
+
+  // 7. Generic unknown-error deterministic fallback if none of the specific patterns matched
+  if (drafts.length === 0 && allowGenericFallback) {
+    const genericDraft = extractGenericUnknownErrorLesson({
+      roleKey,
+      rawErrorText: text,
+      stackTags,
+      ...(retrySourceRole !== undefined ? { retrySourceRole } : {}),
+    });
+    if (genericDraft !== null) {
+      drafts.push(genericDraft);
+    } else {
+      const sourceLabel = retrySourceRole ?? 'verification';
+      const compactSnippet = sanitizeLessonRule(text.split(/\r?\n/)[0] ?? text).slice(0, 110);
+      drafts.push(
+        createDraft({
+          roleKey,
+          category: sourceLabel === 'visual_reviewer' ? 'layout' : 'qa',
+          rule: `Prevent ${sourceLabel} failure: ${compactSnippet}`,
+          stackTags,
+          extraKeywords: [sourceLabel, 'retry'],
+        }),
+      );
+    }
   }
 
   return drafts;
@@ -306,6 +581,13 @@ function extractFromSmartDiagnostic(
   stackTags: readonly string[],
 ): LessonDraft {
   const safeFile = diag.file ?? 'workspace';
+  if (diag.category === 'missing_asset') {
+    return createMissingAssetDraft(
+      roleKey,
+      stackTags,
+      diag.assetPath !== undefined ? [diag.assetPath, safeFile] : [safeFile],
+    );
+  }
   if (diag.category === 'missing_export') {
     const sym = diag.symbol ?? 'required symbol';
     return createDraft({
@@ -335,6 +617,18 @@ function extractFromSmartDiagnostic(
     });
   }
   if (diag.category === 'css_or_dom') {
+    const isDomNull = /cannot\s+(?:set|read)\s+properties\s+of\s+null|dom\s+selector|getelementbyid|queryselector/i.test(
+      diag.message,
+    );
+    if (isDomNull) {
+      return createDraft({
+        roleKey,
+        category: 'dom_sync',
+        rule: `Guard DOM lookups with null checks (if (el) or ?.) and synchronize HTML ids with JS selectors in '${safeFile}'.`,
+        stackTags,
+        extraKeywords: [safeFile, 'dom', 'null', 'selector'],
+      });
+    }
     return createDraft({
       roleKey,
       category: 'layout',
@@ -342,6 +636,16 @@ function extractFromSmartDiagnostic(
       stackTags,
       extraKeywords: ['css', 'layout', '390px', '1440px'],
     });
+  }
+  if (diag.category === 'runtime' || diag.category === 'unknown') {
+    const genericDraft = extractGenericUnknownErrorLesson({
+      roleKey,
+      rawErrorText: diag.message,
+      stackTags,
+    });
+    if (genericDraft !== null) {
+      return genericDraft;
+    }
   }
   const mappedCategory: LessonCategory =
     diag.category === 'syntax'
@@ -393,6 +697,7 @@ export function extractLessonsDeterministically(input: LessonExtractionInput): L
         input.retryFeedback,
         input.retrySourceRole,
         stackTags,
+        rawDrafts.length === 0,
       ),
     );
   }

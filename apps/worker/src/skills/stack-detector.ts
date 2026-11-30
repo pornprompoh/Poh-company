@@ -122,6 +122,7 @@ export async function detectWorkspaceStack(
 
   let hasPackageJson = false;
   let packageModuleType: string | undefined;
+  const depNames = new Set<string>();
 
   if (await sandbox.exists('package.json')) {
     hasPackageJson = true;
@@ -133,7 +134,6 @@ export async function detectWorkspaceStack(
           packageModuleType = parsed.type.trim().toLowerCase();
         }
 
-        const depNames = new Set<string>();
         if (isRecord(parsed.dependencies)) {
           for (const key of Object.keys(parsed.dependencies)) {
             depNames.add(key.toLowerCase());
@@ -172,7 +172,10 @@ export async function detectWorkspaceStack(
   if (hasTs) {
     stacks.add('typescript');
   }
-  if (hasJsxOrTsx && !stacks.has('react')) {
+  const hasExplicitReactDependency = depNames.has('react') || depNames.has('react-dom');
+  // Avoid falsely tagging React from leftover unused .jsx files when HTML + package.json have no React/Vite deps
+  const looksLikeVanillaHtmlRepo = hasPackageJson && hasHtml && !hasExplicitReactDependency && !stacks.has('vite');
+  if (hasJsxOrTsx && !stacks.has('react') && !looksLikeVanillaHtmlRepo) {
     stacks.add('react');
   }
   if (hasMjs || packageModuleType === 'module') {

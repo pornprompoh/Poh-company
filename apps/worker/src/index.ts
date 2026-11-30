@@ -137,6 +137,7 @@ async function main(): Promise<void> {
     notifier,
     previewTunnel,
     maxConcurrency: env.maxConcurrency,
+    datasetCollectionEnabled: env.datasetCollectionEnabled,
     supabase,
   });
 

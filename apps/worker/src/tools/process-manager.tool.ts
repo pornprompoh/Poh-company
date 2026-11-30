@@ -1,12 +1,13 @@
 import type { ChildProcess } from 'node:child_process';
 import net from 'node:net';
-import { WORKER_PORT_RANGE, type AllowedTerminalCommand } from '@poh-company/shared';
+import { WORKER_PORT_RANGE } from '@poh-company/shared';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 import {
   killProcessTree,
   sanitizeChildEnv,
   spawnWhitelistedProcess,
   validateWhitelistedCommand,
+  type WorkerTerminalCommand,
 } from './terminal-whitelist.tool.js';
 
 const DEFAULT_MAX_LIFETIME_MS = 600_000; // 10 minutes auto-kill safety timer
@@ -32,7 +33,7 @@ export interface ManagedProcessInfo {
   readonly pid: number;
   readonly port: number;
   readonly url: string;
-  readonly command: AllowedTerminalCommand;
+  readonly command: WorkerTerminalCommand;
   readonly startedAt: string;
 }
 

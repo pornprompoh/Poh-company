@@ -593,4 +593,356 @@ describe('Phase 3 Step 3.2 — Dev & QA Agents', () => {
     assert.equal(result.decision, 'next');
     assert.equal(result.nextNodeId, 'visual_reviewer');
   });
+
+  it('FrontendDevAgent and BackendDevAgent inject LATEST OWNER REQUEST at highest priority above older BRIEF.md revisions', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'dev-latest-order-priority',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeMarkdown(
+      'BRIEF.md',
+      [
+        '# Demo App',
+        '',
+        '## Active Owner Order (Current Revision)',
+        'ACTIVE_ORDER_XYZ: Add POH footer badge.',
+        '',
+        '---',
+        '',
+        'Initial brief.',
+        '',
+        '## Revision Request (2026-11-28T00:00:00Z)',
+        '',
+        'HISTORICAL_OLD_ORDER_ABC: Change background to purple.',
+      ].join('\n'),
+    );
+    await sandbox.writeFile('index.html', '<h1>Hi</h1>\n');
+
+    let feCaptured = '';
+    await new FrontendDevAgent().execute({
+      project: {
+        id: 'proj-fe-priority',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'dev-latest-order-priority',
+        title: 'Demo App',
+        prompt: 'ACTIVE_ORDER_XYZ: Add POH footer badge.',
+        status: 'running',
+        current_node_id: 'frontend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Added POH footer badge.',
+          files: [{ path: 'index.html', content: '<h1>Hi</h1><footer>POH</footer>\n' }],
+        }),
+        (body) => {
+          feCaptured = body;
+        },
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const feOrderIdx = feCaptured.indexOf('LATEST OWNER REQUEST');
+    const feOldRevIdx = feCaptured.indexOf('HISTORICAL_OLD_ORDER_ABC');
+    assert.ok(feOrderIdx >= 0);
+    assert.ok(feOldRevIdx > feOrderIdx);
+    assert.ok(feCaptured.includes('ACTIVE_ORDER_XYZ: Add POH footer badge.'));
+
+    let beCaptured = '';
+    await new BackendDevAgent().execute({
+      project: {
+        id: 'proj-be-priority',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'dev-latest-order-priority',
+        title: 'Demo App',
+        prompt: 'ACTIVE_BACKEND_ORDER_XYZ: Expose /api/poh endpoint.',
+        status: 'running',
+        current_node_id: 'backend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[2]!,
+      agent: BACKEND_AGENT,
+      roleKey: 'backend_dev',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Added /api/poh endpoint.',
+          files: [],
+          requiresBackend: false,
+        }),
+        (body) => {
+          beCaptured = body;
+        },
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const beOrderIdx = beCaptured.indexOf('LATEST OWNER REQUEST');
+    const beOldRevIdx = beCaptured.indexOf('HISTORICAL_OLD_ORDER_ABC');
+    assert.ok(beOrderIdx >= 0);
+    assert.ok(beOldRevIdx > beOrderIdx);
+    assert.ok(beCaptured.includes('ACTIVE_BACKEND_ORDER_XYZ: Expose /api/poh endpoint.'));
+  });
+
+  it('FrontendDevAgent triggers zero-write patch recovery retry, hides stale QA/Visual PASS & layout-skill noise on fresh redesigns, and strips Chinese summary', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fe-patch-recovery-redesign',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile('index.html', '<h1>Welcome to Love-Mook</h1>\n');
+    await sandbox.writeFile('style.css', 'body {\n  margin: 0;\n}\nh1 {\n  font-size: 32px;\n}\n');
+    await sandbox.writeMarkdown('QA_REPORT.md', '# QA Report\n- STALE_QA_PASS_OLD_RUN\n');
+    await sandbox.writeMarkdown('VISUAL_REPORT.md', '# Visual Report\n- STALE_VISUAL_PASS_OLD_RUN\n');
+
+    const capturedBodies: string[] = [];
+    const scriptedReplies = [
+      // Pass 1: broken single-line patch fails to match multi-line style.css + Chinese summary
+      JSON.stringify({
+        summary: '已完成样式更新',
+        patches: [
+          {
+            path: 'style.css',
+            search: 'h1 { font-size: 32px; }',
+            replace: 'h1 { font-size: 28px; }',
+          },
+        ],
+        files: [],
+      }),
+      // Pass 2 (auto zero-write recovery): returns complete files cleanly
+      JSON.stringify({
+        summary: 'Redesigned index.html and style.css with pastel pink Love-Mook card.',
+        patches: [],
+        files: [
+          { path: 'index.html', content: '<main class="card"><h1>รักมุกนะจุ๊บๆ</h1></main>\n' },
+          { path: 'style.css', content: 'body { background: #fff0f6; }\n' },
+        ],
+      }),
+    ];
+
+    let callIdx = 0;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      capturedBodies.push(typeof init?.body === 'string' ? init.body : '');
+      const reply = scriptedReplies[callIdx] ?? scriptedReplies[scriptedReplies.length - 1]!;
+      callIdx += 1;
+      return createOpenAiResponse(reply);
+    };
+
+    const recoveryRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: {
+          gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          groq: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+          ollama: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 },
+        },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        fetchFn: mockFetch,
+        listLocalModels: async () => ['qwen2.5-coder:7b'],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetch,
+    });
+
+    const result = await new FrontendDevAgent().execute({
+      project: {
+        id: 'proj-fe-recovery',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fe-patch-recovery-redesign',
+        title: 'Love Mook',
+        prompt: 'ออกแบบหน้าเว็บใหม่ ให้เป็นโทนสีชมพูพาสเทลน่ารักๆ พร้อมเขียนคำว่า รักมุกนะจุ๊บๆ',
+        status: 'running',
+        current_node_id: 'frontend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[1]!,
+      agent: FRONTEND_AGENT,
+      roleKey: 'frontend_dev',
+      stepIndex: 2,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: recoveryRouter,
+      processManager,
+      roleSkills: '# Layout\nSTALE_LAYOUT_SKILL_NOISE',
+      lessonsLearned: '## Lessons\nSTALE_LAYOUT_LESSON_NOISE',
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(callIdx, 2);
+    assert.ok(capturedBodies[0]!.includes('Full-File Revision Rule:'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_QA_PASS_OLD_RUN'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_VISUAL_PASS_OLD_RUN'));
+    assert.ok(!capturedBodies[0]!.includes('STALE_LAYOUT_SKILL_NOISE'));
+    assert.ok(capturedBodies[1]!.includes('Previous Patch Failures:'));
+
+    assert.ok((await sandbox.readFile('index.html')).includes('รักมุกนะจุ๊บๆ'));
+    assert.ok((await sandbox.readFile('style.css')).includes('#fff0f6'));
+    assert.equal(/[\u4e00-\u9fff]/.test(result.summary), false);
+    assert.ok(result.summary.includes('Love-Mook'));
+  });
+
+  it('BackendDevAgent ensures package.json start/test/type scripts and QaEngineerAgent never silently skips fullstack server/test gates', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'fullstack-scripts-guard',
+    });
+    await sandbox.ensureProjectDir();
+    // Simulate FrontendDev having written package.json with only "build"
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'fullstack-scripts-guard', scripts: { build: 'node -e "process.exit(0)"' } }, null, 2),
+    );
+    await sandbox.writeFile('public/index.html', '<h1>Notes</h1>\n');
+
+    await new BackendDevAgent().execute({
+      project: {
+        id: 'proj-be-scripts',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fullstack-scripts-guard',
+        title: 'Fullstack Scripts Guard',
+        prompt: 'Build REST API server and tests',
+        status: 'running',
+        current_node_id: 'backend_dev',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[2]!,
+      agent: BACKEND_AGENT,
+      roleKey: 'backend_dev',
+      stepIndex: 3,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter(
+        JSON.stringify({
+          summary: 'Created server.mjs and server.test.mjs.',
+          requiresBackend: true,
+          healthPath: '/api/health',
+          files: [
+            {
+              path: 'server.mjs',
+              content: [
+                "import http from 'node:http';",
+                "import path from 'node:path';",
+                "import { fileURLToPath } from 'node:url';",
+                'export function createAppServer() {',
+                '  return http.createServer((req, res) => {',
+                "    if (req.url === '/api/health') { res.writeHead(200, {'Content-Type':'application/json'}); return res.end('{\"ok\":true}'); }",
+                "    res.writeHead(200, {'Content-Type':'text/html'}); res.end('<h1>Notes</h1>');",
+                '  });',
+                '}',
+                "if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {",
+                "  createAppServer().listen(Number(process.env.PORT) || 4100, '127.0.0.1');",
+                '}',
+              ].join('\n'),
+            },
+            {
+              path: 'server.test.mjs',
+              content: [
+                "import assert from 'node:assert/strict';",
+                "import { test } from 'node:test';",
+                "import { createAppServer } from './server.mjs';",
+                "test('health ok', async () => {",
+                '  const srv = createAppServer();',
+                "  await new Promise((r) => srv.listen(0, '127.0.0.1', r));",
+                '  const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/health`);',
+                '  assert.equal(res.status, 200);',
+                '  srv.close();',
+                '});',
+              ].join('\n'),
+            },
+          ],
+        }),
+      ),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    const pkgParsed = JSON.parse(await sandbox.readFile('package.json')) as {
+      type?: string;
+      scripts?: Record<string, string>;
+    };
+    assert.equal(pkgParsed.type, 'module');
+    assert.equal(pkgParsed.scripts?.start, 'node server.mjs');
+    assert.equal(pkgParsed.scripts?.test, 'node --test server.test.mjs');
+    assert.equal(pkgParsed.scripts?.build, 'node -e "process.exit(0)"');
+
+    // Now strip start & test from package.json and verify QaEngineerAgent still runs fallback test & server.mjs!
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'fullstack-scripts-guard', type: 'module', scripts: { build: 'node -e "process.exit(0)"' } }),
+    );
+    const qaFallbackPass = await new QaEngineerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project: {
+        id: 'proj-qa-fallback',
+        company_id: DEV_QA_COMPANY.id,
+        worker_id: 'worker-1',
+        slug: 'fullstack-scripts-guard',
+        title: 'Fullstack Scripts Guard',
+        prompt: 'Verify fallback QA',
+        status: 'running',
+        current_node_id: 'qa_engineer',
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      },
+      company: DEV_QA_COMPANY,
+      node: DEV_QA_COMPANY.workflow_graph.nodes[3]!,
+      agent: QA_AGENT,
+      roleKey: 'qa_engineer',
+      stepIndex: 4,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: createHybridContext(),
+      modelRouter: createScriptedRouter('{}'),
+      processManager,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+    assert.equal(qaFallbackPass.decision, 'next');
+    assert.ok(qaFallbackPass.summary.includes('Test:pass'));
+    assert.ok(qaFallbackPass.summary.includes('Dev Server:pass'));
+  });
 });

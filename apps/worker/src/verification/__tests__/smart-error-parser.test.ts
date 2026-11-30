@@ -138,3 +138,36 @@ test('smart-error-parser routes HTTP contract endpoint failures to backend_dev, 
     await rm(baseDir, { recursive: true, force: true });
   }
 });
+
+test('smart-error-parser detects HTTP 404 local asset references (including markdown links) and extracts clean assetPath', () => {
+  const markdown404 = parseSmartErrorsSync({
+    rawOutput:
+      'Visual Reviewer failed: HTTP 404: [http://127.0.0.1:4100/index.js](http://127.0.0.1:4100/index.js)',
+    workspaceDir: 'D:/poh-company/acme/love-mook',
+    failedStage: 'visual',
+  });
+  assert.equal(markdown404.primaryCategory, 'missing_asset');
+  assert.equal(markdown404.diagnostics[0]?.assetPath, 'index.js');
+  assert.equal(markdown404.targetRole, 'frontend_dev');
+
+  const evaluator404 = parseSmartErrorsSync({
+    rawOutput:
+      '- [1440px][ERROR] runtime: Local asset/API request failed with HTTP 404: http://localhost:4105/assets/app.css?v=2',
+    workspaceDir: 'D:/poh-company/acme/love-mook',
+    failedStage: 'visual',
+  });
+  assert.equal(evaluator404.primaryCategory, 'missing_asset');
+  assert.equal(evaluator404.diagnostics[0]?.assetPath, 'assets/app.css');
+  assert.equal(evaluator404.targetRole, 'frontend_dev');
+});
+
+test('smart-error-parser routes HTML-for-JSON (<!DOCTYPE) API errors in visual audit to backend_dev', () => {
+  const htmlJsonReport = parseSmartErrorsSync({
+    rawOutput:
+      'Visual Reviewer Deterministic Audit failed: [1440px] runtime: Uncaught pageerror: Unexpected token \'<\', "<!DOCTYPE "... is not valid JSON',
+    workspaceDir: 'D:/poh-company/software-house/pocket-ledger',
+    failedStage: 'visual',
+  });
+  assert.equal(htmlJsonReport.primaryCategory, 'http_endpoint');
+  assert.equal(htmlJsonReport.targetRole, 'backend_dev');
+});

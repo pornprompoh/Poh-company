@@ -64,7 +64,7 @@ const DEFAULT_PROVIDER_LIMITS: Record<LlmProvider, ProviderRateLimitConfig> = {
 };
 
 const RATE_LIMIT_BODY_PATTERN =
-  /(resource_exhausted|quota[ _-]?exceeded|rate[ _-]?limit|too many requests|tokens per minute|requests per minute|overloaded|capacity)/i;
+  /(resource_exhausted|quota[ _-]?exceeded|exceeded your current quota|rate[ _-]?limit|too many requests|tokens per minute|\btpm\b|requests per minute|request too large|overloaded|capacity|high demand|currently unavailable)/i;
 
 export function parseRetryAfterMs(retryAfterHeader: string | null, nowMs = Date.now()): number | undefined {
   if (retryAfterHeader === null) {
@@ -93,7 +93,7 @@ export function parseRetryAfterMs(retryAfterHeader: string | null, nowMs = Date.
 }
 
 export function isRateLimitResponse(statusCode: number, bodyText: string): boolean {
-  if (statusCode === 429 || statusCode === 503) {
+  if (statusCode === 429 || statusCode === 503 || statusCode === 413) {
     return true;
   }
   return RATE_LIMIT_BODY_PATTERN.test(bodyText);

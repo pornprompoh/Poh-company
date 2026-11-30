@@ -18,6 +18,10 @@ import {
   resolveArtifactReadRelativePath,
   resolveArtifactWriteRelativePath,
 } from '../workspace/artifact-paths.js';
+import {
+  assertFileWriteOwnership,
+  type RetryScope,
+} from '../workspace/file-ownership-guard.js';
 import { sanitizeShellCommandForPlatform } from './terminal-whitelist.tool.js';
 
 const IGNORED_DIRECTORIES = new Set(['node_modules', '.git']);
@@ -81,6 +85,13 @@ export interface FileSandboxOptions {
   readonly companySlug: string;
   readonly projectSlug: string;
   readonly layout?: WorkspaceLayout;
+  readonly roleKey?: string;
+  readonly retryScope?: RetryScope;
+}
+
+export interface WriteFileOptions {
+  readonly roleKey?: string;
+  readonly retryScope?: RetryScope;
 }
 
 export interface WriteFileResult {
@@ -129,14 +140,36 @@ async function findNearestExistingAncestor(targetPath: string): Promise<string |
 
 export class FileSandboxTool {
   public readonly projectRoot: string;
+  public readonly roleKey?: string;
+  public readonly retryScope?: RetryScope;
+  private readonly sandboxOptions: FileSandboxOptions;
 
   public constructor(options: FileSandboxOptions) {
+    this.sandboxOptions = options;
+    if (options.roleKey !== undefined) {
+      this.roleKey = options.roleKey;
+    }
+    if (options.retryScope !== undefined) {
+      this.retryScope = options.retryScope;
+    }
     this.projectRoot = resolveProjectWorkspace(
       options.workspaceRoot,
       options.companySlug,
       options.projectSlug,
       options.layout ?? DEFAULT_WORKSPACE_LAYOUT,
     );
+  }
+
+  /**
+   * Returns a role-scoped sandbox view sharing the same workspace root and enforcing file ownership on writes.
+   */
+  public forRole(roleKey: string, options: { readonly retryScope?: RetryScope } = {}): FileSandboxTool {
+    const resolvedScope = options.retryScope ?? this.retryScope;
+    return new FileSandboxTool({
+      ...this.sandboxOptions,
+      roleKey,
+      ...(resolvedScope !== undefined ? { retryScope: resolvedScope } : {}),
+    });
   }
 
   public async ensureProjectDir(): Promise<string> {
@@ -196,9 +229,19 @@ export class FileSandboxTool {
     return readFile(safePath, 'utf8');
   }
 
-  public async writeFile(relativePath: string, content: string): Promise<WriteFileResult> {
+  public async writeFile(
+    relativePath: string,
+    content: string,
+    options?: WriteFileOptions,
+  ): Promise<WriteFileResult> {
     await this.ensureProjectDir();
     const resolvedRelativePath = resolveArtifactWriteRelativePath(relativePath);
+    const effectiveRetryScope = options?.retryScope ?? this.retryScope;
+    assertFileWriteOwnership(
+      options?.roleKey ?? this.roleKey,
+      resolvedRelativePath,
+      effectiveRetryScope !== undefined ? { retryScope: effectiveRetryScope } : undefined,
+    );
     const safePath = await this.resolveSafePath(resolvedRelativePath);
     await mkdir(path.dirname(safePath), { recursive: true });
     await this.assertNoSymlinkEscape(safePath, false);

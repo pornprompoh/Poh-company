@@ -4,13 +4,20 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
+  sanitizeAgentTextAgainstChinese,
+  stripThinkingTags,
 } from './tool-guard.js';
 
 export class PmBaAgent implements AgentStepHandler {
@@ -29,11 +36,27 @@ export class PmBaAgent implements AgentStepHandler {
       : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Produce or update SPEC.md and TASKS.md specifically for this Latest Owner Request (treat older BRIEF.md revision history as context only).',
+      ),
+      '',
       `Project: ${context.project.title}`,
       '',
       '### BRIEF.md',
       briefContent,
       handoffContent.length > 0 ? `\n### HANDOFF.md\n${handoffContent}` : '',
+      context.roleSkills !== undefined && context.roleSkills.length > 0
+        ? `\n${context.roleSkills}`
+        : '',
+      context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
+        ? `\n${context.lessonsLearned}`
+        : '',
+      context.goldenExample !== undefined &&
+      context.goldenExample.length > 0 &&
+      context.retryDecision === undefined
+        ? `\n${context.goldenExample}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
@@ -41,6 +64,7 @@ export class PmBaAgent implements AgentStepHandler {
       '  "tasksMarkdown": "<full TASKS.md with prioritized checklists grouped by Architect, UI/UX, Frontend, Backend, QA, Visual Reviewer, DevOps>",',
       '  "summary": "<concise 1-2 sentence handoff summary for System Architect>"',
       '}',
+      'If required owner inputs/goals are missing, stop and output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.pm_ba;
@@ -79,6 +103,10 @@ export class PmBaAgent implements AgentStepHandler {
     });
 
     const parsed = parseStructuredLlmJson(completion.content);
+    const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+    if (blockedStatus !== null) {
+      return resolveBlockedGateStepResult(context, blockedStatus);
+    }
 
     const specMarkdown =
       (parsed !== null ? readNonEmptyString(parsed, 'specMarkdown') : undefined) ??
@@ -86,7 +114,7 @@ export class PmBaAgent implements AgentStepHandler {
         `# Product Specification — ${context.project.title}`,
         '',
         '## Overview & Requirements',
-        completion.content.trim() || context.project.prompt,
+        stripThinkingTags(completion.content) || context.project.prompt,
         '',
       ].join('\n');
 
@@ -109,9 +137,12 @@ export class PmBaAgent implements AgentStepHandler {
         '',
       ].join('\n');
 
-    const summary =
-      (parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined) ??
-      `PM / BA generated SPEC.md and TASKS.md for "${context.project.title}" and handed off to System Architect.`;
+    const defaultSummary = `PM / BA generated SPEC.md and TASKS.md for "${context.project.title}" and handed off to System Architect.`;
+    const summary = sanitizeAgentTextAgainstChinese(
+      parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined,
+      defaultSummary,
+      context.project.prompt,
+    );
 
     await context.sandbox.writeMarkdown('SPEC.md', specMarkdown);
     await context.sandbox.writeMarkdown('TASKS.md', tasksMarkdown);

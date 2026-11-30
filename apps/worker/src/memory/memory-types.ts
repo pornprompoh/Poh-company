@@ -6,12 +6,25 @@ export type LessonCategory =
   | 'syntax'
   | 'export'
   | 'import'
+  | 'missing_asset'
+  | 'dom_sync'
+  | 'runtime'
   | 'typography'
   | 'layout'
   | 'api'
   | 'qa'
   | 'build'
   | 'general';
+
+export type LessonExtractionSource =
+  | 'self_check_recovery'
+  | 'retry_recovery'
+  | 'loop_ceiling_pause';
+
+export type ArchiveReason =
+  | 'clean_run_decay'
+  | 'capacity_eviction'
+  | 'superseded_by_guardrail';
 
 export interface LessonEntry {
   readonly id: string;
@@ -25,6 +38,13 @@ export interface LessonEntry {
   readonly createdAt: string;
   readonly lastSeenAt: string;
   readonly promotedAt?: string;
+  readonly cleanRunsSinceLastHit?: number;
+  readonly supersededByGuardrail?: boolean;
+}
+
+export interface ArchivedLessonEntry extends LessonEntry {
+  readonly archivedAt: string;
+  readonly archiveReason: ArchiveReason;
 }
 
 export interface LessonStoreFile {
@@ -32,6 +52,24 @@ export interface LessonStoreFile {
   readonly companySlug: string;
   readonly updatedAt: string;
   readonly lessons: readonly LessonEntry[];
+}
+
+export interface LessonArchiveFile {
+  readonly version: 1;
+  readonly companySlug: string;
+  readonly updatedAt: string;
+  readonly archivedLessons: readonly ArchivedLessonEntry[];
+}
+
+export interface RuleGovernanceStats {
+  readonly consolidatedCount: number;
+  readonly archivedCount: number;
+  readonly activeCount: number;
+  readonly promotedCount: number;
+  readonly supersededCount: number;
+  readonly decayedCount: number;
+  readonly capacityEvictedCount: number;
+  readonly revivedCount: number;
 }
 
 export interface LessonDraft {
@@ -51,6 +89,7 @@ export interface LessonExtractionInput {
   readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly retrySourceRole?: string;
   readonly retryFeedback?: string;
+  readonly source?: LessonExtractionSource;
 }
 
 export interface RetrievedLesson {
@@ -73,4 +112,5 @@ export interface RecordLessonsResult {
   readonly totalLessons: number;
   readonly filePath: string;
   readonly promotions?: readonly SkillPromotionResult[];
+  readonly governance?: RuleGovernanceStats;
 }

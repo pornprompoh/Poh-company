@@ -18,7 +18,7 @@ export const ROLE_MASTERY_PROFILES: Readonly<Record<AgentRoleKey, RoleMasteryPro
   ceo_manager: {
     roleKey: 'ceo_manager',
     title: 'Executive Technical Director & Delivery Strategist',
-    maxTokens: 1_200,
+    maxTokens: 2_000,
     temperature: 0.15,
     masteryDoctrine: [
       '## GRANDMASTER ROLE DOCTRINE: CEO / EXECUTIVE TECHNICAL DIRECTOR',
@@ -213,6 +213,16 @@ export function getRoleMasteryProfile(roleKey: string): RoleMasteryProfile | nul
   return isAgentRoleKey(roleKey) ? ROLE_MASTERY_PROFILES[roleKey] : null;
 }
 
+const OUTPUT_LANGUAGE_RULE =
+  'Output Language Rule: Respond in English or Thai ONLY (match the Owner prompt or use clear English technical summaries). NEVER output Chinese characters or switch unexpectedly to another language.';
+
+function appendOutputLanguageRule(promptText: string): string {
+  if (promptText.includes('Output Language Rule:')) {
+    return promptText;
+  }
+  return promptText.length > 0 ? `${promptText}\n\n${OUTPUT_LANGUAGE_RULE}` : OUTPUT_LANGUAGE_RULE;
+}
+
 /**
  * Composes the final LLM system prompt by combining the agent's persisted
  * persona/instructions with its dedicated Grandmaster Domain Mastery Doctrine
@@ -229,15 +239,22 @@ export function composeSpecialistSystemPrompt(
     return trimmedBase;
   }
 
-  if (trimmedBase.includes('GRANDMASTER ROLE DOCTRINE:')) {
-    return trimmedBase;
+  const hasStep617Contract =
+    trimmedBase.includes('# หน้าที่เดียวที่รับผิดชอบ') ||
+    trimmedBase.includes('Single duty:') ||
+    trimmedBase.includes('# กฎสถานะ BLOCKED') ||
+    trimmedBase.includes('# Prerequisite Gate (BLOCKED)') ||
+    trimmedBase.includes('# กฎแยกสถานะ BLOCKED');
+
+  if (trimmedBase.includes('GRANDMASTER ROLE DOCTRINE:') || hasStep617Contract) {
+    return appendOutputLanguageRule(trimmedBase);
   }
 
   const artifactHint = buildArtifactDirectoryHint(roleKey);
 
   if (trimmedBase.length === 0) {
-    return `${profile.masteryDoctrine}\n\n${artifactHint}`;
+    return appendOutputLanguageRule(`${profile.masteryDoctrine}\n\n${artifactHint}`);
   }
 
-  return `${trimmedBase}\n\n${profile.masteryDoctrine}\n\n${artifactHint}`;
+  return appendOutputLanguageRule(`${trimmedBase}\n\n${profile.masteryDoctrine}\n\n${artifactHint}`);
 }

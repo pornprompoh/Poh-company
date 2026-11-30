@@ -7,11 +7,17 @@ import type {
 import type { GitCommitLogEntry } from '../tools/git-manager.tool.js';
 import { buildSafeRepoName } from '../tools/github-pr.tool.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  containsUnexpectedCjk,
+  formatLatestOwnerRequestBlock,
   parseStructuredLlmJson,
   readNonEmptyString,
 } from './tool-guard.js';
@@ -128,7 +134,13 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         : '';
 
     const userPrompt = [
+      formatLatestOwnerRequestBlock(
+        context.project.prompt,
+        'Summarize ONLY verified work present in Recent Commits, FRONTEND_HANDOFF.md, BACKEND_HANDOFF.md, QA_REPORT.md, and VISUAL_REPORT.md. NEVER claim unimplemented features from the prompt or old reports were added if commits/handoffs show no matching change.',
+      ),
+      '',
       `Project: ${context.project.title} (branch: ${branchName})`,
+      `Final Step Commit: committed=${String(finalCommit.committed)}, filesChanged=${finalCommit.filesChanged}`,
       '',
       'Recent Commits:',
       commitsBlock || '(none)',
@@ -142,12 +154,18 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
         ? `\n${context.lessonsLearned}\n`
         : '',
+      context.goldenExample !== undefined &&
+      context.goldenExample.length > 0 &&
+      context.retryDecision === undefined
+        ? `\n${context.goldenExample}\n`
+        : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "prTitle": "<concise conventional PR title>",',
-      '  "prBody": "<structured markdown PR description summarizing features, commits, QA & Visual 1440px/390px results>",',
+      '  "prTitle": "<concise Conventional Commit PR title>",',
+      '  "prBody": "<structured markdown PR description with: 1. Feature Summary, 2. API Endpoints, 3. Database Migrations, 4. QA Verification, 5. Visual Review (1440px/390px), 6. Local Run Commands>",',
       '  "summary": "<concise 1-2 sentence release summary for project_messages>"',
       '}',
+      'If QA/Visual did not PASS, SPEC.md/ARCHITECTURE.md are missing, or leaked secrets exist, output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     let prTitle = `feat(${context.project.slug}): ${context.project.title}`;
@@ -196,10 +214,23 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       });
 
       const parsed = parseStructuredLlmJson(completion.content);
+      const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+      if (blockedStatus !== null) {
+        return resolveBlockedGateStepResult(context, blockedStatus);
+      }
       if (parsed !== null) {
-        prTitle = readNonEmptyString(parsed, 'prTitle') ?? prTitle;
-        prBody = readNonEmptyString(parsed, 'prBody') ?? prBody;
-        llmSummary = readNonEmptyString(parsed, 'summary');
+        const candidateTitle = readNonEmptyString(parsed, 'prTitle');
+        const candidateBody = readNonEmptyString(parsed, 'prBody');
+        const candidateSummary = readNonEmptyString(parsed, 'summary');
+        if (candidateTitle !== undefined && !containsUnexpectedCjk(candidateTitle, context.project.prompt)) {
+          prTitle = candidateTitle;
+        }
+        if (candidateBody !== undefined && !containsUnexpectedCjk(candidateBody, context.project.prompt)) {
+          prBody = candidateBody;
+        }
+        if (candidateSummary !== undefined && !containsUnexpectedCjk(candidateSummary, context.project.prompt)) {
+          llmSummary = candidateSummary;
+        }
       }
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);

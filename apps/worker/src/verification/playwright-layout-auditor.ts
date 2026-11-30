@@ -1,11 +1,12 @@
 import { SCREENSHOT_POLICY, type ScreenshotViewport } from '@poh-company/shared';
 import type { DesignTokensContract } from '../contracts/contract-schemas.js';
-import type {
-  DomHealthSnapshot,
-  FailedNetworkRequest,
-  HeadlessBrowserLauncher,
-  PlaywrightBrowserLike,
-  PlaywrightPageLike,
+import {
+  formatBrowserPageErrorWithStack,
+  type DomHealthSnapshot,
+  type FailedNetworkRequest,
+  type HeadlessBrowserLauncher,
+  type PlaywrightBrowserLike,
+  type PlaywrightPageLike,
 } from '../tools/playwright-qa.tool.js';
 import {
   evaluateLayoutAudit,
@@ -403,7 +404,7 @@ export async function auditUrlWithPlaywright(
           }
         });
         page.on('pageerror', (err) => {
-          pageErrors.push(err.message);
+          pageErrors.push(formatBrowserPageErrorWithStack(err));
         });
         page.on('response', (res) => {
           const status = res.status();

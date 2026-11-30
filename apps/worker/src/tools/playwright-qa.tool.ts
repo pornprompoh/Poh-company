@@ -107,6 +107,43 @@ export interface PlaywrightBrowserLike {
 export type HeadlessBrowserLauncher = () => Promise<PlaywrightBrowserLike>;
 export type WebpEncoderFn = (pngBuffer: Buffer) => Promise<Buffer>;
 
+function normalizeBrowserStackFrame(rawUrl: string): string {
+  const withoutOrigin = rawUrl.replace(
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?\//i,
+    '',
+  );
+  return withoutOrigin.replace(/^\//, '');
+}
+
+/**
+ * Formats an uncaught browser `pageerror` with the first project `file:line` stack frame
+ * so downstream error parsers and coding agents can jump straight to the offending line.
+ */
+export function formatBrowserPageErrorWithStack(err: Error): string {
+  const message = err.message || String(err);
+  const stack = typeof err.stack === 'string' ? err.stack : '';
+  if (stack.length > 0) {
+    const lines = stack.split(/\r?\n/);
+    for (const line of lines) {
+      const frameMatch =
+        /(https?:\/\/[^\s)]+?\.(?:mjs|cjs|js|ts|tsx|jsx)|\/?[A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/i.exec(
+          line,
+        );
+      if (frameMatch !== null && frameMatch[1] !== undefined && frameMatch[2] !== undefined) {
+        const cleanFile = normalizeBrowserStackFrame(frameMatch[1]);
+        if (
+          cleanFile.length > 0 &&
+          !cleanFile.includes('node_modules/') &&
+          !cleanFile.startsWith('playwright')
+        ) {
+          return `Uncaught pageerror at ${cleanFile}:${frameMatch[2]}: ${message}`;
+        }
+      }
+    }
+  }
+  return message.startsWith('Uncaught pageerror') ? message : `Uncaught pageerror: ${message}`;
+}
+
 export interface PlaywrightQaToolOptions {
   readonly browserLauncher?: HeadlessBrowserLauncher;
   readonly webpEncoder?: WebpEncoderFn;
@@ -168,7 +205,9 @@ export function evaluateDomFallback(
         viewport: capture.viewport,
         severity: 'high',
         category: 'page_error',
-        message: `Uncaught page error (${capture.viewport}px): ${pageErr}`,
+        message: pageErr.startsWith('Uncaught pageerror')
+          ? `${pageErr} (${capture.viewport}px)`
+          : `Uncaught page error (${capture.viewport}px): ${pageErr}`,
       });
     }
 
@@ -260,7 +299,7 @@ export class PlaywrightQaTool {
           });
 
           page.on('pageerror', (err) => {
-            pageErrors.push(err.message);
+            pageErrors.push(formatBrowserPageErrorWithStack(err));
           });
 
           page.on('response', (res) => {

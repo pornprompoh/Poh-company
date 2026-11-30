@@ -266,10 +266,18 @@ export class HybridContextService {
       }
 
       const content = await sandbox.readFile(fileName);
-      contextMap[fileName] =
-        content.length > maxCharsPerFile
-          ? `${content.slice(0, maxCharsPerFile)}\n...[truncated]`
-          : content;
+      if (content.length <= maxCharsPerFile) {
+        contextMap[fileName] = content;
+      } else {
+        const marker = '\n...[older middle truncated]...\n';
+        const available = Math.max(0, maxCharsPerFile - marker.length);
+        const headChars = Math.ceil(available * 0.55);
+        const tailChars = Math.max(0, available - headChars);
+        contextMap[fileName] =
+          tailChars > 0
+            ? `${content.slice(0, headChars).trimEnd()}${marker}${content.slice(-tailChars).trimStart()}`
+            : `${content.slice(0, maxCharsPerFile)}\n...[truncated]`;
+      }
     }
 
     return contextMap;

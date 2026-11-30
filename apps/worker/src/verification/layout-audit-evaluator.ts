@@ -200,7 +200,9 @@ function evaluateViewportSnapshot(
       viewport: vp,
       severity: 'error',
       category: 'runtime',
-      message: `Uncaught pageerror: ${pageErr}`,
+      message: pageErr.startsWith('Uncaught pageerror')
+        ? pageErr
+        : `Uncaught pageerror: ${pageErr}`,
       fixHint: 'Fix the uncaught runtime JavaScript error in client script.',
     });
   }

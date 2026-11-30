@@ -33,3 +33,21 @@ test('assembleBudgetedContext closes dangling markdown code fences safely when t
   const fenceMatches = result.assembledContext.match(/```/g) ?? [];
   assert.equal(fenceMatches.length % 2, 0);
 });
+
+test('assembleBudgetedContext drops golden_example FIRST at Priority 6 before trimming skills or lessons', () => {
+  const result = assembleBudgetedContext({
+    taskAndErrors: 'TASK: Implement responsive card grid.',
+    contracts: 'CONTRACT: GET /api/items -> 200',
+    repoMap: 'REPO: public/index.html',
+    lessons: 'LESSONS: Avoid overflow at 390px.',
+    skills: `SKILLS: ${'S'.repeat(300)}`,
+    goldenExample: `## Golden Reference Example\n${'G'.repeat(500)}`,
+    maxTotalChars: 600,
+  });
+
+  assert.ok(result.totalChars <= 600);
+  assert.equal(result.trimmedSections[0], 'golden_example');
+  assert.equal(result.assembledContext.includes('Golden Reference Example'), false);
+  assert.ok(result.assembledContext.includes('SKILLS:'));
+  assert.ok(result.assembledContext.includes('LESSONS:'));
+});

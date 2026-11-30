@@ -12,13 +12,33 @@ import {
 } from '@poh-company/shared';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 
+export const WORKER_MULTISTACK_COMMANDS = [
+  'python',
+  'python3',
+  'py',
+  'pytest',
+  'go',
+] as const;
+
+export type WorkerTerminalCommand =
+  | AllowedTerminalCommand
+  | (typeof WORKER_MULTISTACK_COMMANDS)[number];
+
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576; // 1 MB
 const WINDOWS_CMD_METACHAR_PATTERN = /[&|;><^%!\r\n`\0]/;
 
-const ALLOWED_COMMAND_SET = new Set<string>(ALLOWED_TERMINAL_COMMANDS);
+const ALLOWED_COMMAND_SET = new Set<string>([
+  ...ALLOWED_TERMINAL_COMMANDS,
+  ...WORKER_MULTISTACK_COMMANDS,
+]);
+
+const DIRECT_NATIVE_EXECUTABLES = new Set<string>([
+  'node',
+  ...WORKER_MULTISTACK_COMMANDS,
+]);
 
 const SAFE_ENV_KEYS = new Set<string>([
   'PATH',
@@ -74,7 +94,7 @@ export interface RunCommandOptions {
 }
 
 export interface TerminalCommandResult {
-  readonly command: AllowedTerminalCommand;
+  readonly command: WorkerTerminalCommand;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly exitCode: number | null;
@@ -262,7 +282,7 @@ function matchesBlockedPattern(text: string): string | null {
 export function validateWhitelistedCommand(
   command: string,
   args: readonly string[] = [],
-): AllowedTerminalCommand {
+): WorkerTerminalCommand {
   const trimmedCommand = command.trim();
   if (trimmedCommand.length === 0) {
     throw new TerminalSecurityError('Command must not be empty.');
@@ -282,7 +302,7 @@ export function validateWhitelistedCommand(
   const normalizedCommand = trimmedCommand.toLowerCase();
   if (!ALLOWED_COMMAND_SET.has(normalizedCommand)) {
     throw new TerminalSecurityError(
-      `Command "${command}" is not in ALLOWED_TERMINAL_COMMANDS (${ALLOWED_TERMINAL_COMMANDS.join(', ')}).`,
+      `Command "${command}" is not in allowed commands (${[...ALLOWED_COMMAND_SET].join(', ')}).`,
     );
   }
 
@@ -293,7 +313,8 @@ export function validateWhitelistedCommand(
     );
   }
 
-  const isWindowsCmdShim = process.platform === 'win32' && normalizedCommand !== 'node';
+  const isWindowsCmdShim =
+    process.platform === 'win32' && !DIRECT_NATIVE_EXECUTABLES.has(normalizedCommand);
 
   for (const arg of args) {
     if (arg.includes('\0') || arg.includes('\r') || arg.includes('\n')) {
@@ -322,7 +343,7 @@ export function validateWhitelistedCommand(
     );
   }
 
-  return normalizedCommand as AllowedTerminalCommand;
+  return normalizedCommand as WorkerTerminalCommand;
 }
 
 export function sanitizeChildEnv(
@@ -357,17 +378,18 @@ export function sanitizeChildEnv(
 }
 
 export function spawnWhitelistedProcess(options: {
-  readonly command: AllowedTerminalCommand;
+  readonly command: WorkerTerminalCommand;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly detached?: boolean;
 }): ChildProcess {
   const isWin = process.platform === 'win32';
+  const isDirectNative = DIRECT_NATIVE_EXECUTABLES.has(options.command);
   const executable =
     options.command === 'node'
       ? process.execPath
-      : isWin
+      : isWin && !isDirectNative
         ? `${options.command}.cmd`
         : options.command;
 
@@ -377,7 +399,7 @@ export function spawnWhitelistedProcess(options: {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     detached: options.detached ?? !isWin,
-    shell: isWin && options.command !== 'node',
+    shell: isWin && !isDirectNative,
   };
 
   return spawn(executable, [...options.args], spawnOptions);
