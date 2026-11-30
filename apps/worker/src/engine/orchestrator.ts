@@ -37,6 +37,15 @@ import {
   type StackTag,
 } from '../skills/stack-detector.js';
 import type { ParsedDiagnostic } from '../verification/smart-error-parser.js';
+import { loadWorkspaceStackProfile } from '../verification/stack-adapter.js';
+import type { RetryScope } from '../workspace/file-ownership-guard.js';
+import {
+  assessSevereVisualOrRuntimeRegression,
+  captureWorkspaceSnapshotInRam,
+  rollbackBadChangesFromSnapshot,
+  type StepRuntimeHealthSnapshot,
+  type WorkspaceSnapshotMap,
+} from '../orchestrator/regression-rollback.js';
 import type { SupabaseAdminClient } from '../core/supabase-admin.js';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
@@ -267,6 +276,8 @@ export interface AgentStepResult {
   readonly retryIncrement?: number;
   readonly errorFingerprint?: string;
   readonly smartDiagnostics?: readonly ParsedDiagnostic[];
+  readonly runtimeHealth?: StepRuntimeHealthSnapshot;
+  readonly retryScopeHint?: RetryScope;
   readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
   readonly touchedFiles?: readonly string[];
@@ -1237,6 +1248,14 @@ export class Orchestrator {
     const retryLoopGuard = new RetryLoopGuard();
     const availableNodeIds = company.workflow_graph.nodes.map((node) => node.id);
     const pendingRetryDecisionByRole = new Map<string, RetryLoopDecision>();
+    const pendingRetryScopeByRole = new Map<string, RetryScope>();
+    let lastMeasuredBaselineHealth: StepRuntimeHealthSnapshot | null = null;
+    let pendingRetryRollbackContext: {
+      readonly targetRole: string;
+      readonly snapshot: WorkspaceSnapshotMap;
+      readonly baselineHealth: StepRuntimeHealthSnapshot;
+      readonly retryScope: RetryScope;
+    } | null = null;
     const pendingRetryFeedbackByRole = new Map<
       string,
       {
@@ -1421,12 +1440,28 @@ export class Orchestrator {
         }
       }
 
-      const stepSandbox = sandbox.forRole(roleKey);
+      const activeRetryScope = pendingRetryScopeByRole.get(roleKey);
+      if (activeRetryScope !== undefined) {
+        pendingRetryScopeByRole.delete(roleKey);
+      }
+      const stepSandbox = sandbox.forRole(
+        roleKey,
+        activeRetryScope !== undefined ? { retryScope: activeRetryScope } : undefined,
+      );
       if (
         activeRetryDecision !== undefined &&
         (roleKey === 'frontend_dev' || roleKey === 'backend_dev')
       ) {
         await retryLoopGuard.captureBaselineBeforeRetry(sandbox);
+        const ramSnapshot = await captureWorkspaceSnapshotInRam(sandbox);
+        if (lastMeasuredBaselineHealth !== null) {
+          pendingRetryRollbackContext = {
+            targetRole: roleKey,
+            snapshot: ramSnapshot,
+            baselineHealth: lastMeasuredBaselineHealth,
+            retryScope: activeRetryScope ?? 'all',
+          };
+        }
       }
 
       let outcome: AgentStepResult;
@@ -1501,6 +1536,45 @@ export class Orchestrator {
           stepSummary: outcome.summary,
           firstPass: !isRetryStep && !failedAttemptsByRole.has(roleKey) && stepTurnsCount <= 1,
         });
+      }
+
+      const observedRuntimeHealth = outcome.runtimeHealth;
+      if (observedRuntimeHealth !== undefined) {
+        if (pendingRetryRollbackContext !== null) {
+          const assessment = assessSevereVisualOrRuntimeRegression(
+            pendingRetryRollbackContext.baselineHealth,
+            observedRuntimeHealth,
+          );
+          if (assessment.detected) {
+            const preserveExtensions =
+              pendingRetryRollbackContext.targetRole === 'frontend_dev' &&
+              !assessment.triggers.includes('new_syntax_error')
+                ? ['.css', '.scss']
+                : [];
+            const rollbackResult = await rollbackBadChangesFromSnapshot({
+              sandbox,
+              snapshot: pendingRetryRollbackContext.snapshot,
+              preserveExtensions,
+              reason: assessment.reason,
+            });
+            if (rollbackResult.rolledBack) {
+              console.warn(`[regression-rollback] ${rollbackResult.diffSummary}`);
+              await this.hybridContext.writeRawLog(sandbox, {
+                projectId: project.id,
+                nodeId: currentNode.id,
+                roleKey,
+                event: 'regression_auto_rollback',
+                note: rollbackResult.diffSummary,
+              });
+              outcome = {
+                ...outcome,
+                summary: `${outcome.summary} [Auto-Rollback restored ${rollbackResult.restoredFiles.length} file(s)]`,
+              };
+            }
+          }
+          pendingRetryRollbackContext = null;
+        }
+        lastMeasuredBaselineHealth = observedRuntimeHealth;
       }
 
       if (outcome.markdownOutputs !== undefined) {
@@ -1854,6 +1928,29 @@ export class Orchestrator {
           ? nextNode.data.role_key
           : nextNode?.id;
 
+      if (outcome.decision === 'next' && nextRoleKey === 'visual_reviewer') {
+        const currentStackProfile = await loadWorkspaceStackProfile(sandbox, project.prompt);
+        if (!currentStackProfile.hasUi) {
+          const devopsNode =
+            company.workflow_graph.nodes.find((n) => n.id === 'devops_release') ?? null;
+          console.info(
+            `[routing] Skipped visual_reviewer (hasUi=false; stack=${currentStackProfile.requestedStack}) -> ${devopsNode?.id ?? 'done'}.`,
+          );
+          await this.hybridContext.writeRawLog(sandbox, {
+            projectId: project.id,
+            nodeId: currentNode.id,
+            roleKey,
+            event: 'visual_reviewer_auto_skipped_non_ui',
+            note: `Skipped visual_reviewer (${currentStackProfile.evidence}) -> ${devopsNode?.id ?? 'done'}.`,
+          });
+          nextNode = devopsNode;
+          nextRoleKey =
+            nextNode !== null && typeof nextNode.data.role_key === 'string'
+              ? nextNode.data.role_key
+              : nextNode?.id;
+        }
+      }
+
       if (
         outcome.decision === 'next' &&
         roleKey === 'frontend_dev' &&
@@ -1895,6 +1992,9 @@ export class Orchestrator {
       if (outcome.decision === 'retry' && nextRoleKey !== undefined) {
         if (computedRetryDecision !== undefined) {
           pendingRetryDecisionByRole.set(nextRoleKey, computedRetryDecision);
+        }
+        if (outcome.retryScopeHint !== undefined) {
+          pendingRetryScopeByRole.set(nextRoleKey, outcome.retryScopeHint);
         }
         pendingRetryFeedbackByRole.set(nextRoleKey, {
           sourceRole: roleKey,

@@ -36,6 +36,7 @@ export interface DevSelfCorrectionLoopOptions {
   readonly sandbox: FileSandboxTool;
   readonly touchedFiles: readonly string[];
   readonly roleKey?: string;
+  readonly projectPrompt?: string;
   readonly memory?: DevSelfCorrectionMemoryContext;
   readonly maxAttempts?: number;
   readonly isCancelledOrPaused: () => boolean;
@@ -151,6 +152,7 @@ export async function runDevSelfCorrectionLoop(
   let currentCheck = await runDevSelfCheck(options.sandbox, {
     touchedFiles: Array.from(touchedSet),
     ...(options.roleKey !== undefined ? { roleKey: options.roleKey } : {}),
+    ...(options.projectPrompt !== undefined ? { projectPrompt: options.projectPrompt } : {}),
   });
 
   if (currentCheck.passed) {
@@ -266,6 +268,7 @@ export async function runDevSelfCorrectionLoop(
     currentCheck = await runDevSelfCheck(options.sandbox, {
       touchedFiles: Array.from(touchedSet),
       ...(options.roleKey !== undefined ? { roleKey: options.roleKey } : {}),
+      ...(options.projectPrompt !== undefined ? { projectPrompt: options.projectPrompt } : {}),
     });
 
     if (currentCheck.passed) {

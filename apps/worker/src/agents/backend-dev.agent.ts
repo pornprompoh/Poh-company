@@ -20,6 +20,11 @@ import {
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
 import {
+  buildNativeStackCommands,
+  loadWorkspaceStackProfile,
+  probeAvailablePythonCommand,
+} from '../verification/stack-adapter.js';
+import {
   MAX_INTERNAL_SELF_HEAL_ATTEMPTS,
   buildTargetedDiagnosticHint,
   listWorkspaceTreeSummary,
@@ -131,10 +136,41 @@ async function readFilesForRepairPrompt(
 async function runBackendTestSafely(
   context: AgentStepContext,
   patch: ParsedCodePatch | null,
+  requestedStack?: string,
 ): Promise<{ readonly result: TerminalCommandResult | null; readonly errorMessage: string | null }> {
-  const shouldRunTest =
-    patch?.testCommand !== undefined || (await hasRunnablePackageTestScript(context));
+  const hasPkgTest = await hasRunnablePackageTestScript(context);
+  const shouldRunTest = patch?.testCommand !== undefined || hasPkgTest;
   if (!shouldRunTest) {
+    if (requestedStack === 'python') {
+      const files = await context.sandbox.listFiles();
+      const pythonCmd = await probeAvailablePythonCommand(context.terminalWhitelist);
+      if (pythonCmd !== null) {
+        const plan = buildNativeStackCommands({
+          profile: {
+            requestedStack: 'python',
+            hasUi: true,
+            detectionSource: 'prompt',
+            evidence: 'Python backend check',
+          },
+          workspaceFiles: files,
+          pythonCmd,
+        });
+        const firstTest = plan.testCommands[0];
+        if (firstTest !== undefined) {
+          assertAgentToolAllowed(context.agent, 'run_test', context.roleKey);
+          try {
+            const result = await context.terminalWhitelist.runCommand({
+              command: firstTest.command,
+              args: firstTest.args,
+            });
+            return { result, errorMessage: null };
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { result: null, errorMessage: message };
+          }
+        }
+      }
+    }
     return { result: null, errorMessage: null };
   }
 
@@ -157,7 +193,11 @@ async function runBackendTestSafely(
 async function ensureRunnableBackendPackageJson(
   context: AgentStepContext,
   writtenFilesSet: Set<string>,
+  requestedStack?: string,
 ): Promise<void> {
+  if (requestedStack === 'python' || requestedStack === 'go') {
+    return;
+  }
   const serverCandidates = ['server.mjs', 'src/server.mjs', 'server.js', 'index.mjs'];
   let detectedServer: string | null = null;
   for (const candidate of serverCandidates) {
@@ -251,6 +291,7 @@ export class BackendDevAgent implements AgentStepHandler {
 
     const retryDecision = context.retryDecision;
     const suppressGeneralSkills = retryDecision?.suppressGeneralSkills ?? false;
+    const stackProfile = await loadWorkspaceStackProfile(context.sandbox, context.project.prompt);
 
     const mdContext = await context.hybridContext.readRelevantMarkdown(
       context.sandbox,
@@ -335,28 +376,74 @@ export class BackendDevAgent implements AgentStepHandler {
       );
     }
 
+    const isPythonTarget = stackProfile.requestedStack === 'python';
+    const isGoTarget = stackProfile.requestedStack === 'go';
+
+    const stackPromptContract = isPythonTarget
+      ? [
+          '{',
+          '  "requiresBackend": true | false,',
+          '  "summary": "<concise 1-2 sentence summary of Python backend/API changes>",',
+          '  "patches": [{ "path": "server.py", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
+          '  "files": [{ "path": "server.py", "content": "<full Python file contents>" }],',
+          '  "testCommand": { "command": "python", "args": ["-m", "unittest", "test_server.py"] },',
+          '  "startCommand": { "command": "python", "args": ["server.py"] },',
+          '  "healthPath": "/api/health",',
+          '  "notes": "<short API endpoints & Python run instructions for QA>"',
+          '}',
+          'Rules:',
+          '1. MANDATORY PYTHON STACK LOCK: You MUST implement the backend in Python (`*.py`, e.g. `server.py` / `app.py` and `test_server.py`) using Python standard library (`http.server` / `ThreadingHTTPServer`, `sqlite3`, `json`, `urllib`, `unittest`) unless `requirements.txt` dependencies are installed. NEVER rewrite this into Node.js (`server.mjs`/`server.js`)!',
+          '2. PORT & IMPORT SAFETY: Expose `create_app_server(port=0)` / `ThreadingHTTPServer`, read `int(os.environ.get("PORT", "4100"))` bound to `127.0.0.1`, and call `serve_forever()` ONLY under `if __name__ == "__main__":`.',
+          '3. STATIC FRONTEND & HEALTH: Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md. Serve static files from `public/` (fallback `dist/` or `.`) so `GET /` returns HTTP 200 `text/html; charset=utf-8` with proper MIME types + Path Traversal protection, and expose `GET /api/health` returning HTTP 200 JSON `{"ok": true}`.',
+          '4. SELF-CONTAINED TESTS (`test_server.py`): Run with `unittest` on ephemeral port `0` (start server in a daemon thread, verify `/api/health`, `/`, CRUD endpoints + SQLite persistence, and `shutdown()` in `tearDown`/finally). NEVER hardcode port 4100 in tests.',
+          '5. CROSS-PLATFORM COMPATIBILITY: Never execute OS-specific shell scripts.',
+          '6. Do NOT overwrite frontend files (`public/**`, `*.html`, `*.css`).',
+          `7. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
+        ]
+      : isGoTarget
+        ? [
+            '{',
+            '  "requiresBackend": true | false,',
+            '  "summary": "<concise 1-2 sentence summary of Go backend/API changes>",',
+            '  "patches": [{ "path": "main.go", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
+            '  "files": [{ "path": "main.go", "content": "<full Go file contents>" }],',
+            '  "testCommand": { "command": "go", "args": ["test", "./..."] },',
+            '  "startCommand": { "command": "go", "args": ["run", "main.go"] },',
+            '  "healthPath": "/api/health",',
+            '  "notes": "<short API endpoints & Go run instructions for QA>"',
+            '}',
+            'Rules:',
+            '1. MANDATORY GO STACK LOCK: Write backend strictly in Go (`go.mod`, `main.go`, `main_test.go`) using Go stdlib (`net/http`, `encoding/json`, `testing`). Never switch to Node.js.',
+            '2. Read `PORT` env var bound to `127.0.0.1:PORT` (default `4100`), expose `GET /api/health` returning `{"ok": true}`, and serve static `public/` safely on `GET /`.',
+            `3. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
+          ]
+        : [
+            '{',
+            '  "requiresBackend": true | false,',
+            '  "summary": "<concise 1-2 sentence summary of backend/API changes>",',
+            '  "patches": [{ "path": "relative/existing.mjs", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
+            '  "files": [{ "path": "relative/path.mjs", "content": "<full file contents>" }],',
+            '  "testCommand": { "command": "node", "args": ["--test", "server.test.mjs"] },',
+            '  "startCommand": { "command": "node", "args": ["server.mjs"] },',
+            '  "healthPath": "/api/health",',
+            '  "notes": "<short API endpoints & run instructions for QA>"',
+            '}',
+            'Rules:',
+            '1. CRITICAL ZERO-DEPENDENCY RULE: Do NOT import uninstalled third-party npm packages (NEVER import express, cors, body-parser, sqlite3, jest, vitest, etc.) because node_modules is not installed in the sandbox. Use ONLY Node.js built-in modules (node:http, node:fs, node:path, node:url, node:test, node:assert/strict, and optional local SQLite or persistent JSON/in-memory store matching db/migrations/*.sql columns).',
+            '2. PORT & IMPORT SAFETY: Export `createAppServer()` from `server.mjs`, read `Number(process.env.PORT) || 4100` bound to `127.0.0.1`, and ONLY call `server.listen(...)` when executed directly (`if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))`).',
+            '3. STATIC FRONTEND & HEALTH: Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md. Serve static frontend files from the ACTUAL HTML directory shown in Workspace File Tree (searching `public/`, `dist/`, and project root via `path.dirname(fileURLToPath(import.meta.url))`) so `GET /` ALWAYS returns HTTP 200 with `text/html` and `.css`/`.js` return proper MIME types, AND expose `GET /api/health` returning HTTP 200 JSON `{ "ok": true }`.',
+            '4. SELF-CONTAINED TESTS: `node --test` runs with NO external server running. In `server.test.mjs`, import `createAppServer()`, start it on ephemeral port `0` (`await new Promise((r) => server.listen(0, "127.0.0.1", r))`), verify BOTH `GET /api/health` (HTTP 200) AND `GET /` (HTTP 200 HTML when HTML exists) plus CRUD routes against `http://127.0.0.1:${server.address().port}`, and ALWAYS close the server in `finally` / `after()`. NEVER hardcode port 4100 in tests.',
+            '5. CROSS-PLATFORM SCRIPTS: Ensure `package.json` scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf).',
+            '6. If static-only landing page, set requiresBackend: false and files: [].',
+            `7. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
+          ];
+
     const userPrompt = [
       budgetedContext.assembledContext,
       '',
+      `TARGET BACKEND STACK: ${stackProfile.requestedStack.toUpperCase()} (${stackProfile.evidence})`,
       'Respond with ONLY a valid JSON object matching:',
-      '{',
-      '  "requiresBackend": true | false,',
-      '  "summary": "<concise 1-2 sentence summary of backend/API changes>",',
-      '  "patches": [{ "path": "relative/existing.mjs", "search": "<exact lines to replace>", "replace": "<updated lines>" }],',
-      '  "files": [{ "path": "relative/path.mjs", "content": "<full file contents>" }],',
-      '  "testCommand": { "command": "node", "args": ["--test", "server.test.mjs"] },',
-      '  "startCommand": { "command": "node", "args": ["server.mjs"] },',
-      '  "healthPath": "/api/health",',
-      '  "notes": "<short API endpoints & run instructions for QA>"',
-      '}',
-      'Rules:',
-      '1. CRITICAL ZERO-DEPENDENCY RULE: Do NOT import uninstalled third-party npm packages (NEVER import express, cors, body-parser, sqlite3, jest, vitest, etc.) because node_modules is not installed in the sandbox. Use ONLY Node.js built-in modules (node:http, node:fs, node:path, node:url, node:test, node:assert/strict, and optional local SQLite or persistent JSON/in-memory store matching db/migrations/*.sql columns).',
-      '2. PORT & IMPORT SAFETY: Export `createAppServer()` from `server.mjs`, read `Number(process.env.PORT) || 4100` bound to `127.0.0.1`, and ONLY call `server.listen(...)` when executed directly (`if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))`).',
-      '3. STATIC FRONTEND & HEALTH: Match every REST endpoint path, HTTP method, and JSON key defined in ARCHITECTURE.md. Serve static frontend files from the ACTUAL HTML directory shown in Workspace File Tree (searching `public/`, `dist/`, and project root via `path.dirname(fileURLToPath(import.meta.url))`) so `GET /` ALWAYS returns HTTP 200 with `text/html` and `.css`/`.js` return proper MIME types, AND expose `GET /api/health` returning HTTP 200 JSON `{ "ok": true }`.',
-      '4. SELF-CONTAINED TESTS: `node --test` runs with NO external server running. In `server.test.mjs`, import `createAppServer()`, start it on ephemeral port `0` (`await new Promise((r) => server.listen(0, "127.0.0.1", r))`), verify BOTH `GET /api/health` (HTTP 200) AND `GET /` (HTTP 200 HTML when HTML exists) plus CRUD routes against `http://127.0.0.1:${server.address().port}`, and ALWAYS close the server in `finally` / `after()`. NEVER hardcode port 4100 in tests.',
-      '5. CROSS-PLATFORM SCRIPTS: Ensure `package.json` scripts ("start", "build", "test") are 100% Windows + Linux cross-platform (never use cp -r, mkdir -p, or rm -rf).',
-      '6. If static-only landing page, set requiresBackend: false and files: [].',
-      `7. ${SURGICAL_EDIT_PROMPT_GUIDANCE}`,
+      ...stackPromptContract,
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.backend_dev;
@@ -542,7 +629,7 @@ export class BackendDevAgent implements AgentStepHandler {
       }
     }
 
-    await ensureRunnableBackendPackageJson(context, writtenFilesSet);
+    await ensureRunnableBackendPackageJson(context, writtenFilesSet, stackProfile.requestedStack);
 
     // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
     let selfCheckAttempts = 0;
@@ -554,6 +641,7 @@ export class BackendDevAgent implements AgentStepHandler {
         sandbox: context.sandbox,
         touchedFiles: Array.from(writtenFilesSet),
         roleKey: context.roleKey,
+        projectPrompt: context.project.prompt,
         ...(context.memoryRootDir !== undefined
           ? {
               memory: {
@@ -625,7 +713,7 @@ export class BackendDevAgent implements AgentStepHandler {
       recordedDpoPairsCount = selfCheckLoop.recordedDpoPairsCount ?? 0;
     }
 
-    let testRun = await runBackendTestSafely(context, activePatch);
+    let testRun = await runBackendTestSafely(context, activePatch, stackProfile.requestedStack);
     if (testRun.result !== null || testRun.errorMessage !== null) {
       await context.hybridContext.writeRawLog(context.sandbox, {
         projectId: context.project.id,
@@ -766,7 +854,7 @@ export class BackendDevAgent implements AgentStepHandler {
       };
       await applyPatchFiles(repairPatch);
 
-      testRun = await runBackendTestSafely(context, activePatch);
+      testRun = await runBackendTestSafely(context, activePatch, stackProfile.requestedStack);
       await context.hybridContext.writeRawLog(context.sandbox, {
         projectId: context.project.id,
         nodeId: context.node.id,

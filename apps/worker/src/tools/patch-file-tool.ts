@@ -3,7 +3,7 @@ import {
   resolveArtifactReadRelativePath,
   resolveArtifactWriteRelativePath,
 } from '../workspace/artifact-paths.js';
-import { checkFileWriteOwnership } from '../workspace/file-ownership-guard.js';
+import { checkFileWriteOwnership, type RetryScope } from '../workspace/file-ownership-guard.js';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 
 export interface PatchFileInput {
@@ -11,6 +11,7 @@ export interface PatchFileInput {
   readonly search: string;
   readonly replace: string;
   readonly roleKey?: string;
+  readonly retryScope?: RetryScope;
 }
 
 export interface PatchFileResult {
@@ -110,7 +111,12 @@ export async function patchFileInSandbox(
   );
   const effectiveWritePath = resolveArtifactWriteRelativePath(safeRelativePath);
   const effectiveRoleKey = input.roleKey ?? sandbox.roleKey;
-  const ownership = checkFileWriteOwnership(effectiveRoleKey, effectiveWritePath);
+  const effectiveRetryScope = input.retryScope ?? sandbox.retryScope;
+  const ownership = checkFileWriteOwnership(
+    effectiveRoleKey,
+    effectiveWritePath,
+    effectiveRetryScope !== undefined ? { retryScope: effectiveRetryScope } : undefined,
+  );
   if (!ownership.allowed) {
     return {
       ok: false,

@@ -20,8 +20,16 @@ import {
   evaluateLayoutAudit,
   type ViewportDomSnapshot,
 } from '../verification/layout-audit-evaluator.js';
+import { evaluateFeatureCompleteness } from '../verification/feature-completeness-check.js';
 import { normalizeLegacyCaptureToSnapshot } from '../verification/playwright-layout-auditor.js';
 import { parseSmartErrors } from '../verification/smart-error-parser.js';
+import {
+  buildNativeStackCommands,
+  loadWorkspaceStackProfile,
+  probeAvailablePythonCommand,
+} from '../verification/stack-adapter.js';
+import type { StepRuntimeHealthSnapshot } from '../orchestrator/regression-rollback.js';
+import type { RetryScope } from '../workspace/file-ownership-guard.js';
 import { parsePrerequisiteBlockedStatus } from './blocked-gate.js';
 import {
   ROLE_MASTERY_PROFILES,
@@ -246,7 +254,59 @@ async function resolvePreviewStartCommand(
     }
   }
 
+  const stackProfile = await loadWorkspaceStackProfile(context.sandbox, context.project.prompt);
+  if (stackProfile.requestedStack === 'python' || stackProfile.requestedStack === 'go') {
+    const files = await context.sandbox.listFiles();
+    const pythonCmd =
+      stackProfile.requestedStack === 'python'
+        ? await probeAvailablePythonCommand(context.terminalWhitelist)
+        : null;
+    if (stackProfile.requestedStack !== 'python' || pythonCmd !== null) {
+      const plan = buildNativeStackCommands({
+        profile: stackProfile,
+        workspaceFiles: files,
+        ...(pythonCmd !== null ? { pythonCmd } : {}),
+      });
+      if (plan.serverStartCommand !== null) {
+        return {
+          command: plan.serverStartCommand.command,
+          args: plan.serverStartCommand.args,
+        };
+      }
+    }
+  }
+
   return null;
+}
+
+const CSS_ONLY_LAYOUT_CATEGORIES = new Set<string>([
+  'typography',
+  'overflow',
+  'centering',
+  'contrast',
+  'overlap',
+  'clipping',
+  'interactive_target',
+]);
+
+function buildRuntimeHealthFromCaptures(
+  auditSnapshots: readonly ViewportDomSnapshot[],
+  usedLegacyMockDom: boolean,
+  hasBlankPageViolation: boolean,
+): StepRuntimeHealthSnapshot {
+  const pageErrorCount = auditSnapshots.reduce((sum, s) => sum + s.pageErrors.length, 0);
+  const consoleErrorCount = auditSnapshots.reduce((sum, s) => sum + s.consoleErrors.length, 0);
+  const hasPrimaryHeading = usedLegacyMockDom
+    ? true
+    : auditSnapshots.every((s) => s.primaryHeading !== null);
+
+  return {
+    pageErrorCount,
+    consoleErrorCount,
+    hasBlankPage: hasBlankPageViolation,
+    hasPrimaryHeading,
+    hasSyntaxError: false,
+  };
 }
 
 function parseVisionIssues(raw: unknown): VisualIssueItem[] {
@@ -596,6 +656,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
     const mdContext = await context.hybridContext.readRelevantMarkdown(context.sandbox, [
       'DESIGN.md',
       'SPEC.md',
+      'BRIEF.md',
       'FRONTEND_HANDOFF.md',
       'QA_REPORT.md',
     ]);
@@ -716,27 +777,56 @@ export class VisualReviewerAgent implements AgentStepHandler {
         }),
     );
     const layoutAudit = evaluateLayoutAudit(auditSnapshots, designTokens);
+    const htmlTree = await listWorkspaceTreeSummary(context.sandbox);
+    const htmlContents: string[] = [];
+    for (const htmlFile of htmlTree.htmlFiles.slice(0, 6)) {
+      try {
+        htmlContents.push(await context.sandbox.readFile(htmlFile));
+      } catch {
+        // Ignore transient read error on HTML file
+      }
+    }
+    const completenessAudit = evaluateFeatureCompleteness({
+      prompt: context.project.prompt,
+      ...(mdContext['BRIEF.md'] !== undefined ? { briefMd: mdContext['BRIEF.md'] } : {}),
+      ...(mdContext['SPEC.md'] !== undefined ? { specMd: mdContext['SPEC.md'] } : {}),
+      snapshots: auditSnapshots,
+      htmlContents,
+    });
+    const runtimeHealth = buildRuntimeHealthFromCaptures(
+      auditSnapshots,
+      completenessAudit.measured.usedLegacyMockDom,
+      layoutAudit.violations.some((v) => v.category === 'blank_page'),
+    );
+
     const viewportMetricsSummary = formatViewportAuditMetrics(auditSnapshots);
     const diagnosticsText = summarizeDiagnosticsForPrompt(captures);
     const hasFrontendNode = context.company.workflow_graph.nodes.some(
       (node) => node.id === 'frontend_dev',
     );
 
-    if (!layoutAudit.passed) {
+    if (!layoutAudit.passed || !completenessAudit.passed) {
+      const combinedAuditFeedback = [
+        !layoutAudit.passed ? layoutAudit.actionableFeedback : '',
+        !completenessAudit.passed ? completenessAudit.actionableFeedback : '',
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n');
+
       await context.hybridContext.writeRawLog(context.sandbox, {
         projectId: context.project.id,
         nodeId: context.node.id,
         roleKey: context.roleKey,
         event: 'visual_review_deterministic_fail',
         rawPrompt: viewportMetricsSummary,
-        rawOutput: layoutAudit.actionableFeedback,
+        rawOutput: combinedAuditFeedback,
       });
 
       const deterministicFailReport = [
         '# Visual Review Report',
         '',
         `- Project: ${context.project.title}`,
-        '- Evaluation Mode: Deterministic Playwright Layout Audit (dom_check_queue — Vision skipped on blocking layout error)',
+        '- Evaluation Mode: Deterministic Playwright Layout & Completeness Audit (dom_check_queue — Vision skipped on blocking UI error)',
         '- Overall Status: **FAIL**',
         `- Measured Viewport Metrics: ${viewportMetricsSummary}`,
         `- Uploaded WebP Screenshots (${uploadedScreenshots.length}):`,
@@ -744,6 +834,9 @@ export class VisualReviewerAgent implements AgentStepHandler {
         '',
         '## Deterministic Layout Audit Findings (Actionable Pixel-Level Feedback)',
         layoutAudit.actionableFeedback,
+        ...(!completenessAudit.passed
+          ? ['', '## Feature Completeness Audit (Anti-Stub Gate)', completenessAudit.actionableFeedback]
+          : []),
         '',
         '## Playwright Diagnostics',
         diagnosticsText,
@@ -756,14 +849,18 @@ export class VisualReviewerAgent implements AgentStepHandler {
         deterministicFailReport,
       );
 
-      const failSummary = `Visual Reviewer Deterministic Audit failed (${layoutAudit.errorCount} blocking error(s) | ${viewportMetricsSummary}): ${layoutAudit.violations
-        .filter((v) => v.severity === 'error')
-        .slice(0, 2)
-        .map((v) => `[${v.viewport}px] ${v.category}: ${v.message}`)
-        .join('; ')}`;
+      const blockingViolationCount = layoutAudit.errorCount + completenessAudit.issues.length;
+      const failHeadlines = [
+        ...layoutAudit.violations
+          .filter((v) => v.severity === 'error')
+          .map((v) => `[${v.viewport}px] ${v.category}: ${v.message}`),
+        ...completenessAudit.issues.map((i) => i.message),
+      ].slice(0, 2);
+
+      const failSummary = `Visual Reviewer Deterministic Audit failed (${blockingViolationCount} blocking error(s) | ${viewportMetricsSummary}): ${failHeadlines.join('; ')}`;
 
       const visualSmartReport = await parseSmartErrors({
-        rawOutput: `${layoutAudit.actionableFeedback}\n${diagnosticsText}`,
+        rawOutput: `${combinedAuditFeedback}\n${diagnosticsText}`,
         workspaceDir: context.sandbox.projectRoot,
         sandbox: context.sandbox,
         failedStage: 'visual',
@@ -776,11 +873,24 @@ export class VisualReviewerAgent implements AgentStepHandler {
           ? 'frontend_dev'
           : undefined;
 
+      const blockingViolations = layoutAudit.violations.filter((v) => v.severity === 'error');
+      const hasFailedLocalRequest = auditSnapshots.some((s) => s.failedLocalRequests.length > 0);
+      const cssOnlyEligible =
+        completenessAudit.passed &&
+        blockingViolations.length > 0 &&
+        !hasFailedLocalRequest &&
+        runtimeHealth.pageErrorCount === 0 &&
+        runtimeHealth.consoleErrorCount === 0 &&
+        blockingViolations.every((v) => CSS_ONLY_LAYOUT_CATEGORIES.has(v.category));
+      const retryScopeHint: RetryScope = cssOnlyEligible ? 'css_only' : 'all';
+
       return {
         decision: 'retry',
         ...(visualRetryTarget !== undefined ? { retryTargetNodeId: visualRetryTarget } : {}),
-        errorFingerprint: normalizeErrorFingerprint(layoutAudit.actionableFeedback),
+        errorFingerprint: normalizeErrorFingerprint(combinedAuditFeedback),
         smartDiagnostics: visualSmartReport.diagnostics,
+        runtimeHealth,
+        retryScopeHint,
         summary: failSummary,
         stepStatus: 'retry',
       };
@@ -996,6 +1106,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       return {
         decision: 'next',
         ...(hasDevOpsNode ? { nextNodeId: 'devops_release' } : {}),
+        runtimeHealth,
         summary,
         stepStatus: 'completed',
       };
@@ -1006,6 +1117,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       return {
         decision: 'pause',
         projectStatusUpdate: 'paused',
+        runtimeHealth,
         summary,
         stepStatus: 'paused',
       };
@@ -1035,6 +1147,7 @@ export class VisualReviewerAgent implements AgentStepHandler {
       ...(stage2RetryTarget !== undefined ? { retryTargetNodeId: stage2RetryTarget } : {}),
       errorFingerprint: normalizeErrorFingerprint(reportIssuesLines.join('; ') || summary),
       smartDiagnostics: stage2SmartReport.diagnostics,
+      runtimeHealth,
       summary,
       stepStatus: 'retry',
     };

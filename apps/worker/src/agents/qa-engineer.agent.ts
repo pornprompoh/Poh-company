@@ -19,6 +19,14 @@ import {
   normalizeErrorFingerprint,
   summarizeCommandFailure,
 } from './self-heal-helper.js';
+import { runDevSelfCheck } from '../verification/dev-self-check.js';
+import {
+  buildNativeStackCommands,
+  filterWorkspaceCodeFiles,
+  loadWorkspaceStackProfile,
+  probeAvailablePythonCommand,
+  validateStackCompliance,
+} from '../verification/stack-adapter.js';
 import {
   assertAgentToolAllowed,
   isRecord,
@@ -394,11 +402,15 @@ export class QaEngineerAgent implements AgentStepHandler {
     ]);
     const scripts = await readPackageScripts(context);
     const healthPath = extractHealthPath(mdContext['BACKEND_HANDOFF.md']);
+    const stackProfile = await loadWorkspaceStackProfile(context.sandbox, context.project.prompt);
+    const cleanWorkspaceFiles = filterWorkspaceCodeFiles(await context.sandbox.listFiles());
+    const driftResult = validateStackCompliance(stackProfile, cleanWorkspaceFiles);
 
     const gates: GateOutcome[] = [];
     const rawLogs: string[] = [];
     const failureExcerpts: string[] = [];
     let buildFailed = false;
+    let stackDriftFailed = false;
     let testFailed = false;
     let devServerFailed = false;
     let contractHttpFailed = false;
@@ -408,10 +420,38 @@ export class QaEngineerAgent implements AgentStepHandler {
     let getRootStatus: number | null = null;
     let getHealthStatus: number | null = null;
 
+    if (!driftResult.ok && driftResult.message !== undefined) {
+      stackDriftFailed = true;
+      buildFailed = true;
+      rawLogs.push(`[GATE 0: STACK COMPLIANCE] FAIL — ${driftResult.message}`);
+      failureExcerpts.push(`### Stack Compliance Failure\n${driftResult.message}`);
+      gates.push({
+        name: 'Build',
+        status: 'fail',
+        detail: driftResult.message,
+      });
+    }
+
+    const pythonCmd =
+      stackProfile.requestedStack === 'python'
+        ? await probeAvailablePythonCommand(context.terminalWhitelist)
+        : null;
+    const requirementsText = (await context.sandbox.exists('requirements.txt'))
+      ? await context.sandbox.readFile('requirements.txt').catch(() => undefined)
+      : undefined;
+    const nativeCommands = buildNativeStackCommands({
+      profile: stackProfile,
+      workspaceFiles: cleanWorkspaceFiles,
+      ...(pythonCmd !== null ? { pythonCmd } : {}),
+      ...(requirementsText !== undefined ? { requirementsText } : {}),
+    });
+
     // ------------------------------------------------------------------------
     // Gate 1: Build Verification (terminal_whitelist)
     // ------------------------------------------------------------------------
-    if (scripts.build !== undefined) {
+    if (stackDriftFailed) {
+      // Build gate already failed with STACK_DRIFT above; do not mask with Node fallback.
+    } else if (scripts.build !== undefined) {
       try {
         const res = await runScriptViaWhitelist(context, 'build', scripts.build);
         rawLogs.push(
@@ -437,6 +477,69 @@ export class QaEngineerAgent implements AgentStepHandler {
         failureExcerpts.push(`### Build Error\n\`\`\`\n${reason}\n\`\`\``);
         gates.push({ name: 'Build', status: 'fail', detail: reason.slice(0, 300) });
       }
+    } else if (
+      stackProfile.requestedStack === 'python' &&
+      nativeCommands.pythonSyntaxFiles.length > 0 &&
+      pythonCmd !== null
+    ) {
+      try {
+        const res = await context.terminalWhitelist.runCommand({
+          command: pythonCmd.command,
+          args: [
+            ...pythonCmd.prefixArgs,
+            '-m',
+            'py_compile',
+            ...nativeCommands.pythonSyntaxFiles.slice(0, 20),
+          ],
+        });
+        rawLogs.push(
+          `[GATE 1: PYTHON PY_COMPILE] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+        );
+        if (res.exitCode === 0 && !res.timedOut) {
+          gates.push({
+            name: 'Build',
+            status: 'pass',
+            detail: `py_compile passed (${nativeCommands.pythonSyntaxFiles.length} file(s), ${res.durationMs}ms)`,
+          });
+        } else {
+          buildFailed = true;
+          const fullExcerpt = summarizeCommandFailure(res, 1_200);
+          failureExcerpts.push(`### Python Syntax Failure\n\`\`\`\n${fullExcerpt}\n\`\`\``);
+          gates.push({
+            name: 'Build',
+            status: 'fail',
+            detail: `py_compile exit ${String(res.exitCode)}: ${(res.stderr || res.stdout).trim().slice(0, 280)}`,
+          });
+        }
+      } catch (error: unknown) {
+        buildFailed = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        gates.push({ name: 'Build', status: 'fail', detail: reason.slice(0, 300) });
+      }
+    } else if (
+      cleanWorkspaceFiles.some((f) => /\.(?:mjs|cjs|js|ts|tsx|jsx|html|htm|py|go)$/i.test(f))
+    ) {
+      // Fallback syntax/static build verification when package.json lacks scripts.build
+      const fallbackCheck = await runDevSelfCheck(context.sandbox, {
+        roleKey: 'qa_engineer',
+        projectPrompt: context.project.prompt,
+        stackProfile,
+      });
+      if (fallbackCheck.passed) {
+        gates.push({
+          name: 'Build',
+          status: 'pass',
+          detail: `Static syntax/build check passed (${fallbackCheck.checkedFiles.length} file(s); no scripts.build)`,
+        });
+      } else {
+        buildFailed = true;
+        failureExcerpts.push(`### Fallback Syntax/Build Failure\n${fallbackCheck.formattedFeedback}`);
+        gates.push({
+          name: 'Build',
+          status: 'fail',
+          detail: fallbackCheck.formattedFeedback.slice(0, 300),
+        });
+      }
     } else {
       gates.push({ name: 'Build', status: 'skipped', detail: 'No scripts.build in package.json' });
     }
@@ -445,7 +548,7 @@ export class QaEngineerAgent implements AgentStepHandler {
     // Gate 2: Unit / API Test Verification (terminal_whitelist)
     // ------------------------------------------------------------------------
     let effectiveTestScript = scripts.test;
-    if (effectiveTestScript === undefined) {
+    if (effectiveTestScript === undefined && stackProfile.requestedStack !== 'python') {
       for (const fallbackTestFile of ['server.test.mjs', 'src/server.test.mjs', 'server.test.js']) {
         if (await context.sandbox.exists(fallbackTestFile)) {
           effectiveTestScript = `node --test ${fallbackTestFile}`;
@@ -480,21 +583,65 @@ export class QaEngineerAgent implements AgentStepHandler {
         failureExcerpts.push(`### Test Error\n\`\`\`\n${reason}\n\`\`\``);
         gates.push({ name: 'Test', status: 'fail', detail: reason.slice(0, 300) });
       }
+    } else if (nativeCommands.testCommands.length > 0 && !stackDriftFailed) {
+      const nativeTest = nativeCommands.testCommands[0]!;
+      try {
+        const res = await context.terminalWhitelist.runCommand({
+          command: nativeTest.command,
+          args: nativeTest.args,
+        });
+        rawLogs.push(
+          `[GATE 2: ${nativeTest.label.toUpperCase()}] exit=${String(res.exitCode)} duration=${res.durationMs}ms\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+        );
+        if (res.exitCode === 0 && !res.timedOut) {
+          gates.push({
+            name: 'Test',
+            status: 'pass',
+            detail: `${nativeTest.label} passed (${res.durationMs}ms)`,
+          });
+        } else {
+          testFailed = true;
+          const fullExcerpt = summarizeCommandFailure(res, 1_200);
+          failureExcerpts.push(`### ${nativeTest.label} Failure\n\`\`\`\n${fullExcerpt}\n\`\`\``);
+          gates.push({
+            name: 'Test',
+            status: 'fail',
+            detail: `${nativeTest.label} exit ${String(res.exitCode)}: ${(res.stderr || res.stdout).trim().slice(0, 280)}`,
+          });
+        }
+      } catch (error: unknown) {
+        testFailed = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        gates.push({ name: 'Test', status: 'fail', detail: reason.slice(0, 300) });
+      }
     } else {
-      gates.push({ name: 'Test', status: 'skipped', detail: 'No scripts.test in package.json' });
+      gates.push({
+        name: 'Test',
+        status: 'skipped',
+        detail:
+          stackProfile.requestedStack === 'static-web'
+            ? 'Static web frontend (no backend tests)'
+            : 'No scripts.test in package.json',
+      });
     }
 
     // ------------------------------------------------------------------------
     // Gate 3: Managed Dev Server & HTTP Probe (process_manager + Auto-Kill)
     // ------------------------------------------------------------------------
     let startCommand = resolveStartCommand(scripts);
-    if (startCommand === null) {
+    if (startCommand === null && stackProfile.requestedStack !== 'python') {
       for (const fallbackServerFile of ['server.mjs', 'src/server.mjs', 'server.js']) {
         if (await context.sandbox.exists(fallbackServerFile)) {
           startCommand = { command: 'node', args: [fallbackServerFile] };
           break;
         }
       }
+    }
+    if (startCommand === null && nativeCommands.serverStartCommand !== null) {
+      startCommand = {
+        command: nativeCommands.serverStartCommand.command,
+        args: nativeCommands.serverStartCommand.args,
+      };
     }
     if (startCommand !== null) {
       try {
@@ -622,10 +769,13 @@ export class QaEngineerAgent implements AgentStepHandler {
         (filePath) => filePath.toLowerCase() === 'package.json',
       );
       const hasHtmlEntry = workspaceTree.htmlFiles.length > 0;
-      if (!hasPackageJson && !hasHtmlEntry) {
+      const hasNativeSource = workspaceTree.allFiles.some((filePath) =>
+        /\.(?:py|go|mjs|cjs|js|ts|tsx|jsx)$/i.test(filePath),
+      );
+      if (!hasPackageJson && !hasHtmlEntry && !hasNativeSource) {
         workspaceIntegrityFailed = true;
         const emptyDetail =
-          'All QA gates were skipped and no package.json or HTML entry file exists in workspace (refusing to pass an empty/unbuilt project).';
+          'All QA gates were skipped and no package.json, source code, or HTML entry file exists in workspace (refusing to pass an empty/unbuilt project).';
         gates.push({
           name: 'Workspace Integrity',
           status: 'fail',
@@ -649,13 +799,15 @@ export class QaEngineerAgent implements AgentStepHandler {
     let smartErrorReport: SmartErrorReport | null = null;
     if (!overallPassed) {
       const apiContractForRouting = loadedApiContract ?? (await loadApiContract(context.sandbox));
-      const failedStage: FailedStage = contractHttpFailed
-        ? 'contract_http'
-        : devServerFailed
-          ? 'dev_server'
-          : testFailed
-            ? 'test'
-            : 'build';
+      const failedStage: FailedStage = stackDriftFailed
+        ? 'build'
+        : contractHttpFailed
+          ? 'contract_http'
+          : devServerFailed
+            ? 'dev_server'
+            : testFailed
+              ? 'test'
+              : 'build';
       smartErrorReport = await parseSmartErrors({
         rawOutput: combinedFailureText.length > 0 ? combinedFailureText : rawLogs.join('\n\n'),
         workspaceDir: context.sandbox.projectRoot,
@@ -690,7 +842,9 @@ export class QaEngineerAgent implements AgentStepHandler {
 
     const retryTargetNodeId = overallPassed
       ? undefined
-      : workspaceIntegrityFailed
+      : stackDriftFailed && availableNodeIds.has('backend_dev')
+        ? 'backend_dev'
+        : workspaceIntegrityFailed
         ? missingSpec && availableNodeIds.has('ceo_manager')
           ? 'ceo_manager'
           : availableNodeIds.has('frontend_dev')
@@ -795,6 +949,15 @@ export class QaEngineerAgent implements AgentStepHandler {
     );
 
     if (overallPassed) {
+      if (!stackProfile.hasUi) {
+        const hasDevOps = availableNodeIds.has('devops_release');
+        return {
+          decision: 'next',
+          ...(hasDevOps ? { nextNodeId: 'devops_release' } : {}),
+          summary: `QA passed all gates (${gates.map((g) => `${g.name}:${g.status}`).join(', ')}); skipped Visual Reviewer (non-UI / CLI / API-only stack).`,
+          stepStatus: 'completed',
+        };
+      }
       const hasVisualReviewer = context.company.workflow_graph.nodes.some(
         (node) => node.id === 'visual_reviewer',
       );

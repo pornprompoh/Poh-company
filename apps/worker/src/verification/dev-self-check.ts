@@ -12,12 +12,18 @@ import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import { verifyApiContractStatic } from './contract-verifier.js';
 import { runDomSyncAndBuildCheck } from './dom-sync-check.js';
 import { runHtmlAssetCheck } from './html-asset-check.js';
+import {
+  loadWorkspaceStackProfile,
+  validateStackCompliance,
+  type StackProfile,
+} from './stack-adapter.js';
 
 const execFileAsync = promisify(execFile);
 
 const NODE_SYNTAX_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
 const IMPORT_SCAN_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx']);
 const NODE_CHECK_TIMEOUT_MS = 5_000;
+const PYTHON_CHECK_TIMEOUT_MS = 8_000;
 const TSC_CHECK_TIMEOUT_MS = 25_000;
 const MAX_TSC_ERRORS = 10;
 const MAX_FEEDBACK_CHARS = 2_200;
@@ -31,7 +37,8 @@ export type SelfCheckCategory =
   | 'missing_asset'
   | 'dom_sync'
   | 'build_script'
-  | 'css';
+  | 'css'
+  | 'stack_drift';
 
 export interface SelfCheckIssue {
   readonly category: SelfCheckCategory;
@@ -52,6 +59,8 @@ export interface SelfCheckResult {
 export interface RunDevSelfCheckOptions {
   readonly touchedFiles?: readonly string[];
   readonly roleKey?: string;
+  readonly projectPrompt?: string;
+  readonly stackProfile?: StackProfile;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -184,6 +193,106 @@ function parseNodeCheckError(
     ...(lineNum !== undefined && Number.isFinite(lineNum) ? { line: lineNum } : {}),
     message: errorLine.trim().slice(0, 240),
   };
+}
+
+function parsePythonCompileError(
+  stderr: string,
+  relPath: string,
+): { readonly line?: number; readonly message: string } {
+  const cleaned = stderr.trim();
+  const lineMatch = /,\s*line\s+(\d+)/i.exec(cleaned) ?? /:(\d+):/.exec(cleaned);
+  const lineNum = lineMatch?.[1] !== undefined ? Number.parseInt(lineMatch[1], 10) : undefined;
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const errorLine =
+    lines.find((l) => /(?:SyntaxError|IndentationError|TabError):/i.test(l)) ??
+    lines[lines.length - 1] ??
+    `Python syntax error in "${relPath}".`;
+
+  return {
+    ...(lineNum !== undefined && Number.isFinite(lineNum) ? { line: lineNum } : {}),
+    message: errorLine.trim().slice(0, 240),
+  };
+}
+
+async function runPythonSyntaxCheck(
+  sandbox: FileSandboxTool,
+  pyFiles: readonly string[],
+  issues: SelfCheckIssue[],
+): Promise<void> {
+  const candidates: ReadonlyArray<{ readonly cmd: string; readonly prefix: readonly string[] }> =
+    process.platform === 'win32'
+      ? [
+          { cmd: 'python', prefix: [] },
+          { cmd: 'py', prefix: ['-3'] },
+          { cmd: 'python3', prefix: [] },
+        ]
+      : [
+          { cmd: 'python3', prefix: [] },
+          { cmd: 'python', prefix: [] },
+        ];
+
+  let activeRunner: { readonly cmd: string; readonly prefix: readonly string[] } | null = null;
+  for (const candidate of candidates) {
+    try {
+      await execFileAsync(candidate.cmd, [...candidate.prefix, '--version'], {
+        cwd: sandbox.projectRoot,
+        timeout: 4_000,
+        windowsHide: true,
+      });
+      activeRunner = candidate;
+      break;
+    } catch {
+      // Try next Python executable candidate
+    }
+  }
+
+  if (activeRunner === null) {
+    return;
+  }
+
+  for (const relPath of pyFiles) {
+    let absPath: string;
+    try {
+      if (!(await sandbox.exists(relPath))) {
+        continue;
+      }
+      absPath = await sandbox.resolveSafePath(relPath);
+    } catch {
+      continue;
+    }
+
+    try {
+      await execFileAsync(
+        activeRunner.cmd,
+        [...activeRunner.prefix, '-m', 'py_compile', absPath],
+        {
+          cwd: sandbox.projectRoot,
+          timeout: PYTHON_CHECK_TIMEOUT_MS,
+          windowsHide: true,
+          maxBuffer: 512 * 1024,
+        },
+      );
+    } catch (error: unknown) {
+      const stderr =
+        typeof error === 'object' &&
+        error !== null &&
+        'stderr' in error &&
+        typeof error.stderr === 'string'
+          ? error.stderr
+          : error instanceof Error
+            ? error.message
+            : String(error);
+
+      const parsed = parsePythonCompileError(stderr, relPath);
+      issues.push({
+        category: 'syntax',
+        file: relPath,
+        ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+        message: parsed.message,
+        suggestion: `Fix Python syntax in "${relPath}"${parsed.line !== undefined ? ` around line ${parsed.line}` : ''}.`,
+      });
+    }
+  }
 }
 
 async function runNodeSyntaxCheck(
@@ -612,6 +721,38 @@ export async function runDevSelfCheck(
   }
 
   await runConditionalTscCheck(sandbox, issues);
+
+  // Python py_compile syntax verification (with Windows `py -3` fallback)
+  const pyFiles = targetFiles.filter((file) => file.toLowerCase().endsWith('.py'));
+  if (pyFiles.length > 0) {
+    await runPythonSyntaxCheck(sandbox, pyFiles, issues);
+  }
+
+  // Stack Drift Guard when backend_dev or full workspace verification runs
+  const checkStackDrift =
+    options.roleKey === undefined ||
+    options.roleKey === 'backend_dev' ||
+    options.roleKey === 'qa_engineer';
+  if (checkStackDrift && (options.stackProfile !== undefined || options.projectPrompt !== undefined)) {
+    const profile =
+      options.stackProfile ??
+      (await loadWorkspaceStackProfile(sandbox, options.projectPrompt ?? ''));
+    if (profile.requestedStack === 'python' || profile.requestedStack === 'go') {
+      const allWorkspaceFiles = await sandbox.listFiles();
+      const drift = validateStackCompliance(profile, allWorkspaceFiles);
+      if (!drift.ok && drift.message !== undefined) {
+        issues.push({
+          category: 'stack_drift',
+          file: profile.requestedStack === 'python' ? 'server.py' : 'main.go',
+          message: drift.message,
+          suggestion:
+            profile.requestedStack === 'python'
+              ? 'Write backend logic in Python (*.py such as app.py/server.py and test_*.py) instead of Node.js.'
+              : 'Write backend logic in Go (*.go / go.mod).',
+        });
+      }
+    }
+  }
 
   const passed = issues.length === 0;
   return {

@@ -24,6 +24,13 @@ export interface ReferencedDomSelector {
   readonly rawCall: string;
 }
 
+export interface ReferencedDomClassSelector {
+  readonly className: string;
+  readonly file: string;
+  readonly line: number;
+  readonly rawCall: string;
+}
+
 const MIN_CSS_CONTENT_CHARS = 40;
 const FRONTEND_EXTENSIONS = new Set(['.js', '.mjs']);
 const HTML_EXTENSIONS = new Set(['.html', '.htm']);
@@ -356,7 +363,7 @@ export function findUnguardedDomChains(
   const issues: DomSyncIssue[] = [];
   const scrubbed = stripJsCommentsPreservingLines(jsSource);
   const unsafeChainRegex =
-    /\bdocument\.(?:getElementById|querySelector)\s*\(\s*(?:[^()]+|\([^()]*\))+\s*\)\s*\.(?:(?:onsubmit|onclick|onchange|oninput|innerHTML)\s*=|addEventListener\s*\()/g;
+    /\bdocument\.(?:getElementById|querySelector)\s*\(\s*(?:'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*\.(?:(?:onsubmit|onclick|onchange|oninput|innerHTML)\s*=|addEventListener\s*\()/g;
 
   let match = unsafeChainRegex.exec(scrubbed);
   while (match !== null) {
@@ -366,11 +373,227 @@ export function findUnguardedDomChains(
       category: 'dom_sync',
       file: fileRelPath,
       line,
-      message: `Unsafe unguarded DOM chain "${snippet}" may throw TypeError (Cannot set properties of null).`,
+      message: `Unsafe unguarded DOM chain "${snippet}" may throw TypeError (Cannot read/set properties of null).`,
       suggestion:
         'Store the element in a variable and guard with `if (el) { ... }` or use optional chaining (`?.`).',
     });
     match = unsafeChainRegex.exec(scrubbed);
+  }
+
+  // Variable-bound unguarded DOM calls within 4 lines:
+  // `const btn = document.querySelector('#x');` followed immediately by `btn.addEventListener(...)` without null guard.
+  const varBindRegex =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*document\.(?:getElementById|querySelector)\s*\(\s*(?:'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*;?/g;
+  const seenVarLines = new Set<string>();
+  const lines = scrubbed.split(/\r?\n/);
+
+  let bindMatch = varBindRegex.exec(scrubbed);
+  while (bindMatch !== null) {
+    const varName = bindMatch[1];
+    if (varName !== undefined) {
+      const declLineIdx = lineAtIndex(scrubbed, bindMatch.index) - 1;
+      const windowLines = lines.slice(declLineIdx + 1, declLineIdx + 5);
+      const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const guardRegex = new RegExp(
+        `\\bif\\s*\\([^)]*\\b${escapedVar}\\b|\\b${escapedVar}\\s*\\?\\.|\\b${escapedVar}\\s*(?:&&|\\|\\|)|!\\s*${escapedVar}\\b`,
+      );
+      const unsafeCallRegex = new RegExp(
+        `\\b${escapedVar}\\.(?:addEventListener\\s*\\(|(?:onsubmit|onclick|onchange|oninput|innerHTML)\\s*=)`,
+      );
+
+      let guarded = false;
+      for (let offset = 0; offset < windowLines.length; offset += 1) {
+        const candidateLine = windowLines[offset] ?? '';
+        if (guardRegex.test(candidateLine)) {
+          guarded = true;
+          break;
+        }
+        if (unsafeCallRegex.test(candidateLine)) {
+          const absLine = lineOffset + declLineIdx + offset + 2;
+          const dedupKey = `${fileRelPath}:${absLine}:${varName}`;
+          if (!seenVarLines.has(dedupKey)) {
+            seenVarLines.add(dedupKey);
+            issues.push({
+              category: 'dom_sync',
+              file: fileRelPath,
+              line: absLine,
+              message: `Unguarded DOM access "${varName}.addEventListener/assignment" without null check after query.`,
+              suggestion: `Wrap in \`if (${varName}) { ... }\` or use \`${varName}?.addEventListener(...)\`.`,
+            });
+          }
+          break;
+        }
+      }
+    }
+    bindMatch = varBindRegex.exec(scrubbed);
+  }
+
+  return issues;
+}
+
+/**
+ * Extracts static HTML `class="..."` / `class='...'` class tokens.
+ */
+export function extractHtmlClasses(htmlSource: string): Set<string> {
+  const classes = new Set<string>();
+  const cleanHtml = stripHtmlCommentsPreservingLines(htmlSource);
+  const classAttrRegex = /(?:^|[\s<])class\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+
+  let match = classAttrRegex.exec(cleanHtml);
+  while (match !== null) {
+    const rawList = match[1] ?? match[2] ?? '';
+    for (const token of rawList.split(/\s+/)) {
+      const cleaned = token.trim();
+      if (cleaned.length > 0) {
+        classes.add(cleaned);
+      }
+    }
+    match = classAttrRegex.exec(cleanHtml);
+  }
+  return classes;
+}
+
+/**
+ * Extracts CSS classes created or toggled dynamically inside frontend JS.
+ */
+export function extractDynamicJsClasses(jsSource: string): Set<string> {
+  const classes = new Set<string>();
+  const scrubbed = stripJsCommentsPreservingLines(jsSource);
+
+  const classListRegex = /\.classList\.(?:add|toggle|remove|replace|contains)\s*\(([^)]+)\)/g;
+  let listMatch = classListRegex.exec(scrubbed);
+  while (listMatch !== null) {
+    const argsText = listMatch[1] ?? '';
+    for (const strMatch of argsText.matchAll(/['"]([A-Za-z_][A-Za-z0-9_-]*)['"]/g)) {
+      if (strMatch[1]) classes.add(strMatch[1]);
+    }
+    listMatch = classListRegex.exec(scrubbed);
+  }
+
+  const classNameAssignRegex = /\.className\s*=\s*['"]([^'"]+)['"]/g;
+  let nameMatch = classNameAssignRegex.exec(scrubbed);
+  while (nameMatch !== null) {
+    for (const token of (nameMatch[1] ?? '').split(/\s+/)) {
+      if (token.trim().length > 0) classes.add(token.trim());
+    }
+    nameMatch = classNameAssignRegex.exec(scrubbed);
+  }
+
+  const templateClassRegex = /(?:[\s<])class\s*=\s*(?:\\?["'])([^"'\\]+)(?:\\?["'])/gi;
+  let tplMatch = templateClassRegex.exec(scrubbed);
+  while (tplMatch !== null) {
+    for (const token of (tplMatch[1] ?? '').split(/\s+/)) {
+      const clean = token.replace(/\$\{[^}]+\}/g, '').trim();
+      if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(clean)) {
+        classes.add(clean);
+      }
+    }
+    tplMatch = templateClassRegex.exec(scrubbed);
+  }
+
+  return classes;
+}
+
+/**
+ * Extracts `document.querySelector('.className')` and `querySelectorAll('.className')` simple class queries.
+ */
+export function extractDomClassQueries(
+  jsSource: string,
+  fileRelPath: string,
+  lineOffset = 0,
+): ReferencedDomClassSelector[] {
+  const refs: ReferencedDomClassSelector[] = [];
+  const scrubbed = stripJsCommentsPreservingLines(jsSource);
+  const classQueryRegex =
+    /\bdocument\.querySelector(?:All)?\s*\(\s*['"]\.([A-Za-z_][A-Za-z0-9_-]*)['"]\s*\)/g;
+
+  let match = classQueryRegex.exec(scrubbed);
+  while (match !== null) {
+    if (match[1]) {
+      refs.push({
+        className: match[1],
+        file: fileRelPath,
+        line: lineOffset + lineAtIndex(scrubbed, match.index),
+        rawCall: match[0],
+      });
+    }
+    match = classQueryRegex.exec(scrubbed);
+  }
+
+  return refs;
+}
+
+export function findMissingDomClasses(
+  queries: readonly ReferencedDomClassSelector[],
+  knownClasses: ReadonlySet<string>,
+): DomSyncIssue[] {
+  const issues: DomSyncIssue[] = [];
+  const seen = new Set<string>();
+
+  for (const query of queries) {
+    if (knownClasses.has(query.className)) {
+      continue;
+    }
+    const dedupKey = `${query.file}:${query.className}`;
+    if (seen.has(dedupKey)) {
+      continue;
+    }
+    seen.add(dedupKey);
+    issues.push({
+      category: 'dom_sync',
+      file: query.file,
+      line: query.line,
+      message:
+        `DOM selector ".${query.className}" (${query.rawCall}) does not exist in any HTML class="..." attribute or dynamic JS class definition.`,
+      suggestion:
+        `Add class="${query.className}" to HTML or update ${query.file} line ${query.line} to match an existing class.`,
+    });
+  }
+
+  return issues;
+}
+
+/**
+ * Detects local `<script src="...">` inside `<head>` missing `defer`, `async`, or `type="module"`,
+ * which runs before body DOM elements exist and triggers null `addEventListener` crashes.
+ */
+export function findBlockingHeadScripts(
+  htmlSource: string,
+  fileRelPath: string,
+): DomSyncIssue[] {
+  const issues: DomSyncIssue[] = [];
+  const cleanHtml = stripHtmlCommentsPreservingLines(htmlSource);
+  const headMatch = /<head\b[^>]*>([\s\S]*?)<\/head>/i.exec(cleanHtml);
+  if (headMatch === null || headMatch[1] === undefined) {
+    return issues;
+  }
+
+  const headContent = headMatch[1];
+  const headStartOffset = cleanHtml.indexOf(headContent, headMatch.index);
+  const scriptRegex = /<script\b([^>]*)>/gi;
+  let match = scriptRegex.exec(headContent);
+
+  while (match !== null) {
+    const attrs = match[1] ?? '';
+    const srcAttr = extractAttr(attrs, 'src');
+    if (srcAttr !== null && !isExternalOrIgnoredRef(srcAttr)) {
+      const hasDefer = /\bdefer\b/i.test(attrs);
+      const hasAsync = /\basync\b/i.test(attrs);
+      const typeAttr = (extractAttr(attrs, 'type') ?? '').toLowerCase();
+      const isModule = typeAttr === 'module';
+
+      if (!hasDefer && !hasAsync && !isModule) {
+        const line = lineAtIndex(cleanHtml, headStartOffset + match.index);
+        issues.push({
+          category: 'dom_sync',
+          file: fileRelPath,
+          line,
+          message: `Render-blocking <script src="${srcAttr}"> in <head> lacks \`defer\` or \`type="module"\` (may run before DOM elements mount).`,
+          suggestion: `Add \`defer\` to <script src="${srcAttr}" defer> or move the script tag before </body>.`,
+        });
+      }
+    }
+    match = scriptRegex.exec(headContent);
   }
 
   return issues;
@@ -571,6 +794,7 @@ export async function runDomSyncAndBuildCheck(
 
   const htmlFilesWithContent = new Map<string, string>();
   const allHtmlIds = new Set<string>();
+  const allHtmlClasses = new Set<string>();
   const inlineScriptBlocks: Array<{ readonly file: string; readonly code: string; readonly lineOffset: number }> = [];
 
   for (const htmlPath of htmlPaths) {
@@ -584,6 +808,10 @@ export async function runDomSyncAndBuildCheck(
     for (const id of extractHtmlIds(content)) {
       allHtmlIds.add(id);
     }
+    for (const cls of extractHtmlClasses(content)) {
+      allHtmlClasses.add(cls);
+    }
+    issues.push(...findBlockingHeadScripts(content, htmlPath));
 
     const cleanHtml = stripHtmlCommentsPreservingLines(content);
     const inlineScriptRegex = /<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
@@ -633,18 +861,25 @@ export async function runDomSyncAndBuildCheck(
   }
 
   const knownIds = new Set<string>(allHtmlIds);
+  const knownClasses = new Set<string>(allHtmlClasses);
   for (const src of frontendJsSources) {
     for (const dynId of extractDynamicJsIds(src.code)) {
       knownIds.add(dynId);
     }
+    for (const dynCls of extractDynamicJsClasses(src.code)) {
+      knownClasses.add(dynCls);
+    }
   }
 
   const allQueries: ReferencedDomSelector[] = [];
+  const allClassQueries: ReferencedDomClassSelector[] = [];
   for (const src of frontendJsSources) {
     allQueries.push(...extractDomIdQueries(src.code, src.file, src.lineOffset));
+    allClassQueries.push(...extractDomClassQueries(src.code, src.file, src.lineOffset));
     issues.push(...findUnguardedDomChains(src.code, src.file, src.lineOffset));
   }
 
   issues.push(...findMissingDomIds(allQueries, knownIds));
+  issues.push(...findMissingDomClasses(allClassQueries, knownClasses));
   return issues;
 }

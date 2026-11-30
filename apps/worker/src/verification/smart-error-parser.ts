@@ -81,10 +81,16 @@ function normalizeWorkspaceFile(rawPath: string | undefined, workspaceDir: strin
     cleaned = cleaned.slice(1);
   }
 
+  const rawWorkspace = toPosix(workspaceDir).replace(/\/+$/, '');
   const normalizedWorkspace = toPosix(path.resolve(workspaceDir)).replace(/\/+$/, '');
   const normalizedCandidate = toPosix(cleaned);
 
   if (
+    rawWorkspace.length > 0 &&
+    normalizedCandidate.toLowerCase().startsWith(`${rawWorkspace.toLowerCase()}/`)
+  ) {
+    cleaned = normalizedCandidate.slice(rawWorkspace.length + 1);
+  } else if (
     normalizedWorkspace.length > 0 &&
     normalizedCandidate.toLowerCase().startsWith(`${normalizedWorkspace.toLowerCase()}/`)
   ) {
@@ -142,6 +148,9 @@ function isServerLikePath(filePath: string, apiContract?: ApiContract | null): b
   if (apiContract?.serverEntry !== undefined && lower === apiContract.serverEntry.toLowerCase()) {
     return true;
   }
+  if (lower.endsWith('.py') || lower.endsWith('.go')) {
+    return true;
+  }
   if (
     /(?:^|\/)(?:server|api|routes|route|backend|db|database|controller|middleware)(?:\/|\.)/i.test(
       lower,
@@ -149,7 +158,7 @@ function isServerLikePath(filePath: string, apiContract?: ApiContract | null): b
   ) {
     return true;
   }
-  if (/\.test\.(?:mjs|cjs|js)$/i.test(lower) && !lower.includes('public/') && !lower.includes('src/components/')) {
+  if (/\.test\.(?:mjs|cjs|js|py)$/i.test(lower) && !lower.includes('public/') && !lower.includes('src/components/')) {
     return true;
   }
   return false;
@@ -358,6 +367,97 @@ function extractRawDiagnostics(
       continue;
     }
 
+    // 5c. Multi-Stack Drift error
+    if (/STACK_DRIFT:/i.test(line)) {
+      diagnostics.push({
+        category: 'build_script',
+        message: line.replace(/^[-*]\s*/, '').slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5d. Browser Uncaught pageerror with file:line stack location
+    const pageErrLocMatch =
+      /Uncaught pageerror(?:\s*\(\d+px\))?\s+at\s+(?:https?:\/\/[^/\s]+\/)?([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?:\s*(.+)$/i.exec(
+        line,
+      );
+    if (
+      pageErrLocMatch !== null &&
+      pageErrLocMatch[1] !== undefined &&
+      pageErrLocMatch[2] !== undefined &&
+      pageErrLocMatch[4] !== undefined
+    ) {
+      const file = normalizeWorkspaceFile(pageErrLocMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(pageErrLocMatch[2], 10);
+      const colNum =
+        pageErrLocMatch[3] !== undefined ? Number.parseInt(pageErrLocMatch[3], 10) : Number.NaN;
+      const errMsg = pageErrLocMatch[4].trim();
+      diagnostics.push({
+        category: /TypeError|ReferenceError|Cannot read properties|is null/i.test(errMsg)
+          ? 'type_error'
+          : 'runtime',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: `Uncaught pageerror: ${errMsg}`.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5e. Python Traceback frame: File "path/file.py", line 42, in func
+    const pyTraceMatch =
+      /File\s+["']([^"']+\.py)["']\s*,\s*line\s+(\d+)(?:,\s*in\s+([^\s]+))?/i.exec(line);
+    if (pyTraceMatch !== null && pyTraceMatch[1] !== undefined && pyTraceMatch[2] !== undefined) {
+      const file = normalizeWorkspaceFile(pyTraceMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(pyTraceMatch[2], 10);
+      const lookahead = [lines[i + 1] ?? '', lines[i + 2] ?? '', lines[i + 3] ?? '']
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      const pyErrorLine =
+        lookahead.find((l) =>
+          /^(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError|TypeError|ValueError|KeyError|AttributeError|AssertionError|RuntimeError|OSError):/i.test(
+            l,
+          ),
+        ) ??
+        lookahead[lookahead.length - 1] ??
+        `Python runtime failure at line ${pyTraceMatch[2]}`;
+      const category: ErrorCategory =
+        /^(?:SyntaxError|IndentationError|TabError):/i.test(pyErrorLine)
+          ? 'syntax'
+          : /^(?:ImportError|ModuleNotFoundError):/i.test(pyErrorLine)
+            ? 'missing_module'
+            : /^AssertionError:/i.test(pyErrorLine)
+              ? 'test_assertion'
+              : /^TypeError:/i.test(pyErrorLine)
+                ? 'type_error'
+                : 'runtime';
+      diagnostics.push({
+        category,
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(pyTraceMatch[3] !== undefined ? { symbol: pyTraceMatch[3] } : {}),
+        message: pyErrorLine.slice(0, 220),
+      });
+      continue;
+    }
+
+    // 5f. Go compiler / runtime errors: ./main.go:14:5: undefined: foo
+    const goErrMatch =
+      /^\.?\/?([A-Za-z0-9_./-]+\.go):(\d+)(?::(\d+))?:\s*(.+)$/.exec(line);
+    if (goErrMatch !== null && goErrMatch[1] !== undefined && goErrMatch[2] !== undefined && goErrMatch[4] !== undefined) {
+      const file = normalizeWorkspaceFile(goErrMatch[1], workspaceDir);
+      const lineNum = Number.parseInt(goErrMatch[2], 10);
+      const colNum = goErrMatch[3] !== undefined ? Number.parseInt(goErrMatch[3], 10) : Number.NaN;
+      diagnostics.push({
+        category: /syntax error/i.test(goErrMatch[4]) ? 'syntax' : 'type_error',
+        ...(file !== undefined ? { file } : {}),
+        ...(Number.isFinite(lineNum) ? { line: lineNum } : {}),
+        ...(Number.isFinite(colNum) ? { column: colNum } : {}),
+        message: goErrMatch[4].trim().slice(0, 220),
+      });
+      continue;
+    }
+
     // 6. Visual / CSS / DOM layout violations
     if (
       failedStage === 'visual' ||
@@ -374,16 +474,22 @@ function extractRawDiagnostics(
       }
     }
 
-    // 7. Node SyntaxError / ReferenceError / TypeError + lookback for file:line
-    const jsErrMatch = /^(SyntaxError|TypeError|ReferenceError|RangeError|Error):\s*(.+)$/.exec(line);
+    // 7. Node / Browser SyntaxError / ReferenceError / TypeError + multi-frame stack trace lookahead
+    const jsErrMatch =
+      /^(?:Uncaught\s+)?(SyntaxError|TypeError|ReferenceError|RangeError|Error):\s*(.+)$/.exec(line);
     if (jsErrMatch !== null && jsErrMatch[1] !== undefined && jsErrMatch[2] !== undefined) {
       const errType = jsErrMatch[1];
-      const prevLine = lines[i - 1]?.trim() ?? '';
-      const prevLine2 = lines[i - 2]?.trim() ?? '';
-      const nextLine = lines[i + 1]?.trim() ?? '';
+      const lookWindow = [
+        lines[i - 1]?.trim() ?? '',
+        lines[i - 2]?.trim() ?? '',
+        lines[i + 1]?.trim() ?? '',
+        lines[i + 2]?.trim() ?? '',
+        lines[i + 3]?.trim() ?? '',
+        lines[i + 4]?.trim() ?? '',
+      ].join('\n');
       const locMatch =
-        /([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/.exec(
-          `${prevLine}\n${prevLine2}\n${nextLine}`,
+        /(?:https?:\/\/[^/\s]+\/)?([A-Za-z0-9_./-]+\.(?:mjs|cjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?/.exec(
+          lookWindow,
         );
       const file = normalizeWorkspaceFile(locMatch?.[1], workspaceDir);
       const lineNum = locMatch?.[2] !== undefined ? Number.parseInt(locMatch[2], 10) : Number.NaN;
@@ -488,6 +594,13 @@ export function determineTargetRole(params: {
         assetName !== undefined
           ? `Local static asset "${assetName}" returned 404 or is missing from workspace (missing_asset).`
           : 'Local static asset 404 or missing file reference detected (missing_asset).',
+    };
+  }
+
+  if (/STACK_DRIFT:/i.test(cleanedText)) {
+    return {
+      targetRole: 'backend_dev',
+      targetReason: 'Requested backend stack/language mismatch (STACK_DRIFT); routed to backend_dev.',
     };
   }
 
@@ -651,26 +764,33 @@ export async function parseSmartErrors(input: SmartErrorInput): Promise<SmartErr
   let excerptCount = 0;
 
   for (const diag of base.diagnostics) {
-    if (
-      excerptCount < 2 &&
-      diag.file !== undefined &&
-      diag.line !== undefined &&
-      (await input.sandbox.exists(diag.file))
-    ) {
-      try {
-        const range = await readFileRangeInSandbox(input.sandbox, {
-          path: diag.file,
-          startLine: Math.max(1, diag.line - EXCERPT_RADIUS_LINES),
-          endLine: diag.line + EXCERPT_RADIUS_LINES,
-        });
-        enriched.push({
-          ...diag,
-          excerpt: range.content.slice(0, 320),
-        });
-        excerptCount += 1;
-        continue;
-      } catch {
-        // Ignore unreadable file excerpt
+    if (excerptCount < 2 && diag.file !== undefined && diag.line !== undefined) {
+      let resolvedFile: string | undefined;
+      if (await input.sandbox.exists(diag.file)) {
+        resolvedFile = diag.file;
+      } else if (
+        !diag.file.startsWith('public/') &&
+        (await input.sandbox.exists(`public/${diag.file}`))
+      ) {
+        resolvedFile = `public/${diag.file}`;
+      }
+      if (resolvedFile !== undefined) {
+        try {
+          const range = await readFileRangeInSandbox(input.sandbox, {
+            path: resolvedFile,
+            startLine: Math.max(1, diag.line - EXCERPT_RADIUS_LINES),
+            endLine: diag.line + EXCERPT_RADIUS_LINES,
+          });
+          enriched.push({
+            ...diag,
+            file: resolvedFile,
+            excerpt: range.content.slice(0, 320),
+          });
+          excerptCount += 1;
+          continue;
+        } catch {
+          // Ignore unreadable file excerpt
+        }
       }
     }
     enriched.push(diag);

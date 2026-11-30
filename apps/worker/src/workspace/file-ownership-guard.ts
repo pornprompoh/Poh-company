@@ -1,6 +1,12 @@
 import path from 'node:path';
 import { resolveArtifactWriteRelativePath } from './artifact-paths.js';
 
+export type RetryScope = 'css_only' | 'backend_only' | 'all';
+
+export interface FileOwnershipCheckOptions {
+  readonly retryScope?: RetryScope;
+}
+
 export interface FileOwnershipCheckResult {
   readonly allowed: boolean;
   readonly roleKey: string;
@@ -53,6 +59,27 @@ const FRONTEND_UI_PREFIXES: readonly string[] = [
 
 const SERVER_ENTRY_BASENAME_REGEX = /^server\.(?:mjs|cjs|js|ts|mts|cts)$/i;
 const TEST_FILE_REGEX = /\.(?:test|spec)\.(?:mjs|cjs|js|ts|mts|cts)$/i;
+const CSS_ONLY_EXTENSION_REGEX = /\.(?:css|scss|sass|less)$/i;
+
+const DEVOPS_ALLOWED_PATTERNS: readonly RegExp[] = [
+  /^readme(?:\.[a-z0-9_-]+)?\.md$/i,
+  /^\.gitignore$/,
+  /^dockerfile(?:\.[a-z0-9_-]+)?$/i,
+  /^docker-compose(?:\.[a-z0-9_-]+)?\.ya?ml$/i,
+  /^\.dockerignore$/,
+  /^\.env\.example$/,
+  /^release[_-]notes(?:\.[a-z0-9_-]+)?\.md$/i,
+  /^changelog(?:\.[a-z0-9_-]+)?\.md$/i,
+  /^requirements\.txt$/i,
+];
+
+function isDevOpsAllowedFile(lowerPath: string): boolean {
+  const base = path.posix.basename(lowerPath);
+  if (lowerPath !== base) {
+    return false;
+  }
+  return DEVOPS_ALLOWED_PATTERNS.some((pattern) => pattern.test(base));
+}
 
 function normalizePosixRelPath(rawPath: string): string {
   const posix = rawPath.replaceAll('\\', '/').trim();
@@ -89,17 +116,20 @@ function isServerEntryFile(lowerPath: string): boolean {
 /**
  * Validates whether an agent role owns write access to a workspace-relative path.
  * Uses resolved `.poh-agents/**` artifact paths first so agent reports remain universally writable.
+ * Supports `retryScope` (`css_only` | `backend_only` | `all`) and strict `devops_release` delivery allowlist.
  */
 export function checkFileWriteOwnership(
   roleKey: string | undefined,
   targetRelPath: string,
+  options: FileOwnershipCheckOptions = {},
 ): FileOwnershipCheckResult {
   const normalizedRole = (roleKey ?? '').trim().toLowerCase();
   const resolvedRel = resolveArtifactWriteRelativePath(targetRelPath);
   const normalizedPath = normalizePosixRelPath(resolvedRel);
   const lowerPath = normalizedPath.toLowerCase();
+  const retryScope = options.retryScope ?? 'all';
 
-  if (normalizedRole.length === 0 || isAgentsArtifactPath(lowerPath)) {
+  if (isAgentsArtifactPath(lowerPath)) {
     return {
       allowed: true,
       roleKey: normalizedRole,
@@ -107,7 +137,47 @@ export function checkFileWriteOwnership(
     };
   }
 
-  if (normalizedRole === 'backend_dev') {
+  if (normalizedRole === 'devops_release') {
+    if (!isDevOpsAllowedFile(lowerPath)) {
+      return {
+        allowed: false,
+        roleKey: normalizedRole,
+        normalizedPath,
+        reason:
+          `FILE_OWNERSHIP_DENIED: role "devops_release" is locked to delivery/ops files only ` +
+          `(README.md, .gitignore, Dockerfile, docker-compose*.yml, .env.example, RELEASE_NOTES.md, requirements.txt, .poh-agents/**); ` +
+          `cannot modify "${normalizedPath}".`,
+      };
+    }
+    return {
+      allowed: true,
+      roleKey: normalizedRole,
+      normalizedPath,
+    };
+  }
+
+  if (retryScope === 'css_only') {
+    if (!CSS_ONLY_EXTENSION_REGEX.test(lowerPath)) {
+      return {
+        allowed: false,
+        roleKey: normalizedRole,
+        normalizedPath,
+        reason:
+          `FILE_OWNERSHIP_DENIED: retryScope "css_only" locks modifications strictly to stylesheet files (*.css/*.scss); ` +
+          `cannot modify "${normalizedPath}".`,
+      };
+    }
+  }
+
+  if (normalizedRole.length === 0 && retryScope === 'all') {
+    return {
+      allowed: true,
+      roleKey: normalizedRole,
+      normalizedPath,
+    };
+  }
+
+  if (normalizedRole === 'backend_dev' || retryScope === 'backend_only') {
     const ext = path.posix.extname(lowerPath);
     if (hasAnyPrefix(lowerPath, BACKEND_DENIED_PREFIXES) || BACKEND_DENIED_EXTENSIONS.has(ext)) {
       return {
@@ -115,7 +185,7 @@ export function checkFileWriteOwnership(
         roleKey: normalizedRole,
         normalizedPath,
         reason:
-          `FILE_OWNERSHIP_DENIED: role "backend_dev" cannot modify frontend/UI asset "${normalizedPath}". ` +
+          `FILE_OWNERSHIP_DENIED: role "${normalizedRole || 'backend_only'}" cannot modify frontend/UI asset "${normalizedPath}". ` +
           `Frontend Dev owns public/**, client/**, frontend/**, src/components/**, src/styles/**, and HTML/CSS/SVG files.`,
       };
     }
@@ -127,14 +197,14 @@ export function checkFileWriteOwnership(
     const isBackendTestFile =
       TEST_FILE_REGEX.test(lowerPath) && !hasAnyPrefix(lowerPath, FRONTEND_UI_PREFIXES);
 
-    if (isDeniedPrefix || isServerFile || isBackendTestFile) {
+    if (isDeniedPrefix || isServerFile || isBackendTestFile || lowerPath.endsWith('.py') || lowerPath.endsWith('.go')) {
       return {
         allowed: false,
         roleKey: normalizedRole,
         normalizedPath,
         reason:
           `FILE_OWNERSHIP_DENIED: role "frontend_dev" cannot modify backend/server/test file "${normalizedPath}". ` +
-          `Backend Dev / QA own server.*, src/server/**, backend/**, routes/**, api/**, and test suites.`,
+          `Backend Dev / QA own server.*, *.py, *.go, src/server/**, backend/**, routes/**, api/**, and test suites.`,
       };
     }
   }
@@ -152,8 +222,9 @@ export function checkFileWriteOwnership(
 export function assertFileWriteOwnership(
   roleKey: string | undefined,
   targetRelPath: string,
+  options: FileOwnershipCheckOptions = {},
 ): FileOwnershipCheckResult {
-  const result = checkFileWriteOwnership(roleKey, targetRelPath);
+  const result = checkFileWriteOwnership(roleKey, targetRelPath, options);
   if (!result.allowed) {
     throw new FileOwnershipError(
       result.roleKey,

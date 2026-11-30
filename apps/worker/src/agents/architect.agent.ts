@@ -3,6 +3,7 @@ import {
   saveApiContract,
 } from '../contracts/contract-loader.js';
 import { validateAndNormalizeApiContract } from '../contracts/contract-schemas.js';
+import { detectRequestedStack } from '../verification/stack-adapter.js';
 import type {
   AgentStepContext,
   AgentStepHandler,
@@ -63,6 +64,14 @@ export class ArchitectAgent implements AgentStepHandler {
         ? `\n### Compact Repo Map (Existing Workspace)\n${context.repoMap}`
         : '';
 
+    const stackProfile = detectRequestedStack({
+      prompt: context.project.prompt,
+      briefMd: briefContent,
+      specMd: specContent,
+    });
+    const isPythonArch = stackProfile.requestedStack === 'python';
+    const isGoArch = stackProfile.requestedStack === 'go';
+
     const userPrompt = [
       formatLatestOwnerRequestBlock(
         context.project.prompt,
@@ -70,6 +79,7 @@ export class ArchitectAgent implements AgentStepHandler {
       ),
       '',
       `Project: ${context.project.title}`,
+      `Target Runtime Stack: ${stackProfile.requestedStack.toUpperCase()} (${stackProfile.evidence})`,
       '',
       '### BRIEF.md',
       briefContent,
@@ -90,11 +100,19 @@ export class ArchitectAgent implements AgentStepHandler {
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility directory structure, Single Source of Truth REST API Contract (exact path, HTTP method GET/POST/PATCH/DELETE, request/response JSON shapes, status codes, GET /api/health), single-port Node.js built-in static + API serving reading process.env.PORT, and database strategy>",',
+      isPythonArch
+        ? '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility Python structure (server.py/app.py, test_server.py, public/), REST API Contract, single-port Python http.server + SQLite reading os.environ.get(\\"PORT\\"), and database strategy>",'
+        : isGoArch
+          ? '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility Go structure (main.go, main_test.go, go.mod, public/), REST API Contract, single-port Go net/http reading PORT env var, and database strategy>",'
+          : '  "architectureMarkdown": "<full ARCHITECTURE.md covering 1-file-1-responsibility directory structure, Single Source of Truth REST API Contract (exact path, HTTP method GET/POST/PATCH/DELETE, request/response JSON shapes, status codes, GET /api/health), single-port Node.js built-in static + API serving reading process.env.PORT, and database strategy>",',
       '  "requiresDatabase": true | false,',
       '  "sqlFilePath": "db/migrations/001_init.sql",',
       '  "sqlContent": "<valid SQLite/PostgreSQL CREATE TABLE migration when requiresDatabase is true, otherwise empty string>",',
-      '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
+      isPythonArch
+        ? '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.py", "requiredExports": [], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },'
+        : isGoArch
+          ? '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "main.go", "requiredExports": [], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },'
+          : '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
       '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
       '}',
       'Do not write application source code files. If SPEC.md is missing/empty, output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
