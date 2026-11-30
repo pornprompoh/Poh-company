@@ -12,6 +12,10 @@ import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js'
 import { AGENTS_ROOT_DIR } from '../workspace/artifact-paths.js';
 import { FileOwnershipError } from '../workspace/file-ownership-guard.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
@@ -30,6 +34,7 @@ import {
   formatLatestOwnerRequestBlock,
   isRecord,
   parseStructuredCodePatch,
+  parseStructuredLlmJson,
   sanitizeAgentTextAgainstChinese,
 } from './tool-guard.js';
 
@@ -391,6 +396,12 @@ export class BackendDevAgent implements AgentStepHandler {
       rawPrompt: userPrompt,
       rawOutput: completion.content,
     });
+
+    const rawParsedJson = parseStructuredLlmJson(completion.content);
+    const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, rawParsedJson);
+    if (blockedStatus !== null) {
+      return resolveBlockedGateStepResult(context, blockedStatus);
+    }
 
     let activePatch = parseStructuredCodePatch(completion.content);
     const requiresBackend = activePatch?.requiresBackend ?? true;

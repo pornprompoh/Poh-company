@@ -9,6 +9,10 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
@@ -93,7 +97,7 @@ export class ArchitectAgent implements AgentStepHandler {
       '  "apiContract": { "version": 1, "appType": "fullstack" | "static" | "api", "serverEntry": "server.mjs", "requiredExports": ["createAppServer"], "staticFiles": ["public/index.html"], "endpoints": [{ "method": "GET", "path": "/api/health", "expectedStatus": 200, "responseKeys": ["ok"] }] },',
       '  "summary": "<concise 1-2 sentence handoff summary for UI/UX Designer>"',
       '}',
-      'Do not write application source code files.',
+      'Do not write application source code files. If SPEC.md is missing/empty, output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.architect;
@@ -132,6 +136,10 @@ export class ArchitectAgent implements AgentStepHandler {
     });
 
     const parsed = parseStructuredLlmJson(completion.content);
+    const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+    if (blockedStatus !== null) {
+      return resolveBlockedGateStepResult(context, blockedStatus);
+    }
 
     const requiresDatabase =
       parsed !== null && typeof parsed.requiresDatabase === 'boolean'

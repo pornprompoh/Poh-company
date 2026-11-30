@@ -4,12 +4,14 @@ import type {
   AgentStepHandler,
   AgentStepResult,
 } from '../engine/orchestrator.js';
+import { parsePrerequisiteBlockedStatus } from './blocked-gate.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
 import {
   assertAgentToolAllowed,
+  isRecord,
   parseStructuredLlmJson,
   readNonEmptyString,
   sanitizeAgentTextAgainstChinese,
@@ -51,11 +53,146 @@ function clampMaxRetries(requested?: number): number {
   return value;
 }
 
+export type CeoSchemaDecision = 'PROCEED' | 'REROUTE' | 'ESCALATE' | 'COMPLETE' | 'BLOCKED';
+
+export interface ParsedCeoManagerDecision {
+  readonly schemaDecision?: CeoSchemaDecision;
+  readonly action: CeoAction;
+  readonly targetRole: string | undefined;
+  readonly projectType: 'static_web' | 'fullstack_sql' | null;
+  readonly loopRound?: number;
+  readonly maxLoops?: number;
+  readonly missingPrerequisites: readonly string[];
+  readonly evidence?: string;
+  readonly rootCause?: string | null;
+  readonly handoffDirective?: string;
+  readonly definitionOfDone: readonly string[];
+  readonly legacySummary?: string;
+  readonly legacyHandoffNotes?: string;
+}
+
+function readStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 function parseCeoAction(raw: string | undefined): CeoAction {
   if (raw === 'route_next' || raw === 'retry' || raw === 'pause' || raw === 'complete') {
     return raw;
   }
   return 'route_next';
+}
+
+/**
+ * Parses CEO / Manager JSON outputs for both Step 6.17 strict schema
+ * (`decision`, `target_role`, `project_type`, `missing_prerequisites`, `handoff_directive`)
+ * and legacy `{ action, nextNodeId, summary, handoffNotes }`, with safe fallback.
+ */
+export function parseCeoManagerDecision(
+  rawContent: string,
+  availableNodeIds?: readonly string[],
+): ParsedCeoManagerDecision {
+  const parsed = parseStructuredLlmJson(rawContent);
+  if (parsed === null || !isRecord(parsed)) {
+    const blocked = parsePrerequisiteBlockedStatus(rawContent, null);
+    if (blocked !== null) {
+      const canRouteInternal =
+        blocked.requiredUpstreamRole !== undefined &&
+        blocked.requiredUpstreamRole !== 'owner' &&
+        (availableNodeIds === undefined ||
+          availableNodeIds.includes(blocked.requiredUpstreamRole));
+      return {
+        schemaDecision: 'BLOCKED',
+        action: canRouteInternal ? 'route_next' : 'pause',
+        targetRole: blocked.requiredUpstreamRole,
+        projectType: null,
+        missingPrerequisites: blocked.missingPrerequisites,
+        evidence: blocked.reason,
+        rootCause: null,
+        handoffDirective: blocked.reason,
+        definitionOfDone: [],
+      };
+    }
+    return {
+      action: 'route_next',
+      targetRole: undefined,
+      projectType: null,
+      missingPrerequisites: [],
+      definitionOfDone: [],
+    };
+  }
+
+  const rawDecision = readNonEmptyString(parsed, 'decision')?.toUpperCase();
+  const rawAction = readNonEmptyString(parsed, 'action')?.toLowerCase();
+  const targetRole =
+    readNonEmptyString(parsed, 'target_role') ?? readNonEmptyString(parsed, 'nextNodeId');
+  const rawProjectType = readNonEmptyString(parsed, 'project_type');
+  const projectType: 'static_web' | 'fullstack_sql' | null =
+    rawProjectType === 'static_web' || rawProjectType === 'fullstack_sql' ? rawProjectType : null;
+  const loopRound =
+    typeof parsed.loop_round === 'number' && Number.isFinite(parsed.loop_round)
+      ? parsed.loop_round
+      : undefined;
+  const maxLoops =
+    typeof parsed.max_loops === 'number' && Number.isFinite(parsed.max_loops)
+      ? parsed.max_loops
+      : undefined;
+  const missingPrerequisites = readStringList(parsed.missing_prerequisites);
+  const definitionOfDone = readStringList(parsed.definition_of_done);
+  const evidence = readNonEmptyString(parsed, 'evidence');
+  const rootCause =
+    parsed.root_cause === null ? null : readNonEmptyString(parsed, 'root_cause');
+  const handoffDirective = readNonEmptyString(parsed, 'handoff_directive');
+  const legacySummary = readNonEmptyString(parsed, 'summary');
+  const legacyHandoffNotes = readNonEmptyString(parsed, 'handoffNotes');
+
+  let schemaDecision: CeoSchemaDecision | undefined;
+  let action: CeoAction;
+  const normalizedTargetLower = targetRole?.toLowerCase();
+  const isInternalTarget =
+    targetRole !== undefined &&
+    normalizedTargetLower !== 'owner' &&
+    (availableNodeIds === undefined || availableNodeIds.includes(targetRole));
+
+  if (rawDecision === 'PROCEED') {
+    schemaDecision = 'PROCEED';
+    action = normalizedTargetLower === 'owner' ? 'pause' : 'route_next';
+  } else if (rawDecision === 'REROUTE') {
+    schemaDecision = 'REROUTE';
+    action = normalizedTargetLower === 'owner' ? 'pause' : 'retry';
+  } else if (rawDecision === 'ESCALATE') {
+    schemaDecision = 'ESCALATE';
+    action = 'pause';
+  } else if (rawDecision === 'COMPLETE') {
+    schemaDecision = 'COMPLETE';
+    action = 'complete';
+  } else if (rawDecision === 'BLOCKED') {
+    schemaDecision = 'BLOCKED';
+    action = isInternalTarget ? 'route_next' : 'pause';
+  } else {
+    action = parseCeoAction(rawAction);
+  }
+
+  return {
+    ...(schemaDecision !== undefined ? { schemaDecision } : {}),
+    action,
+    targetRole,
+    projectType,
+    ...(loopRound !== undefined ? { loopRound } : {}),
+    ...(maxLoops !== undefined ? { maxLoops } : {}),
+    missingPrerequisites,
+    ...(evidence !== undefined ? { evidence } : {}),
+    ...(rootCause !== undefined ? { rootCause } : {}),
+    ...(handoffDirective !== undefined ? { handoffDirective } : {}),
+    definitionOfDone,
+    ...(legacySummary !== undefined ? { legacySummary } : {}),
+    ...(legacyHandoffNotes !== undefined ? { legacyHandoffNotes } : {}),
+  };
 }
 
 export class CeoManagerAgent implements AgentStepHandler {
@@ -155,12 +292,18 @@ export class CeoManagerAgent implements AgentStepHandler {
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "action": "route_next" | "retry" | "pause" | "complete",',
-      '  "nextNodeId": "<node id from Allowed nextNodeId targets>",',
-      '  "summary": "<concise 1-2 sentence English or Thai delegation summary (NEVER Chinese) — state what team will do next; NEVER claim code was already edited>",',
-      '  "handoffNotes": "<concise English or Thai markdown directives (NEVER Chinese) referencing the EXACT Latest Owner Request>"',
+      '  "decision": "PROCEED | REROUTE | ESCALATE | COMPLETE | BLOCKED",',
+      '  "project_type": "static_web | fullstack_sql | null",',
+      '  "loop_round": 1,',
+      `  "max_loops": ${this.maxRetries},`,
+      '  "target_role": "<node id from Allowed nextNodeId targets, or owner on ESCALATE/BLOCKED>",',
+      '  "missing_prerequisites": ["<missing artifact or empty []>"],',
+      '  "evidence": "<max 300 chars concise factual evidence, metrics, or status summary>",',
+      '  "root_cause": "<concise single sentence root cause or null>",',
+      '  "handoff_directive": "<max 200 chars action-verb directive referencing the EXACT Latest Owner Request (NEVER Chinese)>",',
+      '  "definition_of_done": ["<measurable pass criterion>"]',
       '}',
-      `Rules: Never exceed ${this.maxRetries} retries (return "pause" if stuck). Do not write application code. NEVER claim edits are completed unless engineers ran after this request. NEVER route directly to qa_engineer/visual_reviewer/devops_release on a code/UI revision unless explicitly told to skip dev.`,
+      `Rules: Never exceed ${this.maxRetries} retries (return "ESCALATE" to "owner" if stuck). Return "BLOCKED" if required input/QA_REPORT is missing. Do not write application code. NEVER claim edits are completed unless engineers ran after this request. NEVER route directly to qa_engineer/visual_reviewer/devops_release on a code/UI revision unless explicitly told to skip dev.`,
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.ceo_manager;
@@ -201,11 +344,10 @@ export class CeoManagerAgent implements AgentStepHandler {
       rawOutput: completion.content,
     });
 
-    const parsed = parseStructuredLlmJson(completion.content);
-    const rawAction = parsed !== null ? readNonEmptyString(parsed, 'action') : undefined;
-    let action = parseCeoAction(rawAction);
+    const parsedDecision = parseCeoManagerDecision(completion.content, availableNodeIds);
+    let action = parsedDecision.action;
 
-    const requestedNextNode = parsed !== null ? readNonEmptyString(parsed, 'nextNodeId') : undefined;
+    const requestedNextNode = parsedDecision.targetRole;
     let validNextNodeId =
       requestedNextNode !== undefined &&
       requestedNextNode !== context.node.id &&
@@ -215,13 +357,21 @@ export class CeoManagerAgent implements AgentStepHandler {
 
     // Hard Anti-Skip Guard:
     // On a fresh run or Revision Request (retry_count=0) that isn't explicitly verify-only,
-    // NEVER allow CEO / Manager to bypass implementation engineers directly to QA / Visual / DevOps.
+    // NEVER allow CEO / Manager to bypass implementation engineers directly to QA / Visual / DevOps
+    // unless explicitly reporting BLOCKED on missing QA/Visual report with existing workspace specs.
+    const isValidBlockedVerificationTriage =
+      parsedDecision.schemaDecision === 'BLOCKED' &&
+      parsedDecision.missingPrerequisites.length > 0 &&
+      hasSpecOrPackage &&
+      !context.project.prompt.includes('## Revision Request');
     let overrodePrematureRoute = false;
     if (
+      action !== 'pause' &&
       validNextNodeId !== undefined &&
       VERIFICATION_OR_RELEASE_NODES.has(validNextNodeId) &&
       context.project.retry_count === 0 &&
-      !explicitCheckOnly
+      !explicitCheckOnly &&
+      !isValidBlockedVerificationTriage
     ) {
       const wantsBackendPlanning = BACKEND_PLANNING_HINT_PATTERN.test(context.project.prompt);
       const safeEngineeringTarget =
@@ -238,8 +388,14 @@ export class CeoManagerAgent implements AgentStepHandler {
       }
     }
 
-    const defaultRoutingSummary = `Routing "${context.project.prompt.trim().slice(0, 100)}" to ${validNextNodeId ?? 'next step'} for implementation.`;
-    const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
+    const defaultRoutingSummary =
+      action === 'pause'
+        ? `Paused workflow (${parsedDecision.schemaDecision ?? action}): ${parsedDecision.evidence ?? parsedDecision.rootCause ?? 'requires owner review'}.`
+        : `Routing "${context.project.prompt.trim().slice(0, 100)}" to ${validNextNodeId ?? 'next step'} for implementation.`;
+    const rawSummary =
+      parsedDecision.handoffDirective ??
+      parsedDecision.legacySummary ??
+      parsedDecision.evidence;
     const summary = overrodePrematureRoute
       ? defaultRoutingSummary
       : sanitizeAgentTextAgainstChinese(
@@ -248,15 +404,52 @@ export class CeoManagerAgent implements AgentStepHandler {
           context.project.prompt,
         );
 
-    const defaultHandoffNotes = `Mode: ${isRevisionMode ? 'Revision' : 'New Project'}\nTarget: ${validNextNodeId ?? 'next'}\nDirectives: ${summary}`;
+    const structuredNotesParts: string[] = [];
+    if (parsedDecision.projectType !== null) {
+      structuredNotesParts.push(`- Project Type: \`${parsedDecision.projectType}\``);
+    }
+    if (parsedDecision.missingPrerequisites.length > 0) {
+      structuredNotesParts.push(
+        `- Missing Prerequisites: ${parsedDecision.missingPrerequisites.join(', ')}`,
+      );
+    }
+    if (parsedDecision.evidence !== undefined) {
+      structuredNotesParts.push(`- Evidence: ${parsedDecision.evidence}`);
+    }
+    if (parsedDecision.rootCause !== undefined && parsedDecision.rootCause !== null) {
+      structuredNotesParts.push(`- Root Cause: ${parsedDecision.rootCause}`);
+    }
+    if (parsedDecision.handoffDirective !== undefined) {
+      structuredNotesParts.push(`- Directive: ${parsedDecision.handoffDirective}`);
+    }
+    if (parsedDecision.definitionOfDone.length > 0) {
+      structuredNotesParts.push(
+        '- Definition of Done:',
+        ...parsedDecision.definitionOfDone.map((item) => `  - ${item}`),
+      );
+    }
+
+    const defaultHandoffNotes =
+      structuredNotesParts.length > 0
+        ? structuredNotesParts.join('\n')
+        : `Mode: ${isRevisionMode ? 'Revision' : 'New Project'}\nTarget: ${validNextNodeId ?? 'next'}\nDirectives: ${summary}`;
     const handoffNotes = sanitizeAgentTextAgainstChinese(
-      parsed !== null ? readNonEmptyString(parsed, 'handoffNotes') : undefined,
+      parsedDecision.legacyHandoffNotes,
       defaultHandoffNotes,
       context.project.prompt,
     );
 
     // Secondary loop ceiling safeguard if LLM asks to retry at the limit
-    if (action === 'retry' && context.project.retry_count + 1 >= this.maxRetries) {
+    if (
+      action === 'retry' &&
+      (context.project.retry_count + 1 >= this.maxRetries ||
+        (parsedDecision.loopRound !== undefined &&
+          parsedDecision.loopRound >=
+            (parsedDecision.maxLoops !== undefined
+              ? Math.max(this.maxRetries, parsedDecision.maxLoops)
+              : this.maxRetries) &&
+          parsedDecision.loopRound >= LOOP_GUARDRAILS.maxRetriesCeiling))
+    ) {
       action = 'pause';
     }
 
@@ -265,8 +458,8 @@ export class CeoManagerAgent implements AgentStepHandler {
       '',
       `- Project: ${context.project.title}`,
       `- Mode: ${isRevisionMode ? 'Revision / Feedback Loop' : 'New Project'}`,
-      `- Action: \`${action}\``,
-      `- Next Node: \`${validNextNodeId ?? 'none'}\``,
+      `- Action: \`${parsedDecision.schemaDecision ?? action}\``,
+      `- Next Node: \`${action === 'pause' ? (requestedNextNode ?? 'owner') : (validNextNodeId ?? 'none')}\``,
       `- Retries: ${context.project.retry_count}/${this.maxRetries}`,
       '',
       '## Directives',

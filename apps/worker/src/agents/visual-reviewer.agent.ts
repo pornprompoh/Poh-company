@@ -22,6 +22,7 @@ import {
 } from '../verification/layout-audit-evaluator.js';
 import { normalizeLegacyCaptureToSnapshot } from '../verification/playwright-layout-auditor.js';
 import { parseSmartErrors } from '../verification/smart-error-parser.js';
+import { parsePrerequisiteBlockedStatus } from './blocked-gate.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
@@ -273,6 +274,174 @@ function parseVisionIssues(raw: unknown): VisualIssueItem[] {
     issues.push({ viewport, severity, description, suggestedFix });
   }
   return issues;
+}
+
+export interface ParsedVisualLlmVerdict {
+  readonly schemaFormat: 'step617' | 'legacy' | 'fallback';
+  readonly verdict: 'PASS' | 'FAIL' | 'BLOCKED';
+  readonly passed: boolean;
+  readonly auditMode?: 'vision_webp' | 'dom_check_queue' | 'none';
+  readonly missingPrerequisites: readonly string[];
+  readonly targetRole?: string | null;
+  readonly issues: VisualIssueItem[];
+  readonly nonBlockingNotes: readonly string[];
+  readonly summary?: string;
+}
+
+function normalizeBlockingIssueViewport(raw: string | undefined): '1440' | '390' | 'both' {
+  if (raw === undefined) {
+    return 'both';
+  }
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === '1440' || cleaned === '1440px') {
+    return '1440';
+  }
+  if (cleaned === '390' || cleaned === '390px') {
+    return '390';
+  }
+  return 'both';
+}
+
+/**
+ * Parses Visual Reviewer LLM responses supporting BOTH:
+ * 1) Step 6.17 Strict JSON (`verdict: PASS|FAIL|BLOCKED`, `blocking_issues`, `non_blocking_notes`, `evidence`, `target_role`, `missing_prerequisites`)
+ * 2) Legacy Vision JSON (`passed`, `score`, `issues`, `summary`)
+ * Falls back safely on malformed non-JSON responses so deterministic layout audits stay authoritative.
+ */
+export function parseVisualReviewerLlmVerdict(rawContent: string): ParsedVisualLlmVerdict {
+  const parsed = parseStructuredLlmJson(rawContent);
+  if (parsed === null || !isRecord(parsed)) {
+    const blocked = parsePrerequisiteBlockedStatus(rawContent, null);
+    if (blocked !== null) {
+      return {
+        schemaFormat: 'step617',
+        verdict: 'BLOCKED',
+        passed: false,
+        auditMode: 'none',
+        missingPrerequisites: blocked.missingPrerequisites,
+        targetRole: blocked.requiredUpstreamRole ?? null,
+        issues: [],
+        nonBlockingNotes: [],
+        summary: blocked.reason,
+      };
+    }
+    return {
+      schemaFormat: 'fallback',
+      verdict: 'PASS',
+      passed: true,
+      missingPrerequisites: [],
+      issues: [],
+      nonBlockingNotes: [],
+    };
+  }
+
+  const rawVerdict = readNonEmptyString(parsed, 'verdict')?.toUpperCase();
+  const hasStep617Shape =
+    rawVerdict === 'PASS' ||
+    rawVerdict === 'FAIL' ||
+    rawVerdict === 'BLOCKED' ||
+    Array.isArray(parsed.blocking_issues) ||
+    Array.isArray(parsed.non_blocking_notes) ||
+    readNonEmptyString(parsed, 'evidence') !== undefined;
+
+  if (hasStep617Shape) {
+    const verdict: 'PASS' | 'FAIL' | 'BLOCKED' =
+      rawVerdict === 'PASS' || rawVerdict === 'FAIL' || rawVerdict === 'BLOCKED'
+        ? rawVerdict
+        : Array.isArray(parsed.blocking_issues) && parsed.blocking_issues.length > 0
+          ? 'FAIL'
+          : 'PASS';
+
+    const issues: VisualIssueItem[] = [];
+    if (Array.isArray(parsed.blocking_issues)) {
+      for (const item of parsed.blocking_issues) {
+        if (!isRecord(item)) {
+          continue;
+        }
+        const element = readNonEmptyString(item, 'element');
+        const symptom = readNonEmptyString(item, 'symptom');
+        const description =
+          element !== undefined && symptom !== undefined
+            ? `${element}: ${symptom}`
+            : (symptom ?? element ?? readNonEmptyString(item, 'description'));
+        if (description === undefined) {
+          continue;
+        }
+        const viewport = normalizeBlockingIssueViewport(readNonEmptyString(item, 'viewport'));
+        const exactCssFix =
+          readNonEmptyString(item, 'exact_css_fix') ??
+          readNonEmptyString(item, 'suggestedFix') ??
+          'Adjust CSS/layout to fix blocking issue per DESIGN.md.';
+        issues.push({
+          viewport,
+          severity: 'high',
+          description,
+          suggestedFix: exactCssFix,
+        });
+      }
+    }
+
+    const nonBlockingNotes: string[] = [];
+    if (Array.isArray(parsed.non_blocking_notes)) {
+      for (const note of parsed.non_blocking_notes) {
+        if (typeof note === 'string' && note.trim().length > 0) {
+          const cleanNote = note.trim();
+          nonBlockingNotes.push(cleanNote);
+          issues.push({
+            viewport: 'both',
+            severity: 'low',
+            description: cleanNote,
+            suggestedFix: 'Optional aesthetic refinement.',
+          });
+        }
+      }
+    }
+
+    const missingPrerequisites = Array.isArray(parsed.missing_prerequisites)
+      ? parsed.missing_prerequisites
+          .filter((x): x is string => typeof x === 'string')
+          .map((x) => x.trim())
+          .filter((x) => x.length > 0)
+      : [];
+
+    const rawAuditMode = readNonEmptyString(parsed, 'audit_mode');
+    const auditMode: 'vision_webp' | 'dom_check_queue' | 'none' | undefined =
+      rawAuditMode === 'vision_webp' ||
+      rawAuditMode === 'dom_check_queue' ||
+      rawAuditMode === 'none'
+        ? rawAuditMode
+        : undefined;
+
+    const targetRole =
+      parsed.target_role === null ? null : readNonEmptyString(parsed, 'target_role');
+    const summary =
+      readNonEmptyString(parsed, 'evidence') ?? readNonEmptyString(parsed, 'summary');
+
+    return {
+      schemaFormat: 'step617',
+      verdict,
+      passed: verdict === 'PASS',
+      ...(auditMode !== undefined ? { auditMode } : {}),
+      missingPrerequisites,
+      ...(targetRole !== undefined ? { targetRole } : {}),
+      issues,
+      nonBlockingNotes,
+      ...(summary !== undefined ? { summary } : {}),
+    };
+  }
+
+  const visionIssues = parseVisionIssues(parsed.issues);
+  const visionPassed = typeof parsed.passed === 'boolean' ? parsed.passed : true;
+  const rawSummary = readNonEmptyString(parsed, 'summary');
+  return {
+    schemaFormat: 'legacy',
+    verdict: visionPassed ? 'PASS' : 'FAIL',
+    passed: visionPassed,
+    missingPrerequisites: [],
+    issues: visionIssues,
+    nonBlockingNotes: [],
+    ...(rawSummary !== undefined ? { summary: rawSummary } : {}),
+  };
 }
 
 function formatViewportAuditMetrics(snapshots: readonly ViewportDomSnapshot[]): string {
@@ -650,14 +819,19 @@ export class VisualReviewerAgent implements AgentStepHandler {
         : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "passed": true | false,',
-      '  "score": 0-100,',
-      '  "issues": [{ "viewport": "1440" | "390" | "both", "severity": "high" | "medium" | "low", "description": "...", "suggestedFix": "..." }],',
-      '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
+      '  "verdict": "PASS | FAIL | BLOCKED",',
+      '  "audit_mode": "vision_webp | dom_check_queue | none",',
+      '  "missing_prerequisites": [],',
+      '  "evidence": "<max 300 chars concise summary covering 1440px/390px, overflow, contrast, and console status>",',
+      '  "viewports": { "desktop_1440": { "status": "PASS | FAIL | SKIPPED", "horizontal_overflow": false }, "mobile_390": { "status": "PASS | FAIL | SKIPPED", "horizontal_overflow": false } },',
+      '  "console_errors": [],',
+      '  "target_role": "frontend_dev | qa_engineer | null",',
+      '  "blocking_issues": [{ "viewport": "1440px | 390px", "element": "<selector>", "symptom": "<symptom>", "exact_css_fix": "<exact CSS rule>" }],',
+      '  "non_blocking_notes": []',
       '}',
-      'Rule 1: Fail ("passed": false with at least one "severity": "high" issue) ONLY for real blocking visual/functional defects (blank page, unstyled/raw HTML, missing component/core feature, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, wrong font size on headings/body, broken images, or runtime errors).',
+      'Rule 1: Fail ("verdict": "FAIL" with blocking_issues) ONLY for real blocking visual/functional defects (blank page, unstyled/raw HTML, missing component/core feature, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, wrong font size on headings/body, broken images, or runtime errors).',
       'Rule 2: NEVER fail by guessing exact CSS pixel numbers (e.g. estimating whether a heading is 72px vs 64px, exact margin px, or exact hex shade) from a compressed screenshot when Deterministic Playwright Audit already verified typography & layout.',
-      'Rule 3: Pure aesthetic polish suggestions (padding, margin, spacing, minor alignment, subtle visual tweaks) MUST pass ("passed": true) and go into low-severity advisory notes rather than triggering a retry.',
+      'Rule 3: Pure aesthetic polish suggestions (padding, margin, spacing, minor alignment, subtle visual tweaks) MUST pass ("verdict": "PASS") and go into non_blocking_notes rather than triggering a retry.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.visual_reviewer;
@@ -705,6 +879,10 @@ export class VisualReviewerAgent implements AgentStepHandler {
     let reportIssuesLines: string[] = [];
     let summary = '';
 
+    let isBlockedVerdict = false;
+    let blockedMissingPrerequisites: readonly string[] = [];
+    let preferredTargetRole: string | null | undefined;
+
     if (completion.mode === 'dom_check_queue') {
       const compactReason = summarizeDomFallbackReason(completion.fallbackReason);
       evaluationModeLabel = `Deterministic Playwright Layout Audit (dom_check_queue — ${compactReason})`;
@@ -720,56 +898,79 @@ export class VisualReviewerAgent implements AgentStepHandler {
       ];
       summary = `Visual Reviewer (${evaluationModeLabel}) passed all 6 layout/token rules (${viewportMetricsSummary}).`;
     } else {
-      const parsed = parseStructuredLlmJson(completion.content);
-      const visionIssues = parsed !== null ? parseVisionIssues(parsed.issues) : [];
-      const visionPassed =
-        parsed !== null && typeof parsed.passed === 'boolean' ? parsed.passed : true;
-      const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
+      const llmVerdict = parseVisualReviewerLlmVerdict(completion.content);
+      const visionIssues = llmVerdict.issues;
+      const visionPassed = llmVerdict.passed;
+      const rawSummary = llmVerdict.summary;
+      preferredTargetRole = llmVerdict.targetRole;
 
       const hasCriticalRuntimeError = captures.some(
         (c) => c.pageErrors.length > 0 || c.consoleErrors.length > 0,
       );
       const deterministicAuditPassed = layoutAudit.passed && domEval.passed;
-      const classification = classifyVisualReviewDecision(deterministicAuditPassed, {
-        passed: visionPassed,
-        issues: visionIssues,
-        ...(rawSummary !== undefined ? { summary: rawSummary } : {}),
-        hasCriticalRuntimeError,
-      });
 
-      passed = classification.decision === 'completed';
+      if (
+        llmVerdict.verdict === 'BLOCKED' &&
+        (captures.length === 0 || llmVerdict.missingPrerequisites.length > 0)
+      ) {
+        isBlockedVerdict = true;
+        blockedMissingPrerequisites = llmVerdict.missingPrerequisites;
+        passed = false;
+        reportIssuesLines = [
+          `- **[BLOCKED]** Missing prerequisites: ${
+            blockedMissingPrerequisites.length > 0
+              ? blockedMissingPrerequisites.join(', ')
+              : 'Playwright captures / UI artifacts'
+          }`,
+        ];
+        summary =
+          rawSummary ??
+          `Visual Reviewer BLOCKED (missing: ${blockedMissingPrerequisites.join(', ') || 'UI telemetry'}).`;
+      } else {
+        const classification = classifyVisualReviewDecision(deterministicAuditPassed, {
+          passed: visionPassed,
+          issues: visionIssues,
+          ...(rawSummary !== undefined ? { summary: rawSummary } : {}),
+          hasCriticalRuntimeError,
+        });
 
-      reportIssuesLines = [
-        ...layoutAudit.violations.map(
-          (v) =>
-            `- **[${v.severity.toUpperCase()} · ${v.viewport}px]** ${v.category}: ${v.message} → Fix: ${v.fixHint}`,
-        ),
-        ...visionIssues.map((i) => {
-          const isAdvisoryTag =
-            classification.decision === 'completed' && !classification.blockingReasons.length;
-          const level = isAdvisoryTag ? `ADVISORY/${i.severity.toUpperCase()}` : i.severity.toUpperCase();
-          return `- **[${level} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`;
-        }),
-        ...domEval.issues.map(
-          (d) => `- **[RUNTIME · ${d.viewport}px]** ${d.message}`,
-        ),
-      ];
+        passed = classification.decision === 'completed';
 
-      summary = classification.downgradedAdvisory
-        ? `Visual Reviewer passed with minor advisory notes (${viewportMetricsSummary}): ${rawSummary ?? `${Math.max(1, classification.advisoryNotes.length)} minor polish note(s).`}`
-        : (rawSummary !== undefined
-          ? `${rawSummary} [${viewportMetricsSummary}]`
-          : passed
-            ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel} (${viewportMetricsSummary}).`
-            : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s) (${viewportMetricsSummary}).`);
+        reportIssuesLines = [
+          ...layoutAudit.violations.map(
+            (v) =>
+              `- **[${v.severity.toUpperCase()} · ${v.viewport}px]** ${v.category}: ${v.message} → Fix: ${v.fixHint}`,
+          ),
+          ...visionIssues.map((i) => {
+            const isAdvisoryTag =
+              classification.decision === 'completed' && !classification.blockingReasons.length;
+            const level = isAdvisoryTag
+              ? `ADVISORY/${i.severity.toUpperCase()}`
+              : i.severity.toUpperCase();
+            return `- **[${level} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`;
+          }),
+          ...domEval.issues.map(
+            (d) => `- **[RUNTIME · ${d.viewport}px]** ${d.message}`,
+          ),
+        ];
+
+        summary = classification.downgradedAdvisory
+          ? `Visual Reviewer passed with minor advisory notes (${viewportMetricsSummary}): ${rawSummary ?? `${Math.max(1, classification.advisoryNotes.length)} minor polish note(s).`}`
+          : (rawSummary !== undefined
+            ? `${rawSummary} [${viewportMetricsSummary}]`
+            : passed
+              ? `Visual Reviewer passed both 1440px and 390px via ${completion.actualModel} (${viewportMetricsSummary}).`
+              : `Visual Reviewer found ${reportIssuesLines.length} visual/runtime issue(s) (${viewportMetricsSummary}).`);
+      }
     }
 
+    const overallStatusLabel = isBlockedVerdict ? 'BLOCKED' : passed ? 'PASS' : 'FAIL';
     const visualReportMarkdown = [
       '# Visual Review Report',
       '',
       `- Project: ${context.project.title}`,
       `- Evaluation Mode: ${evaluationModeLabel}`,
-      `- Overall Status: **${passed ? 'PASS' : 'FAIL'}**`,
+      `- Overall Status: **${overallStatusLabel}**`,
       `- Measured Viewport Metrics: ${viewportMetricsSummary}`,
       `- Uploaded WebP Screenshots (${uploadedScreenshots.length}):`,
       ...uploadedScreenshots.map((shot) => `  - \`${shot.viewport}px\`: \`${shot.storage_path}\``),
@@ -800,6 +1001,16 @@ export class VisualReviewerAgent implements AgentStepHandler {
       };
     }
 
+    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+    if (isBlockedVerdict && (preferredTargetRole === 'owner' || (preferredTargetRole !== undefined && preferredTargetRole !== null && !availableNodeIds.has(preferredTargetRole)))) {
+      return {
+        decision: 'pause',
+        projectStatusUpdate: 'paused',
+        summary,
+        stepStatus: 'paused',
+      };
+    }
+
     const stage2SmartReport = await parseSmartErrors({
       rawOutput: `${reportIssuesLines.join('\n')}\n${diagnosticsText}`,
       workspaceDir: context.sandbox.projectRoot,
@@ -807,12 +1018,17 @@ export class VisualReviewerAgent implements AgentStepHandler {
       failedStage: 'visual',
     });
 
-    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
-    const stage2RetryTarget = availableNodeIds.has(stage2SmartReport.targetRole)
-      ? stage2SmartReport.targetRole
-      : hasFrontendNode
-        ? 'frontend_dev'
-        : undefined;
+    const stage2RetryTarget =
+      preferredTargetRole !== undefined &&
+      preferredTargetRole !== null &&
+      preferredTargetRole !== context.node.id &&
+      availableNodeIds.has(preferredTargetRole)
+        ? preferredTargetRole
+        : availableNodeIds.has(stage2SmartReport.targetRole)
+          ? stage2SmartReport.targetRole
+          : hasFrontendNode
+            ? 'frontend_dev'
+            : undefined;
 
     return {
       decision: 'retry',

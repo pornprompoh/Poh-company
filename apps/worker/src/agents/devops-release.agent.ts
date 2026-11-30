@@ -7,6 +7,10 @@ import type {
 import type { GitCommitLogEntry } from '../tools/git-manager.tool.js';
 import { buildSafeRepoName } from '../tools/github-pr.tool.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
@@ -157,10 +161,11 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
         : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
-      '  "prTitle": "<concise conventional PR title>",',
-      '  "prBody": "<structured markdown PR description summarizing features, commits, QA & Visual 1440px/390px results>",',
+      '  "prTitle": "<concise Conventional Commit PR title>",',
+      '  "prBody": "<structured markdown PR description with: 1. Feature Summary, 2. API Endpoints, 3. Database Migrations, 4. QA Verification, 5. Visual Review (1440px/390px), 6. Local Run Commands>",',
       '  "summary": "<concise 1-2 sentence release summary for project_messages>"',
       '}',
+      'If QA/Visual did not PASS, SPEC.md/ARCHITECTURE.md are missing, or leaked secrets exist, output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     let prTitle = `feat(${context.project.slug}): ${context.project.title}`;
@@ -209,6 +214,10 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       });
 
       const parsed = parseStructuredLlmJson(completion.content);
+      const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+      if (blockedStatus !== null) {
+        return resolveBlockedGateStepResult(context, blockedStatus);
+      }
       if (parsed !== null) {
         const candidateTitle = readNonEmptyString(parsed, 'prTitle');
         const candidateBody = readNonEmptyString(parsed, 'prBody');

@@ -239,7 +239,14 @@ export function composeSpecialistSystemPrompt(
     return trimmedBase;
   }
 
-  if (trimmedBase.includes('GRANDMASTER ROLE DOCTRINE:')) {
+  const hasStep617Contract =
+    trimmedBase.includes('# หน้าที่เดียวที่รับผิดชอบ') ||
+    trimmedBase.includes('Single duty:') ||
+    trimmedBase.includes('# กฎสถานะ BLOCKED') ||
+    trimmedBase.includes('# Prerequisite Gate (BLOCKED)') ||
+    trimmedBase.includes('# กฎแยกสถานะ BLOCKED');
+
+  if (trimmedBase.includes('GRANDMASTER ROLE DOCTRINE:') || hasStep617Contract) {
     return appendOutputLanguageRule(trimmedBase);
   }
 

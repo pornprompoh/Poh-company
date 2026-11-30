@@ -4,6 +4,10 @@ import type {
   AgentStepResult,
 } from '../engine/orchestrator.js';
 import {
+  parsePrerequisiteBlockedStatus,
+  resolveBlockedGateStepResult,
+} from './blocked-gate.js';
+import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
 } from './role-mastery.js';
@@ -60,6 +64,7 @@ export class PmBaAgent implements AgentStepHandler {
       '  "tasksMarkdown": "<full TASKS.md with prioritized checklists grouped by Architect, UI/UX, Frontend, Backend, QA, Visual Reviewer, DevOps>",',
       '  "summary": "<concise 1-2 sentence handoff summary for System Architect>"',
       '}',
+      'If required owner inputs/goals are missing, stop and output ONLY STATUS: BLOCKED with MISSING_PREREQUISITES, REQUIRED_UPSTREAM_ROLE, and REASON.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.pm_ba;
@@ -98,6 +103,10 @@ export class PmBaAgent implements AgentStepHandler {
     });
 
     const parsed = parseStructuredLlmJson(completion.content);
+    const blockedStatus = parsePrerequisiteBlockedStatus(completion.content, parsed);
+    if (blockedStatus !== null) {
+      return resolveBlockedGateStepResult(context, blockedStatus);
+    }
 
     const specMarkdown =
       (parsed !== null ? readNonEmptyString(parsed, 'specMarkdown') : undefined) ??

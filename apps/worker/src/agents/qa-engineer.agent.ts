@@ -12,13 +12,44 @@ import {
   type FailedStage,
   type SmartErrorReport,
 } from '../verification/smart-error-parser.js';
+import { parsePrerequisiteBlockedStatus } from './blocked-gate.js';
 import {
   buildTargetedDiagnosticHint,
   listWorkspaceTreeSummary,
   normalizeErrorFingerprint,
   summarizeCommandFailure,
 } from './self-heal-helper.js';
-import { assertAgentToolAllowed, isRecord } from './tool-guard.js';
+import {
+  assertAgentToolAllowed,
+  isRecord,
+  parseStructuredLlmJson,
+  readNonEmptyString,
+} from './tool-guard.js';
+
+export type QaVerdictStatus = 'PASS' | 'FAIL' | 'BLOCKED';
+export type QaGateStatus = 'PASS' | 'FAIL' | 'SKIPPED';
+
+export interface QaForensicVerdict {
+  readonly verdict: QaVerdictStatus;
+  readonly missing_prerequisites: readonly string[];
+  readonly gates: {
+    readonly build: { readonly status: QaGateStatus; readonly evidence: string };
+    readonly unit_api_tests: { readonly status: QaGateStatus; readonly evidence: string };
+    readonly live_server_probe: {
+      readonly status: QaGateStatus;
+      readonly port: number | null;
+      readonly get_root_status: number | null;
+      readonly get_health_status: number | null;
+      readonly auto_killed: boolean;
+      readonly evidence: string;
+    };
+  };
+  readonly workspace_html_paths: readonly string[];
+  readonly failed_gate: 'build' | 'unit_api_tests' | 'live_server_probe' | null;
+  readonly target_role: 'frontend_dev' | 'backend_dev' | 'ceo_manager' | null;
+  readonly root_cause: string | null;
+  readonly fix_instructions: readonly string[];
+}
 
 interface ParsedPackageScripts {
   readonly build?: string;
@@ -56,6 +87,212 @@ function parseSimpleNodeScript(scriptBody: string): ParsedCommand | null {
     return null;
   }
   return { command: 'node', args: tokens };
+}
+
+function clampQaEvidence(raw: string): string {
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  return trimmed.length <= 300 ? trimmed : `${trimmed.slice(0, 297)}...`;
+}
+
+function mapGateStatus(status: 'pass' | 'fail' | 'skipped'): QaGateStatus {
+  if (status === 'pass') {
+    return 'PASS';
+  }
+  if (status === 'fail') {
+    return 'FAIL';
+  }
+  return 'SKIPPED';
+}
+
+function normalizeQaTargetRole(
+  raw: string | undefined,
+): 'frontend_dev' | 'backend_dev' | 'ceo_manager' | null {
+  if (raw === 'frontend_dev' || raw === 'backend_dev' || raw === 'ceo_manager') {
+    return raw;
+  }
+  return null;
+}
+
+export function buildQaForensicVerdict(input: {
+  readonly overallPassed: boolean;
+  readonly workspaceIntegrityFailed: boolean;
+  readonly gates: readonly GateOutcome[];
+  readonly probePort: number | null;
+  readonly getRootStatus: number | null;
+  readonly getHealthStatus: number | null;
+  readonly autoKilled: boolean;
+  readonly workspaceHtmlPaths: readonly string[];
+  readonly buildFailed: boolean;
+  readonly testFailed: boolean;
+  readonly devServerFailed: boolean;
+  readonly retryTargetNodeId: string | undefined;
+  readonly rootCause: string | null;
+  readonly fixInstructions: readonly string[];
+}): QaForensicVerdict {
+  const buildGate = input.gates.find((g) => g.name === 'Build');
+  const testGate = input.gates.find((g) => g.name === 'Test');
+  const serverGate = input.gates.find((g) => g.name === 'Dev Server');
+
+  const verdict: QaVerdictStatus = input.workspaceIntegrityFailed
+    ? 'BLOCKED'
+    : input.overallPassed
+      ? 'PASS'
+      : 'FAIL';
+
+  const failedGate: QaForensicVerdict['failed_gate'] = input.overallPassed
+    ? null
+    : input.workspaceIntegrityFailed
+      ? null
+      : input.buildFailed
+        ? 'build'
+        : input.testFailed
+          ? 'unit_api_tests'
+          : input.devServerFailed
+            ? 'live_server_probe'
+            : null;
+
+  return {
+    verdict,
+    missing_prerequisites: input.workspaceIntegrityFailed
+      ? ['package.json or runnable HTML/server artifact']
+      : [],
+    gates: {
+      build: {
+        status: buildGate !== undefined ? mapGateStatus(buildGate.status) : 'SKIPPED',
+        evidence: clampQaEvidence(buildGate?.detail ?? 'No scripts.build in package.json'),
+      },
+      unit_api_tests: {
+        status: testGate !== undefined ? mapGateStatus(testGate.status) : 'SKIPPED',
+        evidence: clampQaEvidence(testGate?.detail ?? 'No scripts.test in package.json'),
+      },
+      live_server_probe: {
+        status: serverGate !== undefined ? mapGateStatus(serverGate.status) : 'SKIPPED',
+        port: input.probePort,
+        get_root_status: input.getRootStatus,
+        get_health_status: input.getHealthStatus,
+        auto_killed: input.autoKilled,
+        evidence: clampQaEvidence(serverGate?.detail ?? 'No start/dev/preview script in package.json'),
+      },
+    },
+    workspace_html_paths: [...input.workspaceHtmlPaths],
+    failed_gate: failedGate,
+    target_role:
+      verdict === 'PASS' ? null : normalizeQaTargetRole(input.retryTargetNodeId),
+    root_cause: verdict === 'PASS' ? null : input.rootCause,
+    fix_instructions: verdict === 'PASS' ? [] : [...input.fixInstructions],
+  };
+}
+
+/**
+ * Parses a strict QA Forensic JSON verdict (Prompt #7 schema) with safe fallback
+ * when an external model/report output deviates from strict JSON.
+ */
+export function parseQaForensicVerdict(rawContent: string): QaForensicVerdict {
+  const parsed = parseStructuredLlmJson(rawContent);
+  if (parsed === null || !isRecord(parsed)) {
+    const blocked = parsePrerequisiteBlockedStatus(rawContent, null);
+    if (blocked !== null) {
+      return {
+        verdict: 'BLOCKED',
+        missing_prerequisites: blocked.missingPrerequisites,
+        gates: {
+          build: { status: 'SKIPPED', evidence: 'Skipped (BLOCKED prerequisite gate).' },
+          unit_api_tests: { status: 'SKIPPED', evidence: 'Skipped (BLOCKED prerequisite gate).' },
+          live_server_probe: {
+            status: 'SKIPPED',
+            port: null,
+            get_root_status: null,
+            get_health_status: null,
+            auto_killed: true,
+            evidence: clampQaEvidence(blocked.reason),
+          },
+        },
+        workspace_html_paths: [],
+        failed_gate: null,
+        target_role: normalizeQaTargetRole(blocked.requiredUpstreamRole) ?? 'ceo_manager',
+        root_cause: blocked.reason,
+        fix_instructions: [],
+      };
+    }
+    return {
+      verdict: 'FAIL',
+      missing_prerequisites: [],
+      gates: {
+        build: { status: 'SKIPPED', evidence: 'Malformed QA output JSON.' },
+        unit_api_tests: { status: 'SKIPPED', evidence: 'Malformed QA output JSON.' },
+        live_server_probe: {
+          status: 'SKIPPED',
+          port: null,
+          get_root_status: null,
+          get_health_status: null,
+          auto_killed: true,
+          evidence: 'Malformed QA output JSON; fallback triggered.',
+        },
+      },
+      workspace_html_paths: [],
+      failed_gate: null,
+      target_role: 'ceo_manager',
+      root_cause: 'QA response was not valid strict JSON.',
+      fix_instructions: ['Re-run empirical 3-gate QA verification.'],
+    };
+  }
+
+  const rawVerdict = readNonEmptyString(parsed, 'verdict')?.toUpperCase();
+  const verdict: QaVerdictStatus =
+    rawVerdict === 'PASS' || rawVerdict === 'FAIL' || rawVerdict === 'BLOCKED'
+      ? rawVerdict
+      : 'FAIL';
+
+  const gatesObj = isRecord(parsed.gates) ? parsed.gates : {};
+  const readGate = (key: string): { status: QaGateStatus; evidence: string } => {
+    const item = isRecord(gatesObj[key]) ? gatesObj[key] : {};
+    const st = readNonEmptyString(item, 'status')?.toUpperCase();
+    return {
+      status: st === 'PASS' || st === 'FAIL' || st === 'SKIPPED' ? st : 'SKIPPED',
+      evidence: clampQaEvidence(readNonEmptyString(item, 'evidence') ?? 'No evidence reported.'),
+    };
+  };
+
+  const probeObj = isRecord(gatesObj.live_server_probe) ? gatesObj.live_server_probe : {};
+  const probeBase = readGate('live_server_probe');
+  const failedGateRaw = readNonEmptyString(parsed, 'failed_gate');
+  const failedGate: QaForensicVerdict['failed_gate'] =
+    failedGateRaw === 'build' ||
+    failedGateRaw === 'unit_api_tests' ||
+    failedGateRaw === 'live_server_probe'
+      ? failedGateRaw
+      : null;
+
+  return {
+    verdict,
+    missing_prerequisites: Array.isArray(parsed.missing_prerequisites)
+      ? parsed.missing_prerequisites.filter((x): x is string => typeof x === 'string')
+      : [],
+    gates: {
+      build: readGate('build'),
+      unit_api_tests: readGate('unit_api_tests'),
+      live_server_probe: {
+        status: probeBase.status,
+        port: typeof probeObj.port === 'number' ? probeObj.port : null,
+        get_root_status:
+          typeof probeObj.get_root_status === 'number' ? probeObj.get_root_status : null,
+        get_health_status:
+          typeof probeObj.get_health_status === 'number' ? probeObj.get_health_status : null,
+        auto_killed: typeof probeObj.auto_killed === 'boolean' ? probeObj.auto_killed : true,
+        evidence: probeBase.evidence,
+      },
+    },
+    workspace_html_paths: Array.isArray(parsed.workspace_html_paths)
+      ? parsed.workspace_html_paths.filter((x): x is string => typeof x === 'string')
+      : [],
+    failed_gate: failedGate,
+    target_role: normalizeQaTargetRole(readNonEmptyString(parsed, 'target_role')),
+    root_cause:
+      parsed.root_cause === null ? null : (readNonEmptyString(parsed, 'root_cause') ?? null),
+    fix_instructions: Array.isArray(parsed.fix_instructions)
+      ? parsed.fix_instructions.filter((x): x is string => typeof x === 'string')
+      : [],
+  };
 }
 
 async function readPackageScripts(context: AgentStepContext): Promise<ParsedPackageScripts> {
@@ -167,6 +404,9 @@ export class QaEngineerAgent implements AgentStepHandler {
     let contractHttpFailed = false;
     let rootReturned404 = false;
     let loadedApiContract: ApiContract | null = null;
+    let probePort: number | null = null;
+    let getRootStatus: number | null = null;
+    let getHealthStatus: number | null = null;
 
     // ------------------------------------------------------------------------
     // Gate 1: Build Verification (terminal_whitelist)
@@ -269,11 +509,13 @@ export class QaEngineerAgent implements AgentStepHandler {
         });
 
         await context.updateProjectPort(proc.port);
+        probePort = proc.port;
 
         const rootRes = await fetch(`${proc.url}/`, {
           method: 'GET',
           signal: AbortSignal.timeout(3_000),
         });
+        getRootStatus = rootRes.status;
         let probeDetail = `GET / -> HTTP ${rootRes.status} on port ${proc.port}`;
         let probeOk = rootRes.status < 400;
         if (rootRes.status === 404) {
@@ -285,8 +527,11 @@ export class QaEngineerAgent implements AgentStepHandler {
             method: 'GET',
             signal: AbortSignal.timeout(3_000),
           });
+          getHealthStatus = healthRes.status;
           probeDetail += `; GET ${healthPath} -> HTTP ${healthRes.status}`;
           probeOk = probeOk && healthRes.status < 400;
+        } else {
+          getHealthStatus = rootRes.status;
         }
 
         rawLogs.push(`[GATE 3: DEV SERVER] url=${proc.url} pid=${proc.pid} ${probeDetail}`);
@@ -428,11 +673,82 @@ export class QaEngineerAgent implements AgentStepHandler {
       rawOutput: rawLogs.join('\n\n'),
     });
 
+    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
+    const resolvedWorkspaceTree = workspaceTree ?? (await listWorkspaceTreeSummary(context.sandbox));
+    const missingFrontendHtmlOnly =
+      !overallPassed &&
+      rootReturned404 &&
+      !testFailed &&
+      !buildFailed &&
+      resolvedWorkspaceTree.htmlFiles.length === 0;
+    const missingSpec = !overallPassed && !(await context.sandbox.exists('SPEC.md'));
+
+    const smartTargetNodeId =
+      smartErrorReport !== null && availableNodeIds.has(smartErrorReport.targetRole)
+        ? smartErrorReport.targetRole
+        : undefined;
+
+    const retryTargetNodeId = overallPassed
+      ? undefined
+      : workspaceIntegrityFailed
+        ? missingSpec && availableNodeIds.has('ceo_manager')
+          ? 'ceo_manager'
+          : availableNodeIds.has('frontend_dev')
+            ? 'frontend_dev'
+            : availableNodeIds.has('ceo_manager')
+              ? 'ceo_manager'
+              : undefined
+        : missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
+          ? 'frontend_dev'
+          : smartTargetNodeId !== undefined
+            ? smartTargetNodeId
+            : testOrServerFailed && availableNodeIds.has('backend_dev')
+              ? 'backend_dev'
+              : buildFailed && availableNodeIds.has('frontend_dev')
+                ? 'frontend_dev'
+                : availableNodeIds.has('ceo_manager')
+                  ? 'ceo_manager'
+                  : undefined;
+
+    const failedSummary = gates
+      .filter((g) => g.status === 'fail')
+      .map((g) => `${g.name} failed (${g.detail})`)
+      .join('; ');
+
+    const fixInstructions: string[] = [];
+    if (smartErrorReport !== null && smartErrorReport.diagnostics.length > 0) {
+      for (const diag of smartErrorReport.diagnostics.slice(0, 4)) {
+        fixInstructions.push(diag.message);
+      }
+    } else if (!overallPassed && failedSummary.length > 0) {
+      fixInstructions.push(failedSummary);
+    }
+
+    const forensicVerdict = buildQaForensicVerdict({
+      overallPassed,
+      workspaceIntegrityFailed,
+      gates,
+      probePort,
+      getRootStatus,
+      getHealthStatus,
+      autoKilled: context.processManager.listActiveProcesses().length === 0,
+      workspaceHtmlPaths: resolvedWorkspaceTree.htmlFiles,
+      buildFailed,
+      testFailed,
+      devServerFailed,
+      retryTargetNodeId,
+      rootCause: overallPassed
+        ? null
+        : (smartErrorReport?.diagnostics[0]?.message ?? (failedSummary || 'QA gate check failed.')),
+      fixInstructions,
+    });
+
     const qaReportMarkdown = [
       '# QA Verification Report',
       '',
       `- Project: ${context.project.title}`,
       `- Overall Status: **${overallPassed ? 'PASS' : 'FAIL'}**`,
+      `- Verdict: \`${forensicVerdict.verdict}\``,
       `- Timestamp: ${new Date().toISOString()}`,
       '',
       '## Verification Gates',
@@ -441,14 +757,14 @@ export class QaEngineerAgent implements AgentStepHandler {
       ...(!overallPassed && diagnosticHints.length > 0
         ? ['', '## Root-Cause Diagnosis & Fix Hints', diagnosticHints]
         : []),
-      ...(!overallPassed && workspaceTree !== null
+      ...(!overallPassed
         ? [
             '',
             '## Workspace Files Found',
-            workspaceTree.htmlFiles.length > 0
-              ? `- HTML Entry Files: ${workspaceTree.htmlFiles.map((f) => `\`${f}\``).join(', ')}`
+            resolvedWorkspaceTree.htmlFiles.length > 0
+              ? `- HTML Entry Files: ${resolvedWorkspaceTree.htmlFiles.map((f) => `\`${f}\``).join(', ')}`
               : '- HTML Entry Files: *(none found in workspace)*',
-            workspaceTree.treeText,
+            resolvedWorkspaceTree.treeText,
           ]
         : []),
       ...(!overallPassed && context.repoMap !== undefined && context.repoMap.trim().length > 0
@@ -462,6 +778,11 @@ export class QaEngineerAgent implements AgentStepHandler {
       ...(!overallPassed && failureExcerpts.length > 0
         ? ['', '## Detailed Failure Output', combinedFailureText]
         : []),
+      '',
+      '## QA Forensic Verdict (JSON)',
+      '```json',
+      JSON.stringify(forensicVerdict, null, 2),
+      '```',
       '',
       '*(Full stdout/stderr logs are stored locally in `worker-run.log`)*',
       '',
@@ -485,44 +806,6 @@ export class QaEngineerAgent implements AgentStepHandler {
       };
     }
 
-    const availableNodeIds = new Set(context.company.workflow_graph.nodes.map((node) => node.id));
-    const missingFrontendHtmlOnly =
-      rootReturned404 &&
-      !testFailed &&
-      !buildFailed &&
-      workspaceTree !== null &&
-      workspaceTree.htmlFiles.length === 0;
-    const missingSpec = !(await context.sandbox.exists('SPEC.md'));
-
-    const smartTargetNodeId =
-      smartErrorReport !== null && availableNodeIds.has(smartErrorReport.targetRole)
-        ? smartErrorReport.targetRole
-        : undefined;
-
-    const retryTargetNodeId = workspaceIntegrityFailed
-      ? missingSpec && availableNodeIds.has('ceo_manager')
-        ? 'ceo_manager'
-        : availableNodeIds.has('frontend_dev')
-          ? 'frontend_dev'
-          : availableNodeIds.has('ceo_manager')
-            ? 'ceo_manager'
-            : undefined
-      : missingFrontendHtmlOnly && availableNodeIds.has('frontend_dev')
-        ? 'frontend_dev'
-        : smartTargetNodeId !== undefined
-          ? smartTargetNodeId
-          : testOrServerFailed && availableNodeIds.has('backend_dev')
-            ? 'backend_dev'
-            : buildFailed && availableNodeIds.has('frontend_dev')
-              ? 'frontend_dev'
-              : availableNodeIds.has('ceo_manager')
-                ? 'ceo_manager'
-                : undefined;
-
-    const failedSummary = gates
-      .filter((g) => g.status === 'fail')
-      .map((g) => `${g.name} failed (${g.detail})`)
-      .join('; ');
     const smartDiagHeadline =
       smartErrorReport !== null && smartErrorReport.diagnostics[0] !== undefined
         ? ` [${smartErrorReport.primaryCategory}${
@@ -541,7 +824,7 @@ export class QaEngineerAgent implements AgentStepHandler {
       ...(retryTargetNodeId !== undefined ? { retryTargetNodeId } : {}),
       ...(smartErrorReport !== null ? { smartDiagnostics: smartErrorReport.diagnostics } : {}),
       errorFingerprint: normalizeErrorFingerprint(failedSummary),
-      summary: `QA failed${smartDiagHeadline}: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
+      summary: `QA ${forensicVerdict.verdict === 'BLOCKED' ? 'BLOCKED' : 'failed'}${smartDiagHeadline}: ${failedSummary}. Routed to ${retryTargetNodeId ?? 'retry target'} (see QA_REPORT.md).`,
       stepStatus: 'retry',
     };
   }
