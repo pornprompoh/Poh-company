@@ -1,4 +1,5 @@
 import { buildRepoMap } from '../context/repo-map-builder.js';
+import { appendDpoPreferencePair } from '../memory/dataset-collector.js';
 import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
 import { recordLessons } from '../memory/memory-store.js';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
@@ -21,12 +22,14 @@ export interface SelfCorrectionFixTurnContext {
   readonly codeSnippets: string;
   readonly repoMapMarkdown: string;
   readonly focusedFixPrompt: string;
+  readonly reportModelOutput?: (rawOutput: string) => void;
 }
 
 export interface DevSelfCorrectionMemoryContext {
   readonly memoryRootDir: string;
   readonly companySlug: string;
   readonly stackTags?: readonly string[];
+  readonly datasetCollectionEnabled?: boolean;
 }
 
 export interface DevSelfCorrectionLoopOptions {
@@ -55,6 +58,8 @@ export interface DevSelfCorrectionResult {
   readonly stoppedReason: DevSelfCorrectionStopReason;
   readonly finalCheck: SelfCheckResult;
   readonly touchedFiles: readonly string[];
+  readonly recordedLessonFingerprints?: readonly string[];
+  readonly recordedDpoPairsCount?: number;
 }
 
 async function buildIssueCodeSnippets(
@@ -160,6 +165,11 @@ export async function runDevSelfCorrectionLoop(
 
   const initialIssues = [...currentCheck.issues];
   const seenSignatures = new Set<string>();
+  const fixTurnRecords: Array<{
+    readonly attempt: number;
+    readonly prompt: string;
+    readonly output?: string;
+  }> = [];
   let attempts = 0;
 
   while (!currentCheck.passed && attempts < maxAttempts) {
@@ -207,6 +217,7 @@ export async function runDevSelfCorrectionLoop(
       repoMapMarkdown: repoMap.markdown,
     });
 
+    let capturedFixOutput: string | undefined;
     const newlyTouched = await options.runFixTurn({
       attempt: attempts,
       maxAttempts,
@@ -214,6 +225,14 @@ export async function runDevSelfCorrectionLoop(
       codeSnippets,
       repoMapMarkdown: repoMap.markdown,
       focusedFixPrompt,
+      reportModelOutput: (rawOutput: string) => {
+        capturedFixOutput = rawOutput;
+      },
+    });
+    fixTurnRecords.push({
+      attempt: attempts,
+      prompt: focusedFixPrompt,
+      ...(capturedFixOutput !== undefined ? { output: capturedFixOutput } : {}),
     });
 
     if (options.isCancelledOrPaused()) {
@@ -255,6 +274,8 @@ export async function runDevSelfCorrectionLoop(
         `Self-check passed after ${attempts} auto-fix attempt(s).`,
       );
 
+      let recordedLessonFingerprints: readonly string[] | undefined;
+
       // Deterministic 0-LLM episodic memory recording when an initial failure is fixed cleanly
       if (
         options.memory !== undefined &&
@@ -270,6 +291,7 @@ export async function runDevSelfCorrectionLoop(
             selfCheckIssues: initialIssues,
           });
           if (drafts.length > 0) {
+            recordedLessonFingerprints = drafts.map((d) => d.fingerprint);
             const rec = await recordLessons({
               memoryRootDir: options.memory.memoryRootDir,
               companySlug: options.memory.companySlug,
@@ -289,12 +311,49 @@ export async function runDevSelfCorrectionLoop(
         }
       }
 
+      let recordedDpoPairsCount = 0;
+      if (options.memory !== undefined && attempts >= 2) {
+        const failedTurn = fixTurnRecords.find(
+          (rec) => rec.attempt < attempts && rec.output !== undefined && rec.output.trim().length > 0,
+        );
+        const passingTurn = fixTurnRecords[fixTurnRecords.length - 1];
+        if (failedTurn?.output !== undefined && passingTurn?.output !== undefined) {
+          try {
+            const dpoRes = await appendDpoPreferencePair({
+              memoryRootDir: options.memory.memoryRootDir,
+              companySlug: options.memory.companySlug,
+              roleKey: options.roleKey ?? 'dev',
+              ...(options.memory.stackTags !== undefined
+                ? { stackTags: options.memory.stackTags }
+                : {}),
+              failureCategory: initialIssues[0]?.category ?? 'syntax',
+              prompt: failedTurn.prompt,
+              rejected: failedTurn.output,
+              chosen: passingTurn.output,
+              attempts,
+              resolvedBy: 'dev_self_check',
+              ...(options.memory.datasetCollectionEnabled !== undefined
+                ? { enabled: options.memory.datasetCollectionEnabled }
+                : {}),
+            });
+            if (dpoRes.written) {
+              recordedDpoPairsCount = 1;
+            }
+          } catch (dpoErr: unknown) {
+            const reason = dpoErr instanceof Error ? dpoErr.message : String(dpoErr);
+            console.warn(`[learning-data] Non-fatal self-check DPO warning: ${reason}`);
+          }
+        }
+      }
+
       return {
         passed: true,
         attempts,
         stoppedReason: 'passed_after_fix',
         finalCheck: currentCheck,
         touchedFiles: Array.from(touchedSet),
+        ...(recordedLessonFingerprints !== undefined ? { recordedLessonFingerprints } : {}),
+        ...(recordedDpoPairsCount > 0 ? { recordedDpoPairsCount } : {}),
       };
     }
   }

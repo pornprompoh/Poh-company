@@ -53,6 +53,116 @@ export interface VisualReviewerAgentOptions {
   readonly readyTimeoutMs?: number;
 }
 
+export interface VisionReviewIssueInput {
+  readonly viewport?: string;
+  readonly severity?: string;
+  readonly description: string;
+  readonly suggestedFix?: string;
+}
+
+export interface VisionReviewResultInput {
+  readonly passed: boolean;
+  readonly issues: readonly VisionReviewIssueInput[];
+  readonly summary?: string;
+  readonly hasCriticalRuntimeError?: boolean;
+}
+
+export interface VisualReviewClassification {
+  readonly decision: 'completed' | 'retry';
+  readonly downgradedAdvisory: boolean;
+  readonly blockingReasons: readonly string[];
+  readonly advisoryNotes: readonly string[];
+}
+
+const NEGATED_DEFECT_REGEX =
+  /\b(?:no|zero|without|not)\s+(?:visual\s+|horizontal\s+|vertical\s+|layout\s+|console\s+|runtime\s+)?(?:errors?|overflow(?:ing)?|overlap(?:ping)?|broken|clipped|blank|missing|unstyled)\b/gi;
+
+const VISUAL_BLOCKING_KEYWORD_REGEX =
+  /\b(?:blank|unstyled|raw\s+html|missing\s+component|missing\s+feature|broken|overlap(?:ping|s)?|clipped|overflow(?:ing)?|unreadable|wrong\s+font\s+size|pageerror|runtime\s+error|console\s+error|syntax\s+error|error|crash(?:ed|es)?|empty\s+page|white\s+screen)\b/i;
+
+const VISUAL_ADVISORY_KEYWORD_REGEX =
+  /\b(?:padding|margin|spacing|polish|minor|subtle|could\s+be\s+improved|advisory|aesthetics?|cosmetic|nitpick|slightly|refine|whitespace|visual\s+hierarchy)\b/i;
+
+function stripNegatedVisualPhrases(text: string): string {
+  return text.replace(NEGATED_DEFECT_REGEX, ' ');
+}
+
+/**
+ * Deterministic Blocking vs Advisory Visual Decision Gate.
+ * Forces `completed` with advisory notes when Deterministic Audit passed and Vision LLM only
+ * raises cosmetic/aesthetic polish concerns (even if marked `severity: 'high'`).
+ */
+export function classifyVisualReviewDecision(
+  deterministicAuditPassed: boolean,
+  visionResult: VisionReviewResultInput,
+): VisualReviewClassification {
+  const advisoryNotes: string[] = [];
+  const blockingReasons: string[] = [];
+
+  if (!deterministicAuditPassed) {
+    blockingReasons.push('Deterministic Playwright Layout Audit failed.');
+  }
+  if (visionResult.hasCriticalRuntimeError) {
+    blockingReasons.push('Critical runtime pageerror/console.error observed in browser capture.');
+  }
+
+  for (const issue of visionResult.issues) {
+    const combinedText = `${issue.description} ${issue.suggestedFix ?? ''}`.trim();
+    const cleaned = stripNegatedVisualPhrases(combinedText);
+    const hasBlockingKeyword = VISUAL_BLOCKING_KEYWORD_REGEX.test(cleaned);
+    const hasAdvisoryKeyword = VISUAL_ADVISORY_KEYWORD_REGEX.test(cleaned);
+    const formattedNote = issue.suggestedFix
+      ? `${issue.description} (${issue.suggestedFix})`
+      : issue.description;
+
+    if (hasBlockingKeyword) {
+      blockingReasons.push(formattedNote);
+    } else if (hasAdvisoryKeyword || issue.severity !== 'high') {
+      advisoryNotes.push(formattedNote);
+    } else {
+      blockingReasons.push(formattedNote);
+    }
+  }
+
+  if (
+    blockingReasons.length === 0 &&
+    visionResult.issues.length === 0 &&
+    !visionResult.passed
+  ) {
+    const summaryText = visionResult.summary ?? '';
+    const cleanedSummary = stripNegatedVisualPhrases(summaryText);
+    if (VISUAL_BLOCKING_KEYWORD_REGEX.test(cleanedSummary)) {
+      blockingReasons.push(summaryText);
+    } else if (VISUAL_ADVISORY_KEYWORD_REGEX.test(cleanedSummary)) {
+      if (summaryText.trim().length > 0) {
+        advisoryNotes.push(summaryText.trim());
+      }
+    } else {
+      blockingReasons.push(
+        summaryText.trim().length > 0
+          ? summaryText.trim()
+          : 'Vision Reviewer marked failed without passing criteria.',
+      );
+    }
+  }
+
+  if (blockingReasons.length > 0) {
+    return {
+      decision: 'retry',
+      downgradedAdvisory: false,
+      blockingReasons,
+      advisoryNotes,
+    };
+  }
+
+  return {
+    decision: 'completed',
+    downgradedAdvisory: !visionResult.passed,
+    blockingReasons: [],
+    advisoryNotes,
+  };
+}
+
 const UNSAFE_DIRECT_NODE_PATTERN = /["'`;|&<>(){}$*?]/;
 const INLINE_NODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
 
@@ -545,8 +655,9 @@ export class VisualReviewerAgent implements AgentStepHandler {
       '  "issues": [{ "viewport": "1440" | "390" | "both", "severity": "high" | "medium" | "low", "description": "...", "suggestedFix": "..." }],',
       '  "summary": "<concise 1-2 sentence Thai/English visual review summary>"',
       '}',
-      'Rule 1: Fail ("passed": false with at least one "severity": "high" issue) ONLY for real blocking visual/functional defects (blank page, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, missing core feature from SPEC.md, broken images, or runtime errors).',
+      'Rule 1: Fail ("passed": false with at least one "severity": "high" issue) ONLY for real blocking visual/functional defects (blank page, unstyled/raw HTML, missing component/core feature, severe overlapping or clipped text, horizontal overflow on 390px, unreadable contrast, wrong font size on headings/body, broken images, or runtime errors).',
       'Rule 2: NEVER fail by guessing exact CSS pixel numbers (e.g. estimating whether a heading is 72px vs 64px, exact margin px, or exact hex shade) from a compressed screenshot when Deterministic Playwright Audit already verified typography & layout.',
+      'Rule 3: Pure aesthetic polish suggestions (padding, margin, spacing, minor alignment, subtle visual tweaks) MUST pass ("passed": true) and go into low-severity advisory notes rather than triggering a retry.',
     ].join('\n');
 
     const mastery = ROLE_MASTERY_PROFILES.visual_reviewer;
@@ -613,37 +724,39 @@ export class VisualReviewerAgent implements AgentStepHandler {
       const visionIssues = parsed !== null ? parseVisionIssues(parsed.issues) : [];
       const visionPassed =
         parsed !== null && typeof parsed.passed === 'boolean' ? parsed.passed : true;
+      const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
 
       const hasCriticalRuntimeError = captures.some(
         (c) => c.pageErrors.length > 0 || c.consoleErrors.length > 0,
       );
-      const hasHighSeverityVisionIssue = visionIssues.some((issue) => issue.severity === 'high');
-      const onlyNonBlockingPolish =
-        !visionPassed &&
-        domEval.passed &&
-        !hasCriticalRuntimeError &&
-        visionIssues.length > 0 &&
-        !hasHighSeverityVisionIssue;
+      const deterministicAuditPassed = layoutAudit.passed && domEval.passed;
+      const classification = classifyVisualReviewDecision(deterministicAuditPassed, {
+        passed: visionPassed,
+        issues: visionIssues,
+        ...(rawSummary !== undefined ? { summary: rawSummary } : {}),
+        hasCriticalRuntimeError,
+      });
 
-      passed = (visionPassed || onlyNonBlockingPolish) && !hasCriticalRuntimeError;
+      passed = classification.decision === 'completed';
 
       reportIssuesLines = [
         ...layoutAudit.violations.map(
           (v) =>
             `- **[${v.severity.toUpperCase()} · ${v.viewport}px]** ${v.category}: ${v.message} → Fix: ${v.fixHint}`,
         ),
-        ...visionIssues.map(
-          (i) =>
-            `- **[${i.severity.toUpperCase()} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`,
-        ),
+        ...visionIssues.map((i) => {
+          const isAdvisoryTag =
+            classification.decision === 'completed' && !classification.blockingReasons.length;
+          const level = isAdvisoryTag ? `ADVISORY/${i.severity.toUpperCase()}` : i.severity.toUpperCase();
+          return `- **[${level} · ${i.viewport}]** ${i.description} → Fix: ${i.suggestedFix}`;
+        }),
         ...domEval.issues.map(
           (d) => `- **[RUNTIME · ${d.viewport}px]** ${d.message}`,
         ),
       ];
 
-      const rawSummary = parsed !== null ? readNonEmptyString(parsed, 'summary') : undefined;
-      summary = onlyNonBlockingPolish
-        ? `Visual Reviewer passed with minor advisory notes (${viewportMetricsSummary}): ${rawSummary ?? `${visionIssues.length} minor polish note(s).`}`
+      summary = classification.downgradedAdvisory
+        ? `Visual Reviewer passed with minor advisory notes (${viewportMetricsSummary}): ${rawSummary ?? `${Math.max(1, classification.advisoryNotes.length)} minor polish note(s).`}`
         : (rawSummary !== undefined
           ? `${rawSummary} [${viewportMetricsSummary}]`
           : passed

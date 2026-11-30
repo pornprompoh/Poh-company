@@ -3,9 +3,14 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { LessonEntry, SkillPromotionResult } from './memory-types.js';
+import {
+  ARCHIVE_AFTER_CLEAN_RUNS,
+  MAX_PROMOTED_RULES_PER_ROLE as GOVERNOR_MAX_PROMOTED_RULES_PER_ROLE,
+  computeLessonUtilityScore,
+} from './rule-governor.js';
 
 export const PROMOTION_THRESHOLD = 3;
-export const MAX_PROMOTED_RULES_PER_ROLE = 8;
+export const MAX_PROMOTED_RULES_PER_ROLE = GOVERNOR_MAX_PROMOTED_RULES_PER_ROLE;
 export const PROMOTED_SKILLS_SUBDIR = 'promoted-skills';
 const MAX_PROMOTED_TRIGGERS = 16;
 
@@ -139,10 +144,10 @@ async function writeTextAtomically(filePath: string, content: string): Promise<v
 
 /**
  * Deterministic 0-LLM Auto-Skill Promoter:
- * - Selects lessons for `roleKey` with `hitCount >= PROMOTION_THRESHOLD` (3)
- * - Ranks by `hitCount` desc then `lastSeenAt` desc, capping at `MAX_PROMOTED_RULES_PER_ROLE` (8)
+ * - Selects lessons for `roleKey` with `hitCount >= PROMOTION_THRESHOLD` (3) excluding decayed/superseded rules
+ * - Ranks by utility score desc then `lastSeenAt` desc, capping at `MAX_PROMOTED_RULES_PER_ROLE` (6)
  * - Writes `<memoryRootDir>/promoted-skills/<companySlug>/<roleKey>.md` atomically & idempotently
- * - Sets `promotedAt` on promoted entries and clears `promotedAt` on any entry demoted out of Top 8
+ * - Sets `promotedAt` on promoted entries and clears `promotedAt` on any entry demoted out of Top 6
  */
 export async function syncPromotedSkillsForRole(options: {
   readonly memoryRootDir: string;
@@ -150,6 +155,7 @@ export async function syncPromotedSkillsForRole(options: {
   readonly roleKey: string;
   readonly lessons: readonly LessonEntry[];
   readonly nowIso?: string;
+  readonly nowMs?: number;
   readonly threshold?: number;
   readonly maxRules?: number;
 }): Promise<{
@@ -159,16 +165,22 @@ export async function syncPromotedSkillsForRole(options: {
   const threshold = options.threshold ?? PROMOTION_THRESHOLD;
   const maxRules = options.maxRules ?? MAX_PROMOTED_RULES_PER_ROLE;
   const nowIso = options.nowIso ?? new Date().toISOString();
+  const nowMs = options.nowMs ?? (Date.parse(nowIso) || Date.now());
   const roleLower = options.roleKey.trim().toLowerCase();
 
   const eligible = options.lessons
     .filter(
       (entry) =>
-        entry.roleKey.trim().toLowerCase() === roleLower && entry.hitCount >= threshold,
+        entry.roleKey.trim().toLowerCase() === roleLower &&
+        entry.hitCount >= threshold &&
+        entry.supersededByGuardrail !== true &&
+        (entry.cleanRunsSinceLastHit ?? 0) < ARCHIVE_AFTER_CLEAN_RUNS,
     )
     .sort((a, b) => {
-      if (b.hitCount !== a.hitCount) {
-        return b.hitCount - a.hitCount;
+      const scoreDiff =
+        computeLessonUtilityScore(b, nowMs) - computeLessonUtilityScore(a, nowMs);
+      if (Math.abs(scoreDiff) > 1e-6) {
+        return scoreDiff;
       }
       return b.lastSeenAt.localeCompare(a.lastSeenAt);
     });

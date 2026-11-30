@@ -9,7 +9,8 @@ export type ContextBudgetSectionKey =
   | 'contracts'
   | 'repo_map'
   | 'lessons'
-  | 'skills';
+  | 'skills'
+  | 'golden_example';
 
 export interface ContextBudgetInput {
   readonly taskAndErrors: string;
@@ -17,6 +18,7 @@ export interface ContextBudgetInput {
   readonly repoMap?: string;
   readonly lessons?: string;
   readonly skills?: string;
+  readonly goldenExample?: string;
   readonly targetProvider?: LlmProvider;
   readonly maxTotalChars?: number;
 }
@@ -29,6 +31,7 @@ export interface ContextBudgetResult {
 }
 
 const TRIM_ORDER_LOWEST_FIRST: readonly Exclude<ContextBudgetSectionKey, 'task_and_errors'>[] = [
+  'golden_example',
   'skills',
   'lessons',
   'repo_map',
@@ -63,6 +66,7 @@ function joinActiveSections(sections: Record<ContextBudgetSectionKey, string>): 
     'repo_map',
     'lessons',
     'skills',
+    'golden_example',
   ];
   const parts: string[] = [];
   for (const key of orderedKeys) {
@@ -75,8 +79,8 @@ function joinActiveSections(sections: Record<ContextBudgetSectionKey, string>): 
 }
 
 /**
- * Pure 5-Level Priority Context Budget Guard:
- * Trims lower-priority context blocks first (`skills` -> `lessons` -> `repo_map` -> `contracts`)
+ * Pure 6-Level Priority Context Budget Guard:
+ * Trims lower-priority context blocks first (`golden_example` -> `skills` -> `lessons` -> `repo_map` -> `contracts`)
  * to stay strictly under `maxTotalChars` (defaulting to the target provider's safe input budget),
  * and NEVER drops `task_and_errors`.
  */
@@ -93,6 +97,7 @@ export function assembleBudgetedContext(input: ContextBudgetInput): ContextBudge
     repo_map: (input.repoMap ?? '').trim(),
     lessons: (input.lessons ?? '').trim(),
     skills: (input.skills ?? '').trim(),
+    golden_example: (input.goldenExample ?? '').trim(),
   };
 
   const trimmedSet = new Set<ContextBudgetSectionKey>();

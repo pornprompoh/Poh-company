@@ -10,6 +10,7 @@ import { runDevSelfCorrectionLoop } from '../orchestrator/dev-self-correction-lo
 import { patchFileInSandbox } from '../tools/patch-file-tool.js';
 import type { TerminalCommandResult } from '../tools/terminal-whitelist.tool.js';
 import { AGENTS_ROOT_DIR } from '../workspace/artifact-paths.js';
+import { FileOwnershipError } from '../workspace/file-ownership-guard.js';
 import {
   ROLE_MASTERY_PROFILES,
   composeSpecialistSystemPrompt,
@@ -283,6 +284,10 @@ export class FrontendDevAgent implements AgentStepHandler {
       repoMap: `Compact Repo Map (Files & Real Exports):\n${repoMapMarkdown}`,
       lessons: suppressSkillsAndLessonsForRedesign ? '' : (context.lessonsLearned ?? ''),
       skills: suppressSkillsAndLessonsForRedesign ? '' : (context.roleSkills ?? ''),
+      goldenExample:
+        retryDecision !== undefined || suppressSkillsAndLessonsForRedesign
+          ? ''
+          : (context.goldenExample ?? ''),
       ...(targetProvider.kind === 'llm' ? { targetProvider: targetProvider.provider } : {}),
     });
     if (budgetedContext.trimmedSections.length > 0) {
@@ -365,7 +370,10 @@ export class FrontendDevAgent implements AgentStepHandler {
       if (patchToApply.patches !== undefined && patchToApply.patches.length > 0) {
         assertDerivedToolAllowed(context.agent, 'patch_file', context.roleKey);
         for (const patchOp of patchToApply.patches) {
-          const patchRes = await patchFileInSandbox(context.sandbox, patchOp);
+          const patchRes = await patchFileInSandbox(context.sandbox, {
+            ...patchOp,
+            roleKey: context.roleKey,
+          });
           if (patchRes.ok) {
             writtenFilesSet.add(patchRes.path);
             touchedThisPass.push(patchRes.path);
@@ -389,9 +397,26 @@ export class FrontendDevAgent implements AgentStepHandler {
           if (file.path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === 'package.json') {
             contentToWrite = await preserveExistingBackendScripts(context, file.content);
           }
-          const result = await context.sandbox.writeFile(file.path, contentToWrite);
-          writtenFilesSet.add(result.path);
-          touchedThisPass.push(result.path);
+          try {
+            const result = await context.sandbox.writeFile(file.path, contentToWrite, {
+              roleKey: context.roleKey,
+            });
+            writtenFilesSet.add(result.path);
+            touchedThisPass.push(result.path);
+          } catch (writeErr: unknown) {
+            if (writeErr instanceof FileOwnershipError) {
+              patchFailures.push(`${file.path}: ${writeErr.message}`);
+              await context.hybridContext.writeRawLog(context.sandbox, {
+                projectId: context.project.id,
+                nodeId: context.node.id,
+                roleKey: context.roleKey,
+                event: 'frontend_dev_file_ownership_denied',
+                note: writeErr.message,
+              });
+              continue;
+            }
+            throw writeErr;
+          }
         }
       }
 
@@ -456,6 +481,8 @@ export class FrontendDevAgent implements AgentStepHandler {
     // Deterministic Self-Check & Bounded Inner Self-Correction Loop (syntax, JSON, imports/exports)
     let selfCheckAttempts = 0;
     let selfCheckPassed = true;
+    let recordedLessonFingerprints: readonly string[] = [];
+    let recordedDpoPairsCount = 0;
     if (writtenFilesSet.size > 0 && !context.abortSignal.aborted) {
       const selfCheckLoop = await runDevSelfCorrectionLoop({
         sandbox: context.sandbox,
@@ -468,6 +495,9 @@ export class FrontendDevAgent implements AgentStepHandler {
                 companySlug: context.company.slug,
                 ...(context.detectedStacks !== undefined
                   ? { stackTags: context.detectedStacks }
+                  : {}),
+                ...(context.datasetCollectionEnabled !== undefined
+                  ? { datasetCollectionEnabled: context.datasetCollectionEnabled }
                   : {}),
               },
             }
@@ -516,12 +546,17 @@ export class FrontendDevAgent implements AgentStepHandler {
             rawOutput: fixCompletion.content,
           });
 
+          fixCtx.reportModelOutput?.(fixCompletion.content);
           const parsedFix = parseStructuredCodePatch(fixCompletion.content);
           return applyPatchFiles(parsedFix);
         },
       });
       selfCheckAttempts = selfCheckLoop.attempts;
       selfCheckPassed = selfCheckLoop.passed;
+      if (selfCheckLoop.recordedLessonFingerprints !== undefined) {
+        recordedLessonFingerprints = selfCheckLoop.recordedLessonFingerprints;
+      }
+      recordedDpoPairsCount = selfCheckLoop.recordedDpoPairsCount ?? 0;
     }
 
     let buildRun = await runFrontendBuildSafely(context, activePatch);
@@ -739,6 +774,9 @@ export class FrontendDevAgent implements AgentStepHandler {
       decision: 'next',
       summary,
       stepStatus: buildFailedFinal ? 'warning' : 'completed',
+      touchedFiles: writtenFiles,
+      ...(recordedLessonFingerprints.length > 0 ? { recordedLessonFingerprints } : {}),
+      ...(recordedDpoPairsCount > 0 ? { recordedDpoPairsCount } : {}),
     };
   }
 }

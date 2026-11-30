@@ -3,12 +3,14 @@ import {
   resolveArtifactReadRelativePath,
   resolveArtifactWriteRelativePath,
 } from '../workspace/artifact-paths.js';
+import { checkFileWriteOwnership } from '../workspace/file-ownership-guard.js';
 import type { FileSandboxTool } from './file-sandbox.tool.js';
 
 export interface PatchFileInput {
   readonly path: string;
   readonly search: string;
   readonly replace: string;
+  readonly roleKey?: string;
 }
 
 export interface PatchFileResult {
@@ -107,6 +109,17 @@ export async function patchFileInSandbox(
     safeRelativePath,
   );
   const effectiveWritePath = resolveArtifactWriteRelativePath(safeRelativePath);
+  const effectiveRoleKey = input.roleKey ?? sandbox.roleKey;
+  const ownership = checkFileWriteOwnership(effectiveRoleKey, effectiveWritePath);
+  if (!ownership.allowed) {
+    return {
+      ok: false,
+      path: effectiveWritePath,
+      message:
+        ownership.reason ??
+        `FILE_OWNERSHIP_DENIED: role "${ownership.roleKey}" cannot modify "${effectiveWritePath}".`,
+    };
+  }
   await sandbox.resolveSafePath(effectiveReadPath);
 
   if (!(await sandbox.exists(effectiveReadPath))) {
@@ -146,7 +159,11 @@ export async function patchFileInSandbox(
     const endLine = startLine + Math.max(0, replaceLineCount - 1);
     const totalLines = updatedContent.length === 0 ? 0 : updatedContent.split(/\r?\n/).length;
 
-    await sandbox.writeFile(effectiveWritePath, updatedContent);
+    await sandbox.writeFile(
+      effectiveWritePath,
+      updatedContent,
+      effectiveRoleKey !== undefined ? { roleKey: effectiveRoleKey } : undefined,
+    );
     return {
       ok: true,
       path: effectiveWritePath,
@@ -199,7 +216,11 @@ export async function patchFileInSandbox(
     const endLine = startLine + Math.max(0, effectiveReplaceLines.length - 1);
     const totalLines = nextLines.length;
 
-    await sandbox.writeFile(effectiveWritePath, updatedContent);
+    await sandbox.writeFile(
+      effectiveWritePath,
+      updatedContent,
+      effectiveRoleKey !== undefined ? { roleKey: effectiveRoleKey } : undefined,
+    );
     return {
       ok: true,
       path: effectiveWritePath,

@@ -11,7 +11,11 @@ import { ModelRouter } from '../../llm/model-router.js';
 import { OllamaClient } from '../../llm/ollama-client.js';
 import { RateLimiter } from '../../llm/rate-limiter.js';
 import { ProcessManagerTool } from '../../tools/process-manager.tool.js';
-import { extractLessonsDeterministically, sanitizeLessonRule } from '../lesson-extractor.js';
+import {
+  extractGenericUnknownErrorLesson,
+  extractLessonsDeterministically,
+  sanitizeLessonRule,
+} from '../lesson-extractor.js';
 import {
   DEFAULT_MEMORY_MAX_CHARS,
   retrieveLessonsForRole,
@@ -83,7 +87,7 @@ test('memory-store persists atomically outside project repo, deduplicates via fi
     assert.ok(loaded.lessons[0]?.stackTags.includes('node-esm'));
     assert.ok(loaded.lessons[0]?.stackTags.includes('node-test'));
 
-    // 3. Enforce per-role cap of 30 lessons (genuinely distinct rules so Jaccard stays low)
+    // 3. Enforce per-role cap of 25 active lessons (spread across multiple categories so 4/category cap allows 25+ before role eviction)
     const domains = [
       'navbar', 'footer', 'sidebar', 'modal', 'tooltip', 'carousel', 'accordion',
       'dropdown', 'pagination', 'breadcrumb', 'calendar', 'datepicker', 'slider',
@@ -91,11 +95,15 @@ test('memory-store persists atomically outside project repo, deduplicates via fi
       'toast', 'banner', 'badge', 'avatar', 'skeleton', 'spinner', 'stepper',
       'timeline', 'treeview', 'datagrid', 'sparkline', 'heatmap', 'kanban', 'gantt', 'ribbon',
     ];
+    const spreadCategories = [
+      'syntax', 'export', 'import', 'missing_asset', 'dom_sync',
+      'runtime', 'typography', 'layout', 'api', 'qa', 'build', 'general',
+    ] as const;
     const manyDrafts = domains.map((domain, idx) => ({
       roleKey: 'frontend_dev',
-      category: 'layout' as const,
+      category: spreadCategories[idx % spreadCategories.length]!,
       rule: `Stabilize ${domain} spacing${idx} height${idx} alignment${idx} padding${idx} border${idx}.`,
-      fingerprint: `layout:unique-${domain}-${idx}`,
+      fingerprint: `${spreadCategories[idx % spreadCategories.length]!}:unique-${domain}-${idx}`,
       stackTags: ['static-html'],
       keywords: [domain],
     }));
@@ -419,4 +427,49 @@ test('Orchestrator records preventive missing_asset lesson on loop_ceiling_pause
   } finally {
     await rm(tempWorkspace, { recursive: true, force: true });
   }
+});
+
+test('Generic Unknown-Error Fallback Extractor generalizes unseen errors cleanly without leaking local paths/ports and generates stable cross-project fingerprints', () => {
+  const stackA = extractGenericUnknownErrorLesson({
+    roleKey: 'backend_dev',
+    rawErrorText:
+      'RangeError: Maximum call stack size exceeded at D:\\poh-company\\software-house\\app\\src\\calc.js:44',
+    stackTags: ['node-esm'],
+    retrySourceRole: 'qa_engineer',
+  });
+  const stackB = extractGenericUnknownErrorLesson({
+    roleKey: 'backend_dev',
+    rawErrorText:
+      'RangeError: Maximum call stack size exceeded at /Users/dev/other-project/utils/tree.js:128:12',
+    stackTags: ['node-esm'],
+  });
+
+  assert.ok(stackA !== null);
+  assert.ok(stackB !== null);
+  assert.equal(stackA.category, 'runtime');
+  assert.ok(stackA.rule.length <= 180);
+  assert.equal(stackA.rule.includes('D:\\'), false);
+  assert.equal(stackB.rule.includes('/Users/'), false);
+  assert.equal(stackA.fingerprint, stackB.fingerprint);
+  assert.ok(stackA.fingerprint.startsWith('generic:rangeerror:'));
+
+  const corsA = extractLessonsDeterministically({
+    roleKey: 'frontend_dev',
+    retrySourceRole: 'visual_reviewer',
+    retryFeedback:
+      'CORS policy blocked request from [http://127.0.0.1:4100](http://127.0.0.1:4100)',
+  });
+  const corsB = extractLessonsDeterministically({
+    roleKey: 'frontend_dev',
+    retrySourceRole: 'visual_reviewer',
+    retryFeedback: 'CORS policy blocked request from http://localhost:5173/dashboard',
+  });
+
+  assert.equal(corsA.length, 1);
+  assert.equal(corsB.length, 1);
+  assert.ok(corsA[0]!.rule.length <= 180);
+  assert.equal(corsA[0]!.rule.includes('127.0.0.1'), false);
+  assert.equal(corsA[0]!.rule.includes('4100'), false);
+  assert.equal(corsA[0]!.fingerprint, corsB[0]!.fingerprint);
+  assert.ok(corsA[0]!.fingerprint.startsWith('generic:cors:'));
 });

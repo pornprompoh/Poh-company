@@ -10,6 +10,7 @@ import {
 import { loadApiContract } from '../contracts/contract-loader.js';
 import type { FileSandboxTool } from '../tools/file-sandbox.tool.js';
 import { verifyApiContractStatic } from './contract-verifier.js';
+import { runDomSyncAndBuildCheck } from './dom-sync-check.js';
 import { runHtmlAssetCheck } from './html-asset-check.js';
 
 const execFileAsync = promisify(execFile);
@@ -27,7 +28,10 @@ export type SelfCheckCategory =
   | 'import'
   | 'export'
   | 'typecheck'
-  | 'missing_asset';
+  | 'missing_asset'
+  | 'dom_sync'
+  | 'build_script'
+  | 'css';
 
 export interface SelfCheckIssue {
   readonly category: SelfCheckCategory;
@@ -567,6 +571,20 @@ export async function runDevSelfCheck(
     touchedFiles: requested,
   });
   issues.push(...htmlAssetIssues);
+
+  const domSyncIssues = await runDomSyncAndBuildCheck(sandbox, {
+    touchedFiles: requested,
+    ...(options.roleKey !== undefined ? { roleKey: options.roleKey } : {}),
+  });
+  for (const domIssue of domSyncIssues) {
+    issues.push({
+      category: domIssue.category,
+      file: domIssue.file,
+      ...(domIssue.line !== undefined ? { line: domIssue.line } : {}),
+      message: domIssue.message,
+      ...(domIssue.suggestion !== undefined ? { suggestion: domIssue.suggestion } : {}),
+    });
+  }
 
   const apiContract = await loadApiContract(sandbox);
   if (apiContract !== null) {

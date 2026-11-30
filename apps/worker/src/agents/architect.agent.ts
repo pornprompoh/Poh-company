@@ -78,6 +78,11 @@ export class ArchitectAgent implements AgentStepHandler {
       context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
         ? `\n${context.lessonsLearned}`
         : '',
+      context.goldenExample !== undefined &&
+      context.goldenExample.length > 0 &&
+      context.retryDecision === undefined
+        ? `\n${context.goldenExample}`
+        : '',
       '',
       'Respond with ONLY a valid JSON object matching:',
       '{',

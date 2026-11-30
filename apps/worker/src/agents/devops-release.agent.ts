@@ -150,6 +150,11 @@ export class DevOpsReleaseAgent implements AgentStepHandler {
       context.lessonsLearned !== undefined && context.lessonsLearned.length > 0
         ? `\n${context.lessonsLearned}\n`
         : '',
+      context.goldenExample !== undefined &&
+      context.goldenExample.length > 0 &&
+      context.retryDecision === undefined
+        ? `\n${context.goldenExample}\n`
+        : '',
       'Respond with ONLY a valid JSON object matching:',
       '{',
       '  "prTitle": "<concise conventional PR title>",',

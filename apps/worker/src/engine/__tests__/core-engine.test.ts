@@ -1319,4 +1319,574 @@ describe('Phase 2 Step 2.3 — Core Engine & Guardrails', () => {
     assert.ok(truncated.includes('TAIL_NEWEST_REVISION_TOKEN'));
     assert.ok(truncated.includes('...[older middle truncated]...'));
   });
+
+  it('Step 6.14: Orchestrator enforces sandbox.forRole ownership, never skips backend_dev on initial build, and skips backend_dev -> qa_engineer on visual UI-only retry', async () => {
+    const company: Company = {
+      id: 'comp-routing-614',
+      slug: 'software-house',
+      name: 'Poh Software House',
+      domain_type: 'software_house',
+      workflow_graph: {
+        nodes: [
+          { id: 'frontend_dev', position: { x: 0, y: 0 }, data: { role_key: 'frontend_dev', label: 'FE' } },
+          { id: 'backend_dev', position: { x: 100, y: 0 }, data: { role_key: 'backend_dev', label: 'BE' } },
+          { id: 'qa_engineer', position: { x: 200, y: 0 }, data: { role_key: 'qa_engineer', label: 'QA' } },
+          { id: 'visual_reviewer', position: { x: 300, y: 0 }, data: { role_key: 'visual_reviewer', label: 'Vis' } },
+          { id: 'devops_release', position: { x: 400, y: 0 }, data: { role_key: 'devops_release', label: 'Ops' } },
+        ],
+        edges: [
+          { id: 'e1', source: 'frontend_dev', target: 'backend_dev' },
+          { id: 'e2', source: 'backend_dev', target: 'qa_engineer' },
+          { id: 'e3', source: 'qa_engineer', target: 'visual_reviewer' },
+          { id: 'e4', source: 'visual_reviewer', target: 'devops_release' },
+          { id: 'e-vis-retry', source: 'visual_reviewer', target: 'frontend_dev', data: { kind: 'retry' } },
+        ],
+      },
+    };
+
+    const projectState: Project = {
+      id: 'proj-routing-614',
+      company_id: company.id,
+      worker_id: null,
+      slug: 'routing-614-app',
+      title: 'Routing 614 App',
+      prompt: 'Build pocket ledger app',
+      status: 'queued',
+      current_node_id: null,
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const hybridContext = new HybridContextService({
+      store: {
+        async insertProjectMessage() {
+          return;
+        },
+        async broadcastEvent() {
+          return;
+        },
+      },
+    });
+
+    const processManager = createMockProcessManager([]);
+    const pauseController = new PauseController({
+      workerId: 'worker-test',
+      processManager,
+      store: {
+        async markProjectPaused() {
+          projectState.status = 'paused';
+        },
+        async subscribe() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    const orchestrator = new Orchestrator({
+      workerId: 'worker-test',
+      workspaceRoot: tempWorkspaceRoot,
+      hybridContext,
+      pauseController,
+      modelRouter: createMockModelRouter(),
+      processManager,
+      store: {
+        async claimNextQueuedProject(workerId: string) {
+          if (projectState.status !== 'queued') {
+            return null;
+          }
+          projectState.status = 'running';
+          projectState.worker_id = workerId;
+          return { ...projectState };
+        },
+        async loadCompany() {
+          return company;
+        },
+        async loadCompanyAgents() {
+          return [];
+        },
+        async updateProject(_projectId, patch) {
+          Object.assign(projectState, patch);
+        },
+        async subscribeQueuedProjects() {
+          return async () => undefined;
+        },
+      },
+    });
+
+    const executedRoles: string[] = [];
+    let backendOwnershipBlocked = false;
+    let visualPassCount = 0;
+
+    orchestrator.registerAgentHandler('frontend_dev', {
+      async execute(ctx) {
+        executedRoles.push(ctx.roleKey);
+        await ctx.sandbox.writeFile('public/index.html', '<!doctype html><html><body><h1 id="t">App</h1></body></html>');
+        await ctx.sandbox.writeFile('public/styles.css', 'body { margin: 0; color: #f4f4f5; background: #09090b; padding: 16px; }\n');
+        return {
+          decision: 'next',
+          summary: 'Updated UI layout CSS.',
+          touchedFiles: ['public/index.html', 'public/styles.css'],
+        };
+      },
+    });
+
+    orchestrator.registerAgentHandler('backend_dev', {
+      async execute(ctx) {
+        executedRoles.push(ctx.roleKey);
+        try {
+          await ctx.sandbox.writeFile('public/styles.css', '/* should be denied */');
+        } catch (err: unknown) {
+          if (err instanceof Error && err.message.includes('FILE_OWNERSHIP_DENIED')) {
+            backendOwnershipBlocked = true;
+          }
+        }
+        await ctx.sandbox.writeFile('server.mjs', 'export function createAppServer() { return null; }\n');
+        return {
+          decision: 'next',
+          summary: 'Created server.mjs',
+          touchedFiles: ['server.mjs'],
+        };
+      },
+    });
+
+    orchestrator.registerAgentHandler('qa_engineer', {
+      async execute(ctx) {
+        executedRoles.push(ctx.roleKey);
+        return { decision: 'next', summary: 'QA passed' };
+      },
+    });
+
+    orchestrator.registerAgentHandler('visual_reviewer', {
+      async execute(ctx) {
+        executedRoles.push(ctx.roleKey);
+        visualPassCount += 1;
+        if (visualPassCount === 1) {
+          return {
+            decision: 'retry',
+            retryTargetNodeId: 'frontend_dev',
+            summary: 'Horizontal overflow on 390px',
+          };
+        }
+        return { decision: 'next', summary: 'Visual check passed' };
+      },
+    });
+
+    orchestrator.registerAgentHandler('devops_release', {
+      async execute(ctx) {
+        executedRoles.push(ctx.roleKey);
+        return { decision: 'done', summary: 'Released cleanly', projectStatusUpdate: 'done' };
+      },
+    });
+
+    await orchestrator.processNextQueuedProject();
+
+    assert.equal(backendOwnershipBlocked, true);
+    assert.deepEqual(executedRoles, [
+      'frontend_dev',
+      'backend_dev',
+      'qa_engineer',
+      'visual_reviewer',
+      'frontend_dev',
+      'qa_engineer',
+      'visual_reviewer',
+      'devops_release',
+    ]);
+    assert.equal(projectState.status, 'done');
+  });
+
+  it('Step 6.15: Orchestrator calls recordCleanProjectRun on clean completion to advance unhit cleanRunsSinceLastHit while preserving hit lessons', async () => {
+    const isolatedRoot = await mkdtemp(path.join(os.tmpdir(), 'poh-clean-run-orch-'));
+    try {
+      const { loadCompanyLessons, recordLessons, resolveMemoryRootDir } = await import(
+        '../../memory/memory-store.js'
+      );
+      const memoryRootDir = resolveMemoryRootDir(isolatedRoot);
+      await recordLessons({
+        memoryRootDir,
+        companySlug: 'software-house',
+        drafts: [
+          {
+            roleKey: 'frontend_dev',
+            category: 'layout',
+            rule: 'Prevent horizontal overflow across 390px cards cleanly.',
+            fingerprint: 'layout:unhit-rule',
+            stackTags: ['static-html'],
+            keywords: ['overflow', '390px'],
+          },
+          {
+            roleKey: 'backend_dev',
+            category: 'export',
+            rule: 'Always export createAppServer cleanly from server entry.',
+            fingerprint: 'export:hit-in-run',
+            stackTags: ['node-esm'],
+            keywords: ['createappserver'],
+          },
+        ],
+        nowIso: '2026-11-30T10:00:00.000Z',
+      });
+
+      const company: Company = {
+        id: 'comp-clean-615',
+        slug: 'software-house',
+        name: 'Poh Software House',
+        domain_type: 'software_house',
+        workflow_graph: {
+          nodes: [
+            { id: 'backend_dev', position: { x: 0, y: 0 }, data: { role_key: 'backend_dev', label: 'BE' } },
+            { id: 'devops_release', position: { x: 100, y: 0 }, data: { role_key: 'devops_release', label: 'Ops' } },
+          ],
+          edges: [{ id: 'e1', source: 'backend_dev', target: 'devops_release' }],
+        },
+      };
+
+      const projectState: Project = {
+        id: 'proj-clean-615',
+        company_id: company.id,
+        worker_id: null,
+        slug: 'clean-615-app',
+        title: 'Clean 615 App',
+        prompt: 'Build clean app',
+        status: 'queued',
+        current_node_id: null,
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      };
+
+      const hybridContext = new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      });
+      const processManager = createMockProcessManager([]);
+      const pauseController = new PauseController({
+        workerId: 'worker-test',
+        processManager,
+        store: {
+          async markProjectPaused() {
+            projectState.status = 'paused';
+          },
+          async subscribe() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      const orchestrator = new Orchestrator({
+        workerId: 'worker-test',
+        workspaceRoot: isolatedRoot,
+        memoryRootDir,
+        hybridContext,
+        pauseController,
+        modelRouter: createMockModelRouter(),
+        processManager,
+        store: {
+          async claimNextQueuedProject(workerId: string) {
+            if (projectState.status !== 'queued') {
+              return null;
+            }
+            projectState.status = 'running';
+            projectState.worker_id = workerId;
+            return { ...projectState };
+          },
+          async loadCompany() {
+            return company;
+          },
+          async loadCompanyAgents() {
+            return [];
+          },
+          async updateProject(_projectId, patch) {
+            Object.assign(projectState, patch);
+          },
+          async subscribeQueuedProjects() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      orchestrator.registerAgentHandler('backend_dev', {
+        async execute() {
+          return {
+            decision: 'next',
+            summary: 'Fixed export during self-check.',
+            recordedLessonFingerprints: ['export:hit-in-run'],
+          };
+        },
+      });
+      orchestrator.registerAgentHandler('devops_release', {
+        async execute() {
+          return { decision: 'done', summary: 'Released cleanly', projectStatusUpdate: 'done' };
+        },
+      });
+
+      await orchestrator.processNextQueuedProject();
+      assert.equal(projectState.status, 'done');
+
+      const afterStore = await loadCompanyLessons({ memoryRootDir, companySlug: 'software-house' });
+      const feLesson = afterStore.lessons.find((l) => l.fingerprint === 'layout:unhit-rule');
+      const beLesson = afterStore.lessons.find((l) => l.fingerprint === 'export:hit-in-run');
+      assert.equal(feLesson?.cleanRunsSinceLastHit, 1);
+      assert.equal(beLesson?.cleanRunsSinceLastHit, 0);
+    } finally {
+      await rm(isolatedRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Step 6.16: Orchestrator injects Golden Example on normal step, suppresses on retry, records verified DPO on QA pass, and writes Golden+SFT on done without leaking secrets', async () => {
+    const isolatedRoot = await mkdtemp(path.join(os.tmpdir(), 'poh-learning-data-orch-'));
+    try {
+      const { readFile } = await import('node:fs/promises');
+      const { existsSync } = await import('node:fs');
+      const { resolveMemoryRootDir } = await import('../../memory/memory-store.js');
+      const { buildGoldenExampleDraft, loadCompanyGoldenExamples, recordGoldenExamples } =
+        await import('../../memory/golden-examples.js');
+      const { DPO_DATASET_FILENAME, SFT_DATASET_FILENAME, resolveDatasetFilePath } =
+        await import('../../memory/dataset-collector.js');
+
+      const memoryRootDir = resolveMemoryRootDir(isolatedRoot);
+
+      // Seed one verified Golden Example so first frontend_dev run retrieves it
+      const seededDraft = buildGoldenExampleDraft({
+        roleKey: 'frontend_dev',
+        projectTitle: 'Pocket Ledger',
+        projectPrompt: 'Build responsive Ledger cards using dark theme tokens.',
+        stepSummary: 'Rendered public/index.html cards with box-sizing border-box and clean flexbox.',
+        stackTags: ['static-html'],
+        filesTouched: ['public/index.html', 'public/styles.css'],
+        firstPassWin: true,
+      })!;
+      await recordGoldenExamples({
+        memoryRootDir,
+        companySlug: 'software-house',
+        drafts: [seededDraft],
+      });
+
+      const company: Company = {
+        id: 'comp-learn-616',
+        slug: 'software-house',
+        name: 'Poh Software House',
+        domain_type: 'software_house',
+        workflow_graph: {
+          nodes: [
+            { id: 'frontend_dev', position: { x: 0, y: 0 }, data: { role_key: 'frontend_dev', label: 'FE' } },
+            { id: 'qa_engineer', position: { x: 100, y: 0 }, data: { role_key: 'qa_engineer', label: 'QA' } },
+            { id: 'devops_release', position: { x: 200, y: 0 }, data: { role_key: 'devops_release', label: 'Ops' } },
+          ],
+          edges: [
+            { id: 'e1', source: 'frontend_dev', target: 'qa_engineer' },
+            { id: 'e2', source: 'qa_engineer', target: 'devops_release' },
+            { id: 'e-qa-retry', source: 'qa_engineer', target: 'frontend_dev', data: { kind: 'retry' } },
+          ],
+        },
+      };
+
+      const projectState: Project = {
+        id: 'proj-learn-616',
+        company_id: company.id,
+        worker_id: null,
+        slug: 'ledger-ui',
+        title: 'Ledger UI',
+        prompt: 'Build dark responsive Ledger dashboard contacting http://127.0.0.1:4100/api/items',
+        status: 'queued',
+        current_node_id: null,
+        retry_count: 0,
+        branch_name: null,
+        pr_url: null,
+        local_port: null,
+      };
+
+      const hybridContext = new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      });
+      const processManager = createMockProcessManager([]);
+      const pauseController = new PauseController({
+        workerId: 'worker-test',
+        processManager,
+        store: {
+          async markProjectPaused() {
+            projectState.status = 'paused';
+          },
+          async subscribe() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      let llmCallCount = 0;
+      const modelRouter = new ModelRouter({
+        rateLimiter: new RateLimiter({
+          providers: { gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 } },
+        }),
+        ollamaClient: new OllamaClient({
+          baseUrl: 'http://127.0.0.1:11434',
+          listLocalModels: async () => [],
+        }),
+        geminiApiKey: 'AIzaSyFakeTestKey1234567890ABCDEFG',
+        fetchFn: async () => {
+          llmCallCount += 1;
+          const payloadText =
+            llmCallCount === 1
+              ? '{"summary":"Broken attempt with unguarded DOM lookup causing TypeError on null.","files":[{"path":"public/app.js"}]}'
+              : llmCallCount === 2
+                ? '{"summary":"Fixed null guard if (el) on DOM lookup and synchronized index.html cleanly.","files":[{"path":"public/app.js"},{"path":"public/index.html"}]}'
+                : '{"summary":"Released verified Ledger UI build cleanly after passing QA checks with full summary text."}';
+          return new Response(
+            JSON.stringify({
+              choices: [{ index: 0, message: { role: 'assistant', content: payloadText } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      });
+
+      const orchestrator = new Orchestrator({
+        workerId: 'worker-test',
+        workspaceRoot: isolatedRoot,
+        memoryRootDir,
+        hybridContext,
+        pauseController,
+        modelRouter,
+        processManager,
+        datasetCollectionEnabled: true,
+        store: {
+          async claimNextQueuedProject(workerId: string) {
+            if (projectState.status !== 'queued') {
+              return null;
+            }
+            projectState.status = 'running';
+            projectState.worker_id = workerId;
+            return { ...projectState };
+          },
+          async loadCompany() {
+            return company;
+          },
+          async loadCompanyAgents() {
+            return [];
+          },
+          async updateProject(_projectId, patch) {
+            Object.assign(projectState, patch);
+          },
+          async subscribeQueuedProjects() {
+            return async () => undefined;
+          },
+        },
+      });
+
+      const observedGoldenByFeStep: Array<string | undefined> = [];
+      let qaAttempts = 0;
+
+      orchestrator.registerAgentHandler('frontend_dev', {
+        async execute(ctx) {
+          observedGoldenByFeStep.push(ctx.goldenExample);
+          await ctx.sandbox.writeFile(
+            'public/index.html',
+            '<!doctype html><html><body><h1 id="title">Ledger</h1></body></html>',
+          );
+          const completion = await ctx.modelRouter.complete({
+            primaryModel: 'gemini-flash',
+            messages: [
+              { role: 'system', content: 'You are Frontend Dev responsible for clean responsive UI assets.' },
+              {
+                role: 'user',
+                content: `Implement Ledger UI at D:\\poh-company\\ledger-ui using key AIzaSyFakeTestKey1234567890ABCDEFG. ${ctx.retryDecision?.focusedRetryPrompt ?? 'Initial pass.'}`,
+              },
+            ],
+            jsonMode: true,
+          });
+          return {
+            decision: 'next',
+            summary: completion.content,
+            touchedFiles: ['public/index.html', 'public/app.js'],
+          };
+        },
+      });
+
+      orchestrator.registerAgentHandler('qa_engineer', {
+        async execute() {
+          qaAttempts += 1;
+          if (qaAttempts === 1) {
+            return {
+              decision: 'retry',
+              retryTargetNodeId: 'frontend_dev',
+              summary: 'Cannot set properties of null in public/app.js',
+            };
+          }
+          return { decision: 'next', summary: 'QA passed all checks' };
+        },
+      });
+
+      orchestrator.registerAgentHandler('devops_release', {
+        async execute(ctx) {
+          const completion = await ctx.modelRouter.complete({
+            primaryModel: 'gemini-flash',
+            messages: [
+              { role: 'system', content: 'You are DevOps Release Engineer generating concise PR release notes.' },
+              { role: 'user', content: 'Prepare release summary for Ledger UI verified cleanly by QA Engineer.' },
+            ],
+            jsonMode: true,
+          });
+          return {
+            decision: 'done',
+            summary: completion.content,
+            projectStatusUpdate: 'done',
+          };
+        },
+      });
+
+      await orchestrator.processNextQueuedProject();
+      assert.equal(projectState.status, 'done');
+
+      // Normal first step MUST receive Golden Example; retry step MUST suppress it!
+      assert.ok(observedGoldenByFeStep[0]?.includes('Golden Reference Example'));
+      assert.equal(observedGoldenByFeStep[1], undefined);
+
+      // Verified DPO pair recorded cleanly without leaking secret or path
+      const dpoPath = resolveDatasetFilePath(memoryRootDir, 'software-house', DPO_DATASET_FILENAME);
+      assert.equal(existsSync(dpoPath), true);
+      const dpoRaw = await readFile(dpoPath, 'utf8');
+      assert.equal(dpoRaw.includes('AIzaSy'), false);
+      assert.equal(dpoRaw.includes('D:\\poh-company'), false);
+      const dpoParsed = JSON.parse(dpoRaw.trim()) as {
+        rejected: string;
+        chosen: string;
+        metadata: { resolvedBy: string };
+      };
+      assert.ok(dpoParsed.rejected.includes('Broken attempt'));
+      assert.ok(dpoParsed.chosen.includes('Fixed null guard'));
+      assert.equal(dpoParsed.metadata.resolvedBy, 'qa_engineer');
+
+      // SFT Winning Runs recorded & sanitized
+      const sftPath = resolveDatasetFilePath(memoryRootDir, 'software-house', SFT_DATASET_FILENAME);
+      assert.equal(existsSync(sftPath), true);
+      const sftRaw = await readFile(sftPath, 'utf8');
+      assert.equal(sftRaw.includes('AIzaSy'), false);
+      assert.equal(sftRaw.includes('D:\\poh-company'), false);
+      const sftLines = sftRaw.trim().split('\n');
+      assert.equal(sftLines.length, 2);
+
+      // Golden Examples updated cleanly on project completion
+      const goldenStore = await loadCompanyGoldenExamples({
+        memoryRootDir,
+        companySlug: 'software-house',
+      });
+      assert.ok(goldenStore.examples.some((g) => g.taskSummary.includes('Ledger UI')));
+    } finally {
+      await rm(isolatedRoot, { recursive: true, force: true });
+    }
+  });
 });

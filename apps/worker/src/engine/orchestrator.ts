@@ -11,9 +11,24 @@ import {
 import { normalizeErrorFingerprint } from '../agents/self-heal-helper.js';
 import { buildRepoMap } from '../context/repo-map-builder.js';
 import { buildCompactContractContext } from '../contracts/contract-loader.js';
+import {
+  appendDpoPreferencePair,
+  appendSftWinningRun,
+  isDatasetCollectionEnabled,
+} from '../memory/dataset-collector.js';
+import {
+  type GoldenExampleDraft,
+  buildGoldenExampleDraft,
+  recordGoldenExamples,
+  retrieveBestGoldenExample,
+} from '../memory/golden-examples.js';
 import { extractLessonsDeterministically } from '../memory/lesson-extractor.js';
 import { retrieveLessonsForRole } from '../memory/memory-retriever.js';
-import { recordLessons, resolveMemoryRootDir } from '../memory/memory-store.js';
+import {
+  recordCleanProjectRun,
+  recordLessons,
+  resolveMemoryRootDir,
+} from '../memory/memory-store.js';
 import { getPromotedSkillsDir } from '../memory/skill-promoter.js';
 import { selectSkillsForRole } from '../skills/skill-loader.js';
 import {
@@ -46,7 +61,11 @@ import type { StorageCleanerTool } from '../tools/storage-cleaner.tool.js';
 import { TerminalWhitelistTool } from '../tools/terminal-whitelist.tool.js';
 import type { HybridContextService } from './hybrid-context.js';
 import type { PauseController } from './pause-controller.js';
-import { RetryLoopGuard, type RetryLoopDecision } from '../orchestrator/retry-loop-guard.js';
+import {
+  RetryLoopGuard,
+  shouldSkipBackendAfterFrontend,
+  type RetryLoopDecision,
+} from '../orchestrator/retry-loop-guard.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const CORE_CONTEXT_MARKDOWN_FILES = [
@@ -137,17 +156,38 @@ export function upsertActiveOrderInBrief(
   return `${withTopBanner.trimEnd()}\n\n## Revision Request (${timestampIso})\n\n${trimmedPrompt}\n`;
 }
 
+interface LlmTurnSnapshot {
+  readonly systemPrompt: string;
+  readonly userPrompt: string;
+  readonly assistantOutput: string;
+  readonly model: string;
+  readonly executionPurpose?: string;
+}
+
+function extractTextFromLlmMessageContent(
+  content: LlmCompletionRequest['messages'][number]['content'],
+): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  return content
+    .map((part) => (part.type === 'text' ? part.text : ''))
+    .filter((text) => text.length > 0)
+    .join('\n');
+}
+
 function createAbortScopedModelRouter(
   modelRouter: ModelRouter,
   abortSignal: AbortSignal,
   roleKey: string,
   escalateRetry = false,
+  onTurnComplete?: (turn: LlmTurnSnapshot) => void,
 ): ModelRouter {
   return new Proxy(modelRouter, {
     get(target, prop, receiver) {
       if (prop === 'complete') {
-        return (request: LlmCompletionRequest) =>
-          target.complete({
+        return async (request: LlmCompletionRequest) => {
+          const result = await target.complete({
             ...request,
             roleKey: request.roleKey ?? roleKey,
             ...(escalateRetry && request.executionPurpose !== 'vision'
@@ -155,6 +195,27 @@ function createAbortScopedModelRouter(
               : {}),
             abortSignal: request.abortSignal ?? abortSignal,
           });
+          if (onTurnComplete !== undefined) {
+            const systemPrompt = request.messages
+              .filter((m) => m.role === 'system')
+              .map((m) => extractTextFromLlmMessageContent(m.content))
+              .join('\n\n');
+            const userPrompt = request.messages
+              .filter((m) => m.role === 'user')
+              .map((m) => extractTextFromLlmMessageContent(m.content))
+              .join('\n\n');
+            onTurnComplete({
+              systemPrompt,
+              userPrompt,
+              assistantOutput: result.content,
+              model: `${result.provider}/${result.actualModel}`,
+              ...(request.executionPurpose !== undefined
+                ? { executionPurpose: request.executionPurpose }
+                : {}),
+            });
+          }
+          return result;
+        };
       }
       const value: unknown = Reflect.get(target, prop, receiver);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -176,6 +237,8 @@ export interface AgentStepContext {
   readonly contractContext?: string;
   readonly roleSkills?: string;
   readonly lessonsLearned?: string;
+  readonly goldenExample?: string;
+  readonly datasetCollectionEnabled?: boolean;
   readonly retryDecision?: RetryLoopDecision;
   readonly detectedStacks?: readonly StackTag[];
   readonly memoryRootDir?: string;
@@ -206,6 +269,9 @@ export interface AgentStepResult {
   readonly smartDiagnostics?: readonly ParsedDiagnostic[];
   readonly projectStatusUpdate?: ProjectStatus;
   readonly stepStatus?: string;
+  readonly touchedFiles?: readonly string[];
+  readonly recordedLessonFingerprints?: readonly string[];
+  readonly recordedDpoPairsCount?: number;
   readonly markdownOutputs?: Readonly<Record<string, string>>;
 }
 
@@ -238,6 +304,7 @@ export interface OrchestratorOptions {
   readonly workspaceLayout?: WorkspaceLayout;
   readonly memoryRootDir?: string;
   readonly skillsDir?: string;
+  readonly datasetCollectionEnabled?: boolean;
   readonly hybridContext: HybridContextService;
   readonly pauseController: PauseController;
   readonly modelRouter: ModelRouter;
@@ -812,6 +879,7 @@ export class Orchestrator {
   private readonly defaultStepHandler: AgentStepHandler;
   private readonly memoryRootDir: string;
   private readonly skillsDir?: string;
+  private readonly datasetCollectionEnabled: boolean;
   private readonly agentHandlers = new Map<string, AgentStepHandler>();
 
   private isStarted = false;
@@ -843,6 +911,7 @@ export class Orchestrator {
     this.defaultStepHandler = options.defaultStepHandler ?? new DefaultSkeletonStepHandler();
     this.memoryRootDir = options.memoryRootDir ?? resolveMemoryRootDir(options.workspaceRoot);
     this.skillsDir = options.skillsDir;
+    this.datasetCollectionEnabled = isDatasetCollectionEnabled(options.datasetCollectionEnabled);
 
     if (options.store !== undefined) {
       this.store = options.store;
@@ -1179,6 +1248,36 @@ export class Orchestrator {
     >();
     let activeRetryOwnerNodeId: string | null = null;
     let totalRetriesInRun = 0;
+    const hitLessonFingerprintsByRole = new Map<string, Set<string>>();
+    const trackHitLessonFingerprints = (targetRole: string, fps: readonly string[]): void => {
+      if (fps.length === 0) {
+        return;
+      }
+      const key = targetRole.trim().toLowerCase();
+      const bucket = hitLessonFingerprintsByRole.get(key) ?? new Set<string>();
+      for (const fp of fps) {
+        bucket.add(fp);
+      }
+      hitLessonFingerprintsByRole.set(key, bucket);
+    };
+    const pendingTurnSnapshotsByRole = new Map<
+      string,
+      LlmTurnSnapshot & {
+        readonly filesTouched: readonly string[];
+        readonly stepSummary: string;
+        readonly firstPass: boolean;
+      }
+    >();
+    const failedAttemptsByRole = new Map<
+      string,
+      {
+        readonly systemPrompt: string;
+        readonly userPrompt: string;
+        readonly rejectedOutput: string;
+        readonly failureCategory: string;
+      }
+    >();
+    let savedDpoCount = 0;
 
     while (currentNode !== null && stepIndex <= maxStepsGuard) {
       if (this.pauseController.isPaused(project.id) || abortSignal.aborted || this.isStopping) {
@@ -1220,11 +1319,20 @@ export class Orchestrator {
       }
 
       const handler = this.agentHandlers.get(roleKey) ?? this.defaultStepHandler;
+      let stepTurnsCount = 0;
+      let latestTurnInStep: LlmTurnSnapshot | null = null;
       const scopedModelRouter = createAbortScopedModelRouter(
         this.modelRouter,
         abortSignal,
         roleKey,
         activeRetryDecision?.shouldEscalateModel === true,
+        (turn) => {
+          if (turn.executionPurpose === 'vision') {
+            return;
+          }
+          stepTurnsCount += 1;
+          latestTurnInStep = turn;
+        },
       );
       const repoMapMarkdown = REPO_MAP_ROLES.has(roleKey)
         ? (await buildRepoMap(sandbox)).markdown
@@ -1295,6 +1403,32 @@ export class Orchestrator {
         }
       }
 
+      const isRetryStep = activeRetryDecision !== undefined;
+      let goldenExampleMarkdown = '';
+      if (!isFastTrackSimpleCeo && !isRetryStep) {
+        try {
+          const retrievedGolden = await retrieveBestGoldenExample({
+            memoryRootDir: this.memoryRootDir,
+            companySlug: company.slug,
+            roleKey,
+            stackTags: stackDetection.stacks,
+            promptText: project.prompt,
+          });
+          goldenExampleMarkdown = retrievedGolden.markdown;
+        } catch (goldenErr: unknown) {
+          const reason = goldenErr instanceof Error ? goldenErr.message : String(goldenErr);
+          console.warn(`[golden-examples] Non-fatal retrieval warning: ${reason}`);
+        }
+      }
+
+      const stepSandbox = sandbox.forRole(roleKey);
+      if (
+        activeRetryDecision !== undefined &&
+        (roleKey === 'frontend_dev' || roleKey === 'backend_dev')
+      ) {
+        await retryLoopGuard.captureBaselineBeforeRetry(sandbox);
+      }
+
       let outcome: AgentStepResult;
       try {
         outcome = await handler.execute({
@@ -1304,13 +1438,15 @@ export class Orchestrator {
           agent,
           roleKey,
           stepIndex,
-          sandbox,
+          sandbox: stepSandbox,
           ...(repoMapMarkdown !== undefined ? { repoMap: repoMapMarkdown } : {}),
           ...(contractContext !== undefined && contractContext.length > 0
             ? { contractContext }
             : {}),
           ...(skillSelection.markdown.length > 0 ? { roleSkills: skillSelection.markdown } : {}),
           ...(lessonsLearnedMarkdown.length > 0 ? { lessonsLearned: lessonsLearnedMarkdown } : {}),
+          ...(goldenExampleMarkdown.length > 0 ? { goldenExample: goldenExampleMarkdown } : {}),
+          datasetCollectionEnabled: this.datasetCollectionEnabled,
           ...(activeRetryDecision !== undefined ? { retryDecision: activeRetryDecision } : {}),
           detectedStacks: stackDetection.stacks,
           memoryRootDir: this.memoryRootDir,
@@ -1349,6 +1485,22 @@ export class Orchestrator {
           return;
         }
         throw stepError;
+      }
+
+      if (outcome.recordedLessonFingerprints !== undefined) {
+        trackHitLessonFingerprints(roleKey, outcome.recordedLessonFingerprints);
+      }
+      if (outcome.recordedDpoPairsCount !== undefined && outcome.recordedDpoPairsCount > 0) {
+        savedDpoCount += outcome.recordedDpoPairsCount;
+      }
+      const capturedTurn = latestTurnInStep as LlmTurnSnapshot | null;
+      if (capturedTurn !== null) {
+        pendingTurnSnapshotsByRole.set(roleKey, {
+          ...capturedTurn,
+          filesTouched: outcome.touchedFiles ?? [],
+          stepSummary: outcome.summary,
+          firstPass: !isRetryStep && !failedAttemptsByRole.has(roleKey) && stepTurnsCount <= 1,
+        });
       }
 
       if (outcome.markdownOutputs !== undefined) {
@@ -1448,6 +1600,7 @@ export class Orchestrator {
         retryCountByGateNode.delete(currentNode.id);
         lastRetrySignatureByGateNode.delete(currentNode.id);
         consecutiveSameErrorByGateNode.delete(currentNode.id);
+        retryLoopGuard.clearBaselineSnapshot();
 
         if (activeRetryOwnerNodeId === currentNode.id && project.retry_count > 0) {
           activeRetryOwnerNodeId = null;
@@ -1472,6 +1625,10 @@ export class Orchestrator {
               retryFeedback: pending.feedback,
             });
             if (drafts.length > 0) {
+              trackHitLessonFingerprints(
+                recoveredRole,
+                drafts.map((d) => d.fingerprint),
+              );
               const rec = await recordLessons({
                 memoryRootDir: this.memoryRootDir,
                 companySlug: company.slug,
@@ -1492,6 +1649,33 @@ export class Orchestrator {
             const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
             console.warn(`[memory] Non-fatal retry-recovery lesson warning: ${reason}`);
           }
+
+          const failedSnap = failedAttemptsByRole.get(recoveredRole);
+          const winningSnap = pendingTurnSnapshotsByRole.get(recoveredRole);
+          if (failedSnap !== undefined && winningSnap !== undefined) {
+            try {
+              const dpoRes = await appendDpoPreferencePair({
+                memoryRootDir: this.memoryRootDir,
+                companySlug: company.slug,
+                roleKey: recoveredRole,
+                stackTags: pending.stackTags,
+                failureCategory: failedSnap.failureCategory,
+                prompt: failedSnap.userPrompt,
+                rejected: failedSnap.rejectedOutput,
+                chosen: winningSnap.assistantOutput,
+                attempts: 2,
+                resolvedBy: roleKey,
+                enabled: this.datasetCollectionEnabled,
+              });
+              if (dpoRes.written) {
+                savedDpoCount += 1;
+              }
+              failedAttemptsByRole.delete(recoveredRole);
+            } catch (dpoErr: unknown) {
+              const reason = dpoErr instanceof Error ? dpoErr.message : String(dpoErr);
+              console.warn(`[learning-data] Non-fatal DPO capture warning: ${reason}`);
+            }
+          }
         }
       }
 
@@ -1511,6 +1695,16 @@ export class Orchestrator {
           sandbox,
           availableNodeIds,
         });
+
+        const failedPriorTurn = pendingTurnSnapshotsByRole.get(computedRetryDecision.targetRole);
+        if (failedPriorTurn !== undefined) {
+          failedAttemptsByRole.set(computedRetryDecision.targetRole, {
+            systemPrompt: failedPriorTurn.systemPrompt,
+            userPrompt: failedPriorTurn.userPrompt,
+            rejectedOutput: failedPriorTurn.assistantOutput,
+            failureCategory: computedRetryDecision.errorCategory,
+          });
+        }
 
         console.info(
           `[retry-guard] ${roleKey} -> ${computedRetryDecision.targetRole} (category=${computedRetryDecision.errorCategory}, sameErrorCount=${computedRetryDecision.sameErrorCount}, suppressSkills=${computedRetryDecision.suppressGeneralSkills}, escalateModel=${computedRetryDecision.shouldEscalateModel}${
@@ -1649,16 +1843,54 @@ export class Orchestrator {
           ? computedRetryDecision.targetRole
           : outcome.retryTargetNodeId;
 
-      const nextNode = this.routeNext(company.workflow_graph, currentNode.id, {
+      let nextNode = this.routeNext(company.workflow_graph, currentNode.id, {
         decision: outcome.decision,
         explicitNextNodeId: outcome.nextNodeId,
         retryTargetNodeId: effectiveRetryTargetNodeId,
       });
 
-      const nextRoleKey =
+      let nextRoleKey =
         nextNode !== null && typeof nextNode.data.role_key === 'string'
           ? nextNode.data.role_key
           : nextNode?.id;
+
+      if (
+        outcome.decision === 'next' &&
+        roleKey === 'frontend_dev' &&
+        nextRoleKey === 'backend_dev'
+      ) {
+        const serverEntryExists =
+          (await sandbox.exists('server.mjs')) ||
+          (await sandbox.exists('src/server.mjs')) ||
+          (await sandbox.exists('server.js')) ||
+          (await sandbox.exists('src/server.ts'));
+        const skipDecision = shouldSkipBackendAfterFrontend({
+          roleKey,
+          nextNodeId: nextRoleKey,
+          availableNodeIds,
+          ...(pendingRetryForRole?.sourceRole !== undefined
+            ? { retrySourceRole: pendingRetryForRole.sourceRole }
+            : {}),
+          isRevisionMode: project.prompt.includes('## Revision Request'),
+          ...(outcome.touchedFiles !== undefined ? { touchedFiles: outcome.touchedFiles } : {}),
+          serverEntryExists,
+        });
+        if (skipDecision.skipBackend && skipDecision.targetNodeId !== undefined) {
+          const reroutedNode = company.workflow_graph.nodes.find(
+            (n) => n.id === skipDecision.targetNodeId,
+          );
+          if (reroutedNode !== undefined) {
+            nextNode = reroutedNode;
+            nextRoleKey =
+              typeof nextNode.data.role_key === 'string'
+                ? nextNode.data.role_key
+                : nextNode.id;
+            console.info(
+              `[routing] ${skipDecision.reason ?? 'UI-only change; skipping backend_dev -> qa_engineer.'}`,
+            );
+          }
+        }
+      }
 
       if (outcome.decision === 'retry' && nextRoleKey !== undefined) {
         if (computedRetryDecision !== undefined) {
@@ -1717,6 +1949,86 @@ export class Orchestrator {
     }
 
     await this.processManager.stop(project.id);
+    try {
+      await recordCleanProjectRun(
+        company.slug,
+        hitLessonFingerprintsByRole,
+        this.memoryRootDir,
+      );
+    } catch (memoryErr: unknown) {
+      const reason = memoryErr instanceof Error ? memoryErr.message : String(memoryErr);
+      console.warn(`[memory] Non-fatal clean-run governance warning: ${reason}`);
+    }
+    try {
+      const stacksAtEnd = (await detectWorkspaceStack(sandbox)).stacks;
+      const goldenRoles = new Set(['architect', 'ui_designer', 'frontend_dev', 'backend_dev']);
+      const goldenDrafts: GoldenExampleDraft[] = [];
+      let savedSftCount = 0;
+
+      const verifiedBy = availableNodeIds.includes('visual_reviewer')
+        ? 'visual_reviewer'
+        : availableNodeIds.includes('qa_engineer')
+          ? 'qa_engineer'
+          : 'orchestrator';
+
+      for (const [turnRole, snap] of pendingTurnSnapshotsByRole.entries()) {
+        if (failedAttemptsByRole.has(turnRole)) {
+          continue;
+        }
+        if (goldenRoles.has(turnRole)) {
+          const draft = buildGoldenExampleDraft({
+            roleKey: turnRole,
+            projectTitle: project.title,
+            projectPrompt: project.prompt,
+            stepSummary: snap.stepSummary,
+            stackTags: stacksAtEnd,
+            filesTouched: snap.filesTouched,
+            firstPassWin: snap.firstPass,
+          });
+          if (draft !== null) {
+            goldenDrafts.push(draft);
+          }
+        }
+        if (turnRole !== 'qa_engineer' && turnRole !== 'visual_reviewer') {
+          const sftRes = await appendSftWinningRun({
+            memoryRootDir: this.memoryRootDir,
+            companySlug: company.slug,
+            roleKey: turnRole,
+            stackTags: stacksAtEnd,
+            model: snap.model,
+            systemPrompt: snap.systemPrompt,
+            userPrompt: snap.userPrompt,
+            assistantOutput: snap.assistantOutput,
+            firstPass: snap.firstPass,
+            verifiedBy,
+            enabled: this.datasetCollectionEnabled,
+          });
+          if (sftRes.written) {
+            savedSftCount += 1;
+          }
+        }
+      }
+
+      let savedGoldenCount = 0;
+      if (goldenDrafts.length > 0) {
+        const gRes = await recordGoldenExamples({
+          memoryRootDir: this.memoryRootDir,
+          companySlug: company.slug,
+          drafts: goldenDrafts,
+        });
+        savedGoldenCount = gRes.addedCount + gRes.updatedCount;
+      }
+
+      if (savedGoldenCount > 0 || savedSftCount > 0 || savedDpoCount > 0) {
+        console.info(
+          `[learning-data] saved golden=${savedGoldenCount}, sft=${savedSftCount}, dpo=${savedDpoCount} for ${company.slug}`,
+        );
+      }
+    } catch (learningErr: unknown) {
+      const reason = learningErr instanceof Error ? learningErr.message : String(learningErr);
+      console.warn(`[learning-data] Non-fatal golden/dataset collection warning: ${reason}`);
+    }
+    this.activeProjectIds.delete(project.id);
     await this.updateProjectStatus(project.id, {
       status: 'done',
       local_port: null,

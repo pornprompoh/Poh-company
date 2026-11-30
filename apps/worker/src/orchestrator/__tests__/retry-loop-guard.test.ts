@@ -7,6 +7,8 @@ import { FileSandboxTool } from '../../tools/file-sandbox.tool.js';
 import {
   RetryLoopGuard,
   computeBlockingErrorSignature,
+  computeConciseRegressionDiff,
+  shouldSkipBackendAfterFrontend,
   shouldSuppressGeneralSkills,
 } from '../retry-loop-guard.js';
 
@@ -166,4 +168,122 @@ test('shouldSuppressGeneralSkills allows layout/typography skills ONLY on CSS/DO
   const assetPolicy = shouldSuppressGeneralSkills('missing_asset', 'HTTP 404: /index.js');
   assert.equal(assetPolicy.suppressGeneralSkills, true);
   assert.equal(assetPolicy.allowLayoutStyleSkills, false);
+});
+
+test('shouldSkipBackendAfterFrontend skips backend_dev on visual retry / UI-only revision but NEVER on initial build', () => {
+  const fullGraphNodes = [
+    'ceo_manager',
+    'frontend_dev',
+    'backend_dev',
+    'qa_engineer',
+    'visual_reviewer',
+  ];
+
+  // 1. Initial build NEVER skips backend_dev
+  const initialBuild = shouldSkipBackendAfterFrontend({
+    roleKey: 'frontend_dev',
+    nextNodeId: 'backend_dev',
+    availableNodeIds: fullGraphNodes,
+    isRevisionMode: false,
+    touchedFiles: ['public/index.html', 'public/styles.css'],
+    serverEntryExists: true,
+  });
+  assert.equal(initialBuild.skipBackend, false);
+
+  // 2. Visual Reviewer retry with UI-only files -> skip backend_dev directly to qa_engineer
+  const visualRetry = shouldSkipBackendAfterFrontend({
+    roleKey: 'frontend_dev',
+    nextNodeId: 'backend_dev',
+    availableNodeIds: fullGraphNodes,
+    retrySourceRole: 'visual_reviewer',
+    isRevisionMode: false,
+    touchedFiles: ['public/styles.css'],
+    serverEntryExists: true,
+  });
+  assert.equal(visualRetry.skipBackend, true);
+  assert.equal(visualRetry.targetNodeId, 'qa_engineer');
+
+  // 3. Revision touching UI-only files with existing server -> skip backend_dev -> qa_engineer
+  const uiRevision = shouldSkipBackendAfterFrontend({
+    roleKey: 'frontend_dev',
+    nextNodeId: 'backend_dev',
+    availableNodeIds: fullGraphNodes,
+    isRevisionMode: true,
+    touchedFiles: ['public/index.html', 'public/app.js'],
+    serverEntryExists: true,
+  });
+  assert.equal(uiRevision.skipBackend, true);
+  assert.equal(uiRevision.targetNodeId, 'qa_engineer');
+
+  // 4. Revision without existing server -> still route to backend_dev
+  const noServerRevision = shouldSkipBackendAfterFrontend({
+    roleKey: 'frontend_dev',
+    nextNodeId: 'backend_dev',
+    availableNodeIds: fullGraphNodes,
+    isRevisionMode: true,
+    touchedFiles: ['public/index.html'],
+    serverEntryExists: false,
+  });
+  assert.equal(noServerRevision.skipBackend, false);
+
+  // 5. Revision touching package.json -> route through backend_dev
+  const pkgRevision = shouldSkipBackendAfterFrontend({
+    roleKey: 'frontend_dev',
+    nextNodeId: 'backend_dev',
+    availableNodeIds: fullGraphNodes,
+    isRevisionMode: true,
+    touchedFiles: ['public/index.html', 'package.json'],
+    serverEntryExists: true,
+  });
+  assert.equal(pkgRevision.skipBackend, false);
+});
+
+test('RetryLoopGuard regression diff snapshot detects blank_page / Uncaught pageerror and injects concise diff', async () => {
+  const { baseDir, sandbox } = await createTempSandbox();
+  try {
+    await sandbox.writeFile(
+      'public/index.html',
+      '<!doctype html><html><body><h1 id="title">Pocket Ledger</h1></body></html>\n',
+    );
+    await sandbox.writeFile(
+      'public/styles.css',
+      'body { margin: 0; padding: 24px; background: #09090b; color: #f4f4f5; }\n',
+    );
+    await sandbox.writeFile(
+      'public/app.js',
+      'const el = document.getElementById("title"); if (el) { el.dataset.ok = "1"; }\n',
+    );
+
+    const guard = new RetryLoopGuard();
+    await guard.captureBaselineBeforeRetry(sandbox);
+
+    // Simulate a bad retry edit that broke app.js and wiped CSS
+    await sandbox.writeFile(
+      'public/app.js',
+      'document.getElementById("ghost-title").innerHTML = "broken";\n',
+    );
+    await sandbox.writeFile('public/styles.css', '/* empty */\n');
+
+    const decision = await guard.evaluateRetry({
+      sourceRole: 'visual_reviewer',
+      defaultTargetRole: 'frontend_dev',
+      errorSummary: 'Visual Reviewer failed: blank_page and Uncaught pageerror: Cannot set properties of null',
+      rawDiagnostics: 'pageerror: TypeError: Cannot set properties of null (setting innerHTML)',
+      sandbox,
+      availableNodeIds: ['frontend_dev', 'backend_dev', 'qa_engineer', 'visual_reviewer'],
+    });
+
+    assert.ok(decision.regressionDiff !== undefined && decision.regressionDiff.length > 0);
+    assert.ok(decision.regressionDiff.includes('public/app.js'));
+    assert.ok(decision.focusedRetryPrompt.includes('Workspace Regression Diff'));
+
+    const standaloneDiff = computeConciseRegressionDiff(
+      new Map([['public/index.html', '<h1>Old</h1>']]),
+      new Map([['public/index.html', '<h1>New</h1>']]),
+    );
+    assert.ok(standaloneDiff.includes('- <h1>Old</h1>'));
+    assert.ok(standaloneDiff.includes('+ <h1>New</h1>'));
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
 });

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DPO_DATASET_FILENAME, resolveDatasetFilePath } from '../../memory/dataset-collector.js';
 import { retrieveLessonsForRole } from '../../memory/memory-retriever.js';
 import { resolveMemoryRootDir } from '../../memory/memory-store.js';
 import { FileSandboxTool } from '../../tools/file-sandbox.tool.js';
@@ -186,6 +188,70 @@ test('runDevSelfCorrectionLoop records a deterministic episodic memory lesson wh
     assert.equal(retrieved.lessons.length, 1);
     assert.ok(retrieved.markdown.includes('## Lessons Learned'));
     assert.ok(retrieved.markdown.includes('wrongExport'));
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('runDevSelfCorrectionLoop captures DPO preference pair on multi-attempt self-check repair (attempts >= 2)', async () => {
+  const { baseDir, sandbox } = await createTempSandbox();
+  const memoryRootDir = resolveMemoryRootDir(baseDir);
+
+  try {
+    await sandbox.writeFile('src/math.mjs', 'export function addNumbers(a, b) { return a + b; }\n');
+    await sandbox.writeFile(
+      'src/app.mjs',
+      "import { badOne } from './math.mjs';\nexport const total = badOne(1, 2);\n",
+    );
+
+    const result = await runDevSelfCorrectionLoop({
+      sandbox,
+      touchedFiles: ['src/math.mjs', 'src/app.mjs'],
+      roleKey: 'backend_dev',
+      memory: {
+        memoryRootDir,
+        companySlug: 'acme',
+        stackTags: ['node-esm'],
+        datasetCollectionEnabled: true,
+      },
+      isCancelledOrPaused: () => false,
+      runFixTurn: async (ctx) => {
+        if (ctx.attempt === 1) {
+          ctx.reportModelOutput?.(
+            '{"summary":"Still wrong export","files":[{"path":"src/app.mjs","content":"import { badTwo } from \'./math.mjs\'; export const total = badTwo(1, 2);"}]}',
+          );
+          await sandbox.writeFile(
+            'src/app.mjs',
+            "import { badTwo } from './math.mjs';\nexport const total = badTwo(1, 2);\n",
+          );
+          return ['src/app.mjs'];
+        }
+        ctx.reportModelOutput?.(
+          '{"summary":"Fixed exact export addNumbers","files":[{"path":"src/app.mjs","content":"import { addNumbers } from \'./math.mjs\'; export const total = addNumbers(1, 2);"}]}',
+        );
+        await sandbox.writeFile(
+          'src/app.mjs',
+          "import { addNumbers } from './math.mjs';\nexport const total = addNumbers(1, 2);\n",
+        );
+        return ['src/app.mjs'];
+      },
+    });
+
+    assert.equal(result.passed, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(result.recordedDpoPairsCount, 1);
+
+    const dpoPath = resolveDatasetFilePath(memoryRootDir, 'acme', DPO_DATASET_FILENAME);
+    assert.equal(existsSync(dpoPath), true);
+    const dpoLine = JSON.parse((await readFile(dpoPath, 'utf8')).trim()) as {
+      rejected: string;
+      chosen: string;
+      metadata: { resolvedBy: string; attempts: number };
+    };
+    assert.ok(dpoLine.rejected.includes('badTwo'));
+    assert.ok(dpoLine.chosen.includes('addNumbers'));
+    assert.equal(dpoLine.metadata.resolvedBy, 'dev_self_check');
+    assert.equal(dpoLine.metadata.attempts, 2);
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }

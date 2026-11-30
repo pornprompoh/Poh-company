@@ -35,6 +35,7 @@ import { TerminalWhitelistTool } from '../../tools/terminal-whitelist.tool.js';
 import { AgentPermissionError, assertAgentToolAllowed } from '../tool-guard.js';
 import {
   VisualReviewerAgent,
+  classifyVisualReviewDecision,
   startEphemeralStaticServer,
 } from '../visual-reviewer.agent.js';
 
@@ -992,5 +993,154 @@ describe('Phase 3 Step 3.3 — Visual QA, WebP Storage Cleaner & Visual Reviewer
     } finally {
       await staticServer.close();
     }
+  });
+
+  it('classifyVisualReviewDecision downgrades aesthetic-only high severity nitpicks to completed advisory notes when deterministic audit passes', () => {
+    const cosmeticHigh = classifyVisualReviewDecision(true, {
+      passed: false,
+      issues: [
+        {
+          viewport: 'both',
+          severity: 'high',
+          description: 'Card padding and vertical spacing aesthetics could be improved for minor visual polish.',
+          suggestedFix: 'Adjust subtle card margin spacing.',
+        },
+      ],
+      summary: 'No horizontal overflow and no errors; subtle spacing polish suggested.',
+    });
+    assert.equal(cosmeticHigh.decision, 'completed');
+    assert.equal(cosmeticHigh.downgradedAdvisory, true);
+    assert.equal(cosmeticHigh.blockingReasons.length, 0);
+    assert.equal(cosmeticHigh.advisoryNotes.length, 1);
+
+    const realBlocking = classifyVisualReviewDecision(true, {
+      passed: false,
+      issues: [
+        {
+          viewport: '390',
+          severity: 'high',
+          description: 'Action buttons are overlapping card text with horizontal overflow on mobile.',
+          suggestedFix: 'Wrap flex row and add gap.',
+        },
+      ],
+      summary: 'Overlapping buttons and horizontal overflow.',
+    });
+    assert.equal(realBlocking.decision, 'retry');
+    assert.equal(realBlocking.blockingReasons.length, 1);
+  });
+
+  it('VisualReviewerAgent forces completed with advisory notes when Deterministic Audit passes and Vision flags severity=high cosmetic padding/spacing', async () => {
+    const sandbox = new FileSandboxTool({
+      workspaceRoot: tempWorkspaceRoot,
+      companySlug: 'software-house',
+      projectSlug: 'visual-high-advisory-pass',
+    });
+    await sandbox.ensureProjectDir();
+    await sandbox.writeFile(
+      'package.json',
+      JSON.stringify({ name: 'visual-high-advisory', type: 'module', scripts: { start: 'node server.mjs' } }),
+    );
+    await sandbox.writeFile(
+      'server.mjs',
+      [
+        "import http from 'node:http';",
+        'const server = http.createServer((_req, res) => {',
+        "  res.writeHead(200, { 'Content-Type': 'text/html' });",
+        "  res.end('<h1>Hi</h1>');",
+        '});',
+        "server.listen(Number(process.env.PORT), '127.0.0.1');",
+        '',
+      ].join('\n'),
+    );
+
+    const pngBuffer = await createTinyPngBuffer();
+    const playwrightQaTool = createMockPlaywrightQaTool({ pngBuffer });
+    const { cleaner } = createMockStorageCleaner();
+
+    const mockFetchHighCosmetic: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  passed: false,
+                  score: 82,
+                  issues: [
+                    {
+                      viewport: 'both',
+                      severity: 'high',
+                      description: 'Subtle padding and margin spacing polish could be improved.',
+                      suggestedFix: 'Refine card aesthetic spacing slightly.',
+                    },
+                  ],
+                  summary: 'No errors or overflow detected; minor aesthetic spacing polish only.',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const modelRouter = new ModelRouter({
+      rateLimiter: new RateLimiter({
+        providers: { gemini: { minIntervalMs: 0, requestsPerMinute: 100, defaultCooldownMs: 1_000 } },
+      }),
+      ollamaClient: new OllamaClient({
+        baseUrl: 'http://127.0.0.1:11434',
+        listLocalModels: async () => [],
+      }),
+      geminiApiKey: 'mock-gemini-key',
+      fetchFn: mockFetchHighCosmetic,
+    });
+
+    const project: Project = {
+      id: 'proj-vis-high-advisory',
+      company_id: VISUAL_COMPANY.id,
+      worker_id: 'worker-1',
+      slug: 'visual-high-advisory-pass',
+      title: 'Visual High Advisory Pass',
+      prompt: 'Render Hi cleanly',
+      status: 'running',
+      current_node_id: 'visual_reviewer',
+      retry_count: 0,
+      branch_name: null,
+      pr_url: null,
+      local_port: null,
+    };
+
+    const result = await new VisualReviewerAgent({ readyTimeoutMs: 5_000 }).execute({
+      project,
+      company: VISUAL_COMPANY,
+      node: VISUAL_COMPANY.workflow_graph.nodes[1]!,
+      agent: VISUAL_AGENT,
+      roleKey: 'visual_reviewer',
+      stepIndex: 1,
+      sandbox,
+      terminalWhitelist: new TerminalWhitelistTool(sandbox),
+      hybridContext: new HybridContextService({
+        store: {
+          async insertProjectMessage() {
+            return;
+          },
+          async broadcastEvent() {
+            return;
+          },
+        },
+      }),
+      modelRouter,
+      processManager,
+      playwrightQaTool,
+      storageCleanerTool: cleaner,
+      updateProjectPort: async () => undefined,
+      abortSignal: new AbortController().signal,
+    });
+
+    assert.equal(result.decision, 'next');
+    assert.equal(result.nextNodeId, 'devops_release');
+    assert.ok(result.summary.includes('advisory notes'));
   });
 });

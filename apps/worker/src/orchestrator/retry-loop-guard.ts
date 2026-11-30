@@ -68,7 +68,24 @@ export interface RetryLoopDecision {
   readonly allowLayoutStyleSkills: boolean;
   readonly shouldEscalateModel: boolean;
   readonly offendingExcerpts: readonly OffendingFileExcerpt[];
+  readonly regressionDiff?: string;
   readonly focusedRetryPrompt: string;
+}
+
+export interface ConditionalBackendSkipInput {
+  readonly roleKey: string;
+  readonly nextNodeId: string | null | undefined;
+  readonly availableNodeIds: readonly string[];
+  readonly retrySourceRole?: string;
+  readonly isRevisionMode: boolean;
+  readonly touchedFiles?: readonly string[];
+  readonly serverEntryExists: boolean;
+}
+
+export interface ConditionalBackendSkipDecision {
+  readonly skipBackend: boolean;
+  readonly targetNodeId?: string;
+  readonly reason?: string;
 }
 
 export interface Smart404RouteResolution {
@@ -384,6 +401,7 @@ export function buildFocusedRetryPrompt(params: {
   readonly rerouteReason?: string;
   readonly existingAssetPaths: readonly string[];
   readonly offendingExcerpts: readonly OffendingFileExcerpt[];
+  readonly regressionDiff?: string;
 }): string {
   const {
     sourceRole,
@@ -395,6 +413,7 @@ export function buildFocusedRetryPrompt(params: {
     rerouteReason,
     existingAssetPaths,
     offendingExcerpts,
+    regressionDiff,
   } = params;
 
   const sections: string[] = [];
@@ -443,6 +462,17 @@ export function buildFocusedRetryPrompt(params: {
     }
   }
 
+  if (regressionDiff !== undefined && regressionDiff.trim().length > 0) {
+    sections.push(
+      '',
+      '### Workspace Regression Diff (Since Pre-Retry Baseline)',
+      'Your last retry edit introduced a severe runtime/blank-page regression. Inspect and revert/fix the broken lines:',
+      '```diff',
+      regressionDiff.trim(),
+      '```',
+    );
+  }
+
   return sections.join('\n').trim();
 }
 
@@ -465,8 +495,234 @@ function collectDiagnosticMessages(
   return [errorSummary.trim() || 'Unspecified blocking verification failure.'];
 }
 
+const UI_ONLY_PREFIXES: readonly string[] = [
+  'public/',
+  'client/',
+  'frontend/',
+  'src/components/',
+  'src/styles/',
+  '.poh-agents/',
+];
+const UI_ONLY_EXTENSIONS = new Set(['.html', '.htm', '.css', '.scss', '.sass', '.less', '.svg']);
+const ROOT_UI_JS_FILES = new Set(['app.js', 'main.js', 'client.js', 'script.js']);
+
+function isUiOrArtifactRelPath(relPath: string): boolean {
+  const normalized = relPath
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .toLowerCase();
+  if (normalized.length === 0) {
+    return true;
+  }
+  if (UI_ONLY_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    return true;
+  }
+  if (UI_ONLY_EXTENSIONS.has(path.posix.extname(normalized))) {
+    return true;
+  }
+  if (!normalized.includes('/') && ROOT_UI_JS_FILES.has(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether Orchestrator can safely skip `backend_dev` after `frontend_dev` and route
+ * straight to `qa_engineer`. Never skips on initial project builds.
+ */
+export function shouldSkipBackendAfterFrontend(
+  input: ConditionalBackendSkipInput,
+): ConditionalBackendSkipDecision {
+  if (input.roleKey !== 'frontend_dev' || input.nextNodeId !== 'backend_dev') {
+    return { skipBackend: false };
+  }
+  if (!input.availableNodeIds.includes('qa_engineer')) {
+    return { skipBackend: false };
+  }
+
+  const isVisualRetry = input.retrySourceRole === 'visual_reviewer';
+  if (!isVisualRetry && !input.isRevisionMode) {
+    return { skipBackend: false };
+  }
+
+  const touched = input.touchedFiles ?? [];
+  const touchedBackendOrContract = touched.some((file) => !isUiOrArtifactRelPath(file));
+  if (touchedBackendOrContract) {
+    return { skipBackend: false };
+  }
+
+  if (isVisualRetry) {
+    return {
+      skipBackend: true,
+      targetNodeId: 'qa_engineer',
+      reason: 'Visual Reviewer retry edited UI-only files; skipping backend_dev -> qa_engineer.',
+    };
+  }
+
+  if (input.isRevisionMode && input.serverEntryExists) {
+    return {
+      skipBackend: true,
+      targetNodeId: 'qa_engineer',
+      reason:
+        'Revision touched UI-only files while backend server already exists; skipping backend_dev -> qa_engineer.',
+    };
+  }
+
+  return { skipBackend: false };
+}
+
+const PRIORITIZED_SNAPSHOT_PATHS: readonly string[] = [
+  'public/index.html',
+  'public/styles.css',
+  'public/app.js',
+  'index.html',
+  'styles.css',
+  'app.js',
+  'server.mjs',
+  'src/server.mjs',
+  'package.json',
+];
+const MAX_SNAPSHOT_FILE_CHARS = 32_000;
+
+/**
+ * Captures up to `maxFiles` key workspace files before a retry runs so severe regressions
+ * can be surfaced as a concise diff.
+ */
+export async function captureWorkspaceBaseline(
+  sandbox: FileSandboxTool,
+  maxFiles = 4,
+): Promise<ReadonlyMap<string, string>> {
+  const snapshot = new Map<string, string>();
+  const tryAddFile = async (relPath: string): Promise<void> => {
+    if (snapshot.size >= maxFiles || snapshot.has(relPath)) {
+      return;
+    }
+    if (!(await sandbox.exists(relPath))) {
+      return;
+    }
+    try {
+      const content = await sandbox.readFile(relPath);
+      if (content.length <= MAX_SNAPSHOT_FILE_CHARS) {
+        snapshot.set(relPath, content);
+      }
+    } catch {
+      // Ignore unreadable files in baseline capture.
+    }
+  };
+
+  for (const candidate of PRIORITIZED_SNAPSHOT_PATHS) {
+    if (snapshot.size >= maxFiles) {
+      break;
+    }
+    await tryAddFile(candidate);
+  }
+
+  if (snapshot.size < maxFiles) {
+    const workspaceFiles = await sandbox.listFiles();
+    for (const file of workspaceFiles) {
+      if (snapshot.size >= maxFiles) {
+        break;
+      }
+      if (shouldIgnoreRepoMapPath(file)) {
+        continue;
+      }
+      const ext = path.posix.extname(file.toLowerCase());
+      if (ext === '.html' || ext === '.css' || ext === '.js' || ext === '.mjs') {
+        await tryAddFile(file);
+      }
+    }
+  }
+
+  return snapshot;
+}
+
+export function isSevereRegressionError(
+  errorText: string,
+  smartDiagnostics: readonly ParsedDiagnostic[] = [],
+): boolean {
+  if (
+    smartDiagnostics.some(
+      (diag) =>
+        diag.category === 'syntax' ||
+        diag.category === 'css_or_dom' ||
+        diag.category === 'runtime',
+    ) &&
+    /\b(?:blank_page|blank\s+page|empty\s+page|pageerror|syntaxerror|referenceerror|typeerror|cannot\s+set\s+properties\s+of\s+null|empty\s+or\s+truncated)\b/i.test(
+      `${errorText} ${smartDiagnostics.map((d) => d.message).join(' ')}`,
+    )
+  ) {
+    return true;
+  }
+  return /\b(?:blank_page|blank\s+page|empty\s+page|uncaught\s+pageerror|pageerror|syntaxerror|referenceerror|typeerror|cannot\s+set\s+properties\s+of\s+null)\b/i.test(
+    errorText,
+  );
+}
+
+/**
+ * Produces a concise multi-file line diff highlighting deletions, severe truncation, or changed lines.
+ */
+export function computeConciseRegressionDiff(
+  beforeSnapshot: ReadonlyMap<string, string>,
+  afterSnapshot: ReadonlyMap<string, string>,
+  maxTotalChars = 900,
+): string {
+  const chunks: string[] = [];
+
+  for (const [filePath, beforeContent] of beforeSnapshot.entries()) {
+    const afterContent = afterSnapshot.get(filePath);
+    if (afterContent === undefined) {
+      chunks.push(`--- ${filePath}\n- [FILE DELETED AFTER RETRY]`);
+      continue;
+    }
+    if (afterContent === beforeContent) {
+      continue;
+    }
+
+    const beforeLines = beforeContent.replace(/\r\n/g, '\n').split('\n');
+    const afterLines = afterContent.replace(/\r\n/g, '\n').split('\n');
+    const beforeSet = new Set(beforeLines);
+    const afterSet = new Set(afterLines);
+
+    const removed = beforeLines.filter((line) => line.trim().length > 0 && !afterSet.has(line)).slice(0, 4);
+    const added = afterLines.filter((line) => line.trim().length > 0 && !beforeSet.has(line)).slice(0, 4);
+
+    if (removed.length === 0 && added.length === 0) {
+      continue;
+    }
+
+    const sizeNote =
+      beforeContent.length > 80 && afterContent.length < beforeContent.length * 0.5
+        ? ` (size shrank ${beforeContent.length} -> ${afterContent.length} chars)`
+        : '';
+    const fileLines = [`--- a/${filePath}${sizeNote}`, `+++ b/${filePath}`];
+    for (const line of removed) {
+      fileLines.push(`- ${line.slice(0, 140)}`);
+    }
+    for (const line of added) {
+      fileLines.push(`+ ${line.slice(0, 140)}`);
+    }
+    chunks.push(fileLines.join('\n'));
+  }
+
+  const combined = chunks.join('\n');
+  if (combined.length <= maxTotalChars) {
+    return combined;
+  }
+  return `${combined.slice(0, maxTotalChars - 16)}\n... [truncated]`;
+}
+
 export class RetryLoopGuard {
   private readonly historyBySignature = new Map<string, RetryAttemptRecord>();
+  private lastBaselineSnapshot: ReadonlyMap<string, string> | null = null;
+
+  public async captureBaselineBeforeRetry(sandbox: FileSandboxTool): Promise<void> {
+    this.lastBaselineSnapshot = await captureWorkspaceBaseline(sandbox, 4);
+  }
+
+  public clearBaselineSnapshot(): void {
+    this.lastBaselineSnapshot = null;
+  }
 
   public async evaluateRetry(input: EvaluateRetryInput): Promise<RetryLoopDecision> {
     let diagnostics = input.smartDiagnostics ? [...input.smartDiagnostics] : [];
@@ -526,6 +782,28 @@ export class RetryLoopGuard {
     const skillPolicy = shouldSuppressGeneralSkills(errorCategory, combinedRaw);
     const shouldEscalateModel = sameErrorCount >= 2;
 
+    let regressionDiff: string | undefined;
+    if (
+      this.lastBaselineSnapshot !== null &&
+      this.lastBaselineSnapshot.size > 0 &&
+      isSevereRegressionError(combinedRaw, diagnostics)
+    ) {
+      const afterSnapshot = new Map<string, string>();
+      for (const relPath of this.lastBaselineSnapshot.keys()) {
+        if (await input.sandbox.exists(relPath)) {
+          try {
+            afterSnapshot.set(relPath, await input.sandbox.readFile(relPath));
+          } catch {
+            // Skip unreadable file.
+          }
+        }
+      }
+      const computedDiff = computeConciseRegressionDiff(this.lastBaselineSnapshot, afterSnapshot);
+      if (computedDiff.trim().length > 0) {
+        regressionDiff = computedDiff;
+      }
+    }
+
     const focusedRetryPrompt = buildFocusedRetryPrompt({
       sourceRole: input.sourceRole,
       targetRole: routeResolution.targetRole,
@@ -540,6 +818,7 @@ export class RetryLoopGuard {
         : {}),
       existingAssetPaths: routeResolution.existingAssetPaths,
       offendingExcerpts,
+      ...(regressionDiff !== undefined ? { regressionDiff } : {}),
     });
 
     this.historyBySignature.set(signature, {
@@ -572,6 +851,7 @@ export class RetryLoopGuard {
       allowLayoutStyleSkills: skillPolicy.allowLayoutStyleSkills,
       shouldEscalateModel,
       offendingExcerpts,
+      ...(regressionDiff !== undefined ? { regressionDiff } : {}),
       focusedRetryPrompt,
     };
   }
